@@ -433,50 +433,142 @@ impl Folder {
         atomic_write(&self.temp(key, thumb), &self.path(key, thumb), bytes, false)
     }
 
+    fn is_already_exists(err: &(dyn std::error::Error + 'static)) -> bool {
+        if let Some(io_err) = err.downcast_ref::<io::Error>()
+            && (io_err.kind() == io::ErrorKind::AlreadyExists
+                || matches!(io_err.raw_os_error(), Some(80 | 183)))
+        {
+            return true;
+        }
+        if let Some(win_err) = err.downcast_ref::<windows::core::Error>() {
+            let code = (win_err.code().0 as u32) & 0xffff;
+            return code == 80 || code == 183;
+        }
+        false
+    }
+
     pub fn save_scroll(
         &self,
-        key: Key,
+        mut key: Key,
         rows: impl super::codec::Blocks,
         codec: &Codec,
         max_bytes: u64,
-    ) -> Result<()> {
+    ) -> Result<Key> {
         self.ensure_dir()?;
-        let mut preview = None;
-        let result = atomic_stream(
-            &self.temp(key, false),
-            &self.path(key, false),
-            false,
-            |file| {
-                let small = codec.write_blocks(file, rows)?;
-                let thumb = codec.encode(&small, Format::Png, false)?;
-                if file.metadata()?.len() + thumb.len() as u64 > max_bytes {
-                    return Err("capture exceeds history limits".into());
+        let temp_full = self.temp(key, false);
+        let full_file = OpenOptions::new()
+            .write(true)
+            .access_mode(FILE_GENERIC_WRITE.0 | DELETE.0)
+            .create_new(true)
+            .share_mode(FILE_SHARE_DELETE.0)
+            .open(&temp_full)?;
+        let encoded = (|| -> Result<Vec<u8>> {
+            let small = codec.write_blocks(&full_file, rows)?;
+            let thumb = codec.encode(&small, Format::Png, false)?;
+            full_file.sync_all()?;
+            if full_file.metadata()?.len() + thumb.len() as u64 > max_bytes {
+                return Err("capture exceeds history limits".into());
+            }
+            Ok(thumb)
+        })();
+        let thumb = match encoded {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = Self::remove(&full_file);
+                return Err(e);
+            }
+        };
+        for _ in 0..64 {
+            if Key::parse(&key.name(false)).is_none() {
+                let _ = Self::remove(&full_file);
+                return Err("invalid history timestamp or dimensions".into());
+            }
+            let preview = match self.commit(key, true, &thumb) {
+                Ok(p) => p,
+                Err(e) if Self::is_already_exists(e.as_ref()) => {
+                    key.ticks = key
+                        .ticks
+                        .checked_add(1)
+                        .ok_or("history timestamp overflow")?;
+                    continue;
                 }
-                preview = Some(self.commit(key, true, &thumb)?);
-                Ok(())
-            },
-        );
-        if result.is_err()
-            && let Some(p) = preview
-        {
-            Self::remove(&p)?;
+                Err(e) => {
+                    let _ = Self::remove(&full_file);
+                    return Err(e);
+                }
+            };
+            let dest = self.path(key, false);
+            let moved = unsafe {
+                MoveFileExW(
+                    &HSTRING::from(temp_full.as_os_str()),
+                    &HSTRING::from(dest.as_os_str()),
+                    MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            match moved {
+                Ok(()) => return Ok(key),
+                Err(e) if Self::is_already_exists(&e) => {
+                    let _ = Self::remove(&preview);
+                    key.ticks = key
+                        .ticks
+                        .checked_add(1)
+                        .ok_or("history timestamp overflow")?;
+                }
+                Err(e) => {
+                    let _ = Self::remove(&preview);
+                    let _ = Self::remove(&full_file);
+                    return Err(e.into());
+                }
+            }
         }
-        result.map(drop)
+        let _ = Self::remove(&full_file);
+        Err("could not allocate unique history filename".into())
     }
 
-    pub fn save(&self, key: Key, image: &Bgra8Image, codec: &Codec, max_bytes: u64) -> Result<()> {
+    pub fn save(
+        &self,
+        mut key: Key,
+        image: &Bgra8Image,
+        codec: &Codec,
+        max_bytes: u64,
+    ) -> Result<Key> {
         self.ensure_dir()?;
         let full = codec.encode(image, Format::Png, false)?;
         let thumb = codec.encode(image, Format::Png, true)?;
         if (full.len() + thumb.len()) as u64 > max_bytes {
             return Err("capture exceeds history limits".into());
         }
-        let preview = self.commit(key, true, &thumb)?;
-        if let Err(e) = self.commit(key, false, &full) {
-            Self::remove(&preview)?;
-            return Err(e);
+        for _ in 0..64 {
+            if Key::parse(&key.name(false)).is_none() {
+                return Err("invalid history timestamp or dimensions".into());
+            }
+            let preview = match self.commit(key, true, &thumb) {
+                Ok(p) => p,
+                Err(e) if Self::is_already_exists(e.as_ref()) => {
+                    key.ticks = key
+                        .ticks
+                        .checked_add(1)
+                        .ok_or("history timestamp overflow")?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            match self.commit(key, false, &full) {
+                Ok(_) => return Ok(key),
+                Err(e) if Self::is_already_exists(e.as_ref()) => {
+                    let _ = Self::remove(&preview);
+                    key.ticks = key
+                        .ticks
+                        .checked_add(1)
+                        .ok_or("history timestamp overflow")?;
+                }
+                Err(e) => {
+                    let _ = Self::remove(&preview);
+                    return Err(e);
+                }
+            }
         }
-        Ok(())
+        Err("could not allocate unique history filename".into())
     }
 
     pub fn deletable(&self, key: Key, thumb: bool) -> Result<File> {
@@ -878,14 +970,17 @@ mod tests {
     fn failed_commit_rolls_back_thumbnail_and_parts() {
         let d = Temp::new();
         let f = Folder::open(&d.0).unwrap();
-        f.commit(key(1), false, b"old").unwrap();
+        // Occupy all 64 retry ticks so save exhausts retries and must roll back every thumbnail and part.
+        for t in 1..=64 {
+            f.commit(key(t), false, b"old").unwrap();
+        }
         let image = Bgra8Image::new_zeroed(80, 60).unwrap();
         assert!(
             f.save(key(1), &image, &Codec::new().unwrap(), u64::MAX)
                 .is_err()
         );
         assert_eq!(f.read(key(1), false).unwrap(), b"old");
-        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 64);
     }
     #[test]
     fn startup_removes_only_unpaired_closed_thumbnails() {
@@ -1065,6 +1160,43 @@ mod tests {
         assert!(reopened.scan()?.is_empty());
         reopened.save(key(2), &img, &codec, u64::MAX)?;
         assert_eq!(reopened.scan()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn save_and_save_scroll_advance_tick_on_existing_file_collision() -> Result<()> {
+        let dir = Temp::new();
+        let folder = Folder::open(&dir.0)?;
+        let codec = Codec::new()?;
+        let img = Bgra8Image::new_zeroed(16, 16)?;
+        let colliding = Key {
+            ticks: 134_116_992_000_000_000,
+            width: 16,
+            height: 16,
+        };
+        // Simulate screenz-cli committing the same tick and size right before Screenz saves.
+        let cli_bytes = b"cli-existing-png";
+        fs::write(folder.path(colliding, false), cli_bytes)?;
+
+        let saved_region = folder.save(colliding, &img, &codec, u64::MAX)?;
+        assert_eq!(saved_region.ticks, colliding.ticks + 1);
+        assert_eq!(fs::read(folder.path(colliding, false))?, cli_bytes);
+        assert!(folder.path(saved_region, false).is_file());
+        assert!(folder.path(saved_region, true).is_file());
+
+        // Also test save_scroll colliding with an existing file at the exact proposed tick.
+        let scroll_collide = Key {
+            ticks: saved_region.ticks + 10,
+            width: 16,
+            height: 16,
+        };
+        fs::write(folder.path(scroll_collide, false), cli_bytes)?;
+        let rows = screenz_stitch::Stitcher::new(&img).unwrap().into_rows();
+        let saved_scroll = folder.save_scroll(scroll_collide, rows, &codec, u64::MAX)?;
+        assert_eq!(saved_scroll.ticks, scroll_collide.ticks + 1);
+        assert_eq!(fs::read(folder.path(scroll_collide, false))?, cli_bytes);
+        assert!(folder.path(saved_scroll, false).is_file());
+        assert!(folder.path(saved_scroll, true).is_file());
         Ok(())
     }
 }

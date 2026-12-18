@@ -892,7 +892,7 @@ impl Surface {
                 let (icon_kind, label) = match action {
                     Copy => (Some(Icon::Copy), "Copy"),
                     Save => (Some(Icon::Save), "Save as"),
-                    Settings | Install | Reset => unreachable!(),
+                    Settings | Install | Reset | CopyPath => unreachable!(),
                     Delete => (Some(Icon::Delete), "Delete"),
                     Back => (Some(Icon::Back), ""),
                     Prev => (Some(Icon::Prev), ""),

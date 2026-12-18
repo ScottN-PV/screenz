@@ -315,6 +315,7 @@ enum Command {
     Save(Key, String, PathBuf),
     Delete(Key),
     Copy(Key, usize),
+    CopyPath(Key),
     Pick,
 }
 #[derive(Default)]
@@ -445,10 +446,11 @@ impl Session {
                     ..Default::default()
                 })
             }
-            Copy | Save | Delete if self.actions.response.is_some() => {
+            Copy | CopyPath | Save | Delete if self.actions.response.is_some() => {
                 v.notify("Action in progress")
             }
             Copy => self.actions.command = Some(Command::Copy(key, self.shared.capture_number())),
+            CopyPath => self.actions.command = Some(Command::CopyPath(key)),
             Save => {
                 self.actions.command = Some(Command::Save(
                     key,
@@ -536,6 +538,7 @@ impl Session {
                 self.view.clear_focus();
             }
             VK_OEM_COMMA if ctrl => self.action(Action::Settings)?,
+            VK_C if ctrl && shift => self.action(Action::CopyPath)?,
             VK_C if ctrl => self.action(Action::Copy)?,
             VK_S if ctrl => self.action(Action::Save)?,
             VK_DELETE => self.action(Action::Delete)?,

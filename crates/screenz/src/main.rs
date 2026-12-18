@@ -446,6 +446,9 @@ fn check_capture_event(id: CaptureId, event: CaptureEvent) -> Result<()> {
     }
 }
 
+type DeferredRegion = (Publication, std::sync::Arc<screenz_core::Bgra8Image>);
+type SelectResult = Option<(OverlayId, screenz_core::Rect, Option<DeferredRegion>)>;
+
 // Drivers can return WAS_STILL_DRAWING on a remap, even after a successful read.
 fn last_image(
     engine: &mut CaptureEngine,
@@ -962,15 +965,28 @@ impl App {
         let start = Instant::now();
         let initial_pointer = scrolling.then(screenz_win::cursor_position).flatten();
         let id = self.engine.trigger_desktop(&self.tab.screens[0].name)?;
-        let mut trace = Trace {
+        let mut trace = Some(Trace {
             trigger,
             ..Trace::default()
-        };
+        });
         let mut escape_guard = None;
+        let copy_path_after = !scrolling
+            && self.tab.config.after.copy_path
+            && self.tab.config.history
+            && !self.tab.config.history_error;
         let outcome = self
             .watchdog
             .arm(self.overlays.iter().map(|o| o.hwnd), start + safety::LIMIT)
-            .and_then(|()| self.select(start, id, &mut trace, &mut escape_guard, scrolling));
+            .and_then(|()| {
+                self.select(
+                    start,
+                    id,
+                    trace.as_mut().unwrap(),
+                    &mut escape_guard,
+                    scrolling,
+                    copy_path_after,
+                )
+            });
 
         let mut hide_error = None;
         for overlay in &self.overlays {
@@ -979,13 +995,19 @@ impl App {
                 let _ = unsafe { ShowWindow(overlay.hwnd, SW_HIDE) };
             }
         }
-        trace.hidden = self.clock.now();
+        if let Some(t) = trace.as_mut() {
+            t.hidden = self.clock.now();
+        }
         self.watchdog.disarm();
-        if !scrolling && matches!(outcome, Ok(Some(_))) {
+        if !scrolling
+            && !copy_path_after
+            && matches!(outcome, Ok(Some(_)))
+            && let Some(t) = trace.take()
+        {
             if hide_error.is_none() {
-                self.sound.success(trace);
+                self.sound.success(t);
             } else {
-                trace.save();
+                t.save();
             }
         }
         unsafe {
@@ -999,7 +1021,7 @@ impl App {
         }
         if scrolling
             && hide_error.is_none()
-            && let Ok(Some((overlay, rect))) = outcome
+            && let Ok(Some((overlay, rect, _))) = outcome
         {
             self.watchdog.renew()?;
             let result = self.scroll_capture(id, overlay, rect, initial_pointer);
@@ -1018,32 +1040,143 @@ impl App {
             return result.map(|_| ());
         }
         drop(escape_guard);
-        let success = matches!(outcome, Ok(Some(_)));
-        if !scrolling && let Ok(Some((overlay, rect))) = outcome {
-            self.history.shared.cancel_copy();
-            if self.history.needs_pixels() {
-                match last_image(&mut self.engine, id, overlay, rect) {
-                    Ok(image) => {
-                        let image = std::sync::Arc::new(image);
-                        self.history.enqueue(image);
-                    }
-                    Err(err) => {
-                        self.history.remap_failed();
-                        log::recovered(format!("history readback: {err}"))
+        self.finish_region_capture(
+            id,
+            scrolling,
+            hide_error,
+            outcome,
+            trace,
+            Self::publish_region_item,
+        )
+    }
+
+    fn finish_region_capture(
+        &mut self,
+        id: CaptureId,
+        scrolling: bool,
+        hide_error: Option<screenz_win::WinError>,
+        outcome: Result<SelectResult>,
+        mut trace: Option<Trace>,
+        publish: impl FnOnce(&mut Self, Publication) -> Result<bool>,
+    ) -> Result<()> {
+        let mut success = !scrolling && matches!(outcome, Ok(Some(_)));
+        let mut publish_error = None;
+        let outcome_err = match outcome {
+            Ok(Some((overlay, rect, deferred))) => {
+                if !scrolling {
+                    self.history.shared.cancel_copy();
+                    if let Some((mut item, image)) = deferred {
+                        let path_rx = self.history.enqueue_with_path(image);
+                        let res = self.watchdog.renew().and_then(|()| {
+                            let saved = self.wait_history_path(path_rx, Duration::from_secs(2));
+                            item.reset_retry();
+                            if let Some(ref p) = saved
+                                && p.is_file()
+                            {
+                                item = item.with_text(&p.to_string_lossy())?;
+                            }
+                            publish(self, item)
+                        });
+                        self.watchdog.disarm();
+                        match res {
+                            Ok(copied) => {
+                                success = copied;
+                                if copied && let Some(mut t) = trace.take() {
+                                    t.closed = self.clock.now();
+                                    if hide_error.is_none() {
+                                        self.sound.success(t);
+                                    } else {
+                                        t.save();
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                success = false;
+                                publish_error = Some(err);
+                            }
+                        }
+                    } else if self.history.needs_pixels() {
+                        match last_image(&mut self.engine, id, overlay, rect) {
+                            Ok(image) => {
+                                let image = std::sync::Arc::new(image);
+                                self.history.enqueue(image);
+                            }
+                            Err(err) => {
+                                self.history.remap_failed();
+                                log::recovered(format!("history readback: {err}"))
+                            }
+                        }
                     }
                 }
+                None
             }
-        }
+            Ok(None) => None,
+            Err(err) => Some(err),
+        };
         let ended = self.engine.end_capture(id);
         if let Some(err) = hide_error {
             return Err(err.into());
         }
-        outcome?;
+        if let Some(err) = outcome_err {
+            return Err(err);
+        }
         ended?;
         if !self.quit && self.epoch == self.engine.system_events_seen() {
             self.tab.show(success)?;
         }
+        if let Some(err) = publish_error {
+            return Err(err);
+        }
         Ok(())
+    }
+
+    pub(crate) fn wait_history_path(
+        &mut self,
+        rx: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
+        timeout: Duration,
+    ) -> Option<std::path::PathBuf> {
+        let rx = rx?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match rx.try_recv() {
+                Ok(path) => return path.filter(|p| p.is_file()),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            if Instant::now() >= deadline || self.signing_out() {
+                return None;
+            }
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(5));
+            match self.pump.step(&mut self.engine, wait) {
+                Ok(PumpStatus::Quit) => {
+                    self.quit = true;
+                    return None;
+                }
+                Ok(PumpStatus::Continue) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn publish_region_item(&mut self, mut item: Publication) -> Result<bool> {
+        loop {
+            if self.signing_out() {
+                return Ok(false);
+            }
+            if item.try_publish(self.tab.hwnd)? {
+                return Ok(true);
+            }
+            let wait = item
+                .next_try
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(10));
+            if self.pump.step(&mut self.engine, wait)? == PumpStatus::Quit {
+                self.quit = true;
+                return Ok(false);
+            }
+        }
     }
 
     fn select(
@@ -1053,7 +1186,8 @@ impl App {
         trace: &mut Trace,
         escape_guard: &mut Option<tab::EscapeGuard>,
         scrolling: bool,
-    ) -> Result<Option<(OverlayId, screenz_core::Rect)>> {
+        defer_publish: bool,
+    ) -> Result<SelectResult> {
         let mut staged = 0;
         let mut first = true;
         let mut publication = None;
@@ -1214,12 +1348,17 @@ impl App {
             if let Selection::Released { screen, rect } = selection {
                 let overlay = self.overlays[screen].id;
                 if scrolling {
-                    return Ok(Some((overlay, rect)));
+                    return Ok(Some((overlay, rect, None)));
                 }
                 if publication.is_none() {
                     if let Some(view) = self.engine.selection_pixels(id, overlay, rect)? {
-                        publication = Some(Publication::prepare(&view)?);
+                        let item = Publication::prepare(&view)?;
                         trace.crop = self.clock.now();
+                        if defer_publish {
+                            let image = std::sync::Arc::new(view.to_image()?);
+                            return Ok(Some((overlay, rect, Some((item, image)))));
+                        }
+                        publication = Some(item);
                     } else {
                         wait = self.engine.overlay_wait(overlay)?;
                     }
@@ -1227,7 +1366,7 @@ impl App {
                 if let Some(item) = publication.as_mut() {
                     if item.try_publish(self.tab.hwnd)? {
                         trace.closed = self.clock.now();
-                        return Ok(Some((overlay, rect)));
+                        return Ok(Some((overlay, rect, None)));
                     }
                     wait = wait.min(item.next_try.saturating_duration_since(Instant::now()));
                 }
@@ -1890,5 +2029,81 @@ mod tests {
         assert!(app.overlays.is_empty());
         app.prepare(false).unwrap();
         assert_eq!(app.overlays.len(), n);
+    }
+
+    #[test]
+    fn clipboard_error_with_copy_path_still_ends_capture_and_allows_next_capture() {
+        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+
+        enable_per_monitor_dpi_v2().unwrap();
+        let mut app = App::new(QpcClock::new().unwrap(), true).unwrap();
+        let cloak = 1i32;
+        unsafe {
+            DwmSetWindowAttribute(app.tab.hwnd, DWMWA_CLOAK, (&raw const cloak).cast(), 4).unwrap();
+        }
+        assert!(
+            app.pump
+                .run_until(&mut app.engine, Duration::from_secs(8), |e| e
+                    .all_displays_ready())
+                .unwrap()
+        );
+        app.prepare(false).unwrap();
+        app.tab.config.after.copy_path = true;
+
+        let display_name = app.tab.screens[0].name.clone();
+        let overlay_id = app.overlays[0].id;
+        let rect = screenz_core::Rect::new(0, 0, 8, 8);
+        let img = std::sync::Arc::new(screenz_core::Bgra8Image::new_zeroed(8, 8).unwrap());
+
+        // First capture fails during deferred clipboard publish: end_capture and tab.show must still run.
+        let id1 = app.engine.trigger_desktop(&display_name).unwrap();
+        let item1 = Publication::from_image(&img).unwrap();
+        let first = app.finish_region_capture(
+            id1,
+            false,
+            None,
+            Ok(Some((overlay_id, rect, Some((item1, img.clone()))))),
+            None,
+            |_app, _item| Err("simulated clipboard error".into()),
+        );
+        assert!(first.is_err());
+        assert!(
+            app.engine.capture_status(id1).is_err(),
+            "first capture must be ended after clipboard error"
+        );
+
+        // Second capture must start and finish cleanly on the same engine.
+        let id2 = app.engine.trigger_desktop(&display_name).unwrap();
+        let item2 = Publication::from_image(&img).unwrap();
+        let second = app.finish_region_capture(
+            id2,
+            false,
+            None,
+            Ok(Some((overlay_id, rect, Some((item2, img.clone()))))),
+            None,
+            |_app, _item| Ok(true),
+        );
+        assert!(second.is_ok());
+        assert!(app.engine.capture_status(id2).is_err());
+
+        // N1: scroll selection that hits a hide_error must end the capture and skip region save/publish.
+        let before = app.history.shared.capture_number();
+        let id3 = app.engine.trigger_desktop(&display_name).unwrap();
+        let mut publish_called = false;
+        let scroll_hide_err = app.finish_region_capture(
+            id3,
+            true,
+            Some(screenz_win::WinError::Timeout),
+            Ok(Some((overlay_id, rect, None))),
+            None,
+            |_app, _item| {
+                publish_called = true;
+                Ok(true)
+            },
+        );
+        assert!(scroll_hide_err.is_err());
+        assert!(!publish_called);
+        assert_eq!(app.history.shared.capture_number(), before);
+        assert!(app.engine.capture_status(id3).is_err());
     }
 }

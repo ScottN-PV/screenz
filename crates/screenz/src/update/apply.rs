@@ -16,6 +16,8 @@ use windows::{
 const MAX_EXE: usize = 64 * 1024 * 1024;
 const MAX_NOTICES: usize = 4 * 1024 * 1024;
 const NOTICES_FILE: &str = "THIRD-PARTY-NOTICES.txt";
+const LICENSE_FILE: &str = "LICENSE";
+const CLI_FILE: &str = "screenz-cli.exe";
 const READY_TICKS: u64 = 30 * 10_000_000;
 #[cfg(not(feature = "setup-test"))]
 const SETUP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -466,22 +468,49 @@ fn setup_timeout(store: &Store) -> Duration {
     }
 }
 
-fn restore_notices(binary: &Path, prior_notices: Option<&[u8]>) {
-    if let Some(bytes) = prior_notices {
-        let notices = binary.with_file_name(NOTICES_FILE);
-        if !locked(&notices, MAX_NOTICES).is_ok_and(|(_, b)| b == bytes) {
-            clear_readonly(&notices);
-            if let Err(e) = replace_retry_for(&notices, bytes, NOTICES_RETRY_TIMEOUT) {
-                crate::log::record(format!("update restore notices: {e}"));
+struct CompanionBackup {
+    notices: Option<Vec<u8>>,
+    license: Option<Vec<u8>>,
+    cli: Option<Vec<u8>>,
+}
+
+impl CompanionBackup {
+    fn capture(binary: &Path) -> Self {
+        Self {
+            notices: locked(&binary.with_file_name(NOTICES_FILE), MAX_NOTICES)
+                .ok()
+                .map(|(_, b)| b),
+            license: locked(&binary.with_file_name(LICENSE_FILE), MAX_NOTICES)
+                .ok()
+                .map(|(_, b)| b),
+            cli: locked(&binary.with_file_name(CLI_FILE), MAX_EXE)
+                .ok()
+                .map(|(_, b)| b),
+        }
+    }
+}
+
+fn restore_companion(binary: &Path, name: &str, max: usize, prior: Option<&[u8]>) {
+    if let Some(bytes) = prior {
+        let target = binary.with_file_name(name);
+        if !locked(&target, max).is_ok_and(|(_, b)| b == bytes) {
+            clear_readonly(&target);
+            if let Err(e) = replace_retry_for(&target, bytes, NOTICES_RETRY_TIMEOUT) {
+                crate::log::record(format!("update restore {name}: {e}"));
             }
         }
     }
 }
 
+#[cfg(test)]
+fn restore_notices(binary: &Path, prior_notices: Option<&[u8]>) {
+    restore_companion(binary, NOTICES_FILE, MAX_NOTICES, prior_notices);
+}
+
 fn rollback_files(
     binary: &Path,
     prior: &[u8],
-    prior_notices: Option<&[u8]>,
+    companions: &CompanionBackup,
     only_if_changed: bool,
 ) {
     let exe_changed = !only_if_changed || !locked(binary, MAX_EXE).is_ok_and(|(_, b)| b == prior);
@@ -492,7 +521,19 @@ fn rollback_files(
             restore_uninstall_version(binary);
         }
     }
-    restore_notices(binary, prior_notices);
+    restore_companion(
+        binary,
+        NOTICES_FILE,
+        MAX_NOTICES,
+        companions.notices.as_deref(),
+    );
+    restore_companion(
+        binary,
+        LICENSE_FILE,
+        MAX_NOTICES,
+        companions.license.as_deref(),
+    );
+    restore_companion(binary, CLI_FILE, MAX_EXE, companions.cli.as_deref());
 }
 
 pub(super) fn run(version: &str) -> Result<()> {
@@ -513,9 +554,7 @@ pub(super) fn run(version: &str) -> Result<()> {
     }
     let binary = installed_path()?;
     let prior = locked(&binary, MAX_EXE)?.1;
-    let prior_notices = locked(&binary.with_file_name(NOTICES_FILE), MAX_NOTICES)
-        .ok()
-        .map(|(_, b)| b);
+    let companions = CompanionBackup::capture(&binary);
     if prior != locked(&std::env::current_exe()?, MAX_EXE)?.1 {
         return Err("installation changed".into());
     }
@@ -606,10 +645,10 @@ pub(super) fn run(version: &str) -> Result<()> {
             }
             stop_failed_start(&binary);
         }
-        rollback_files(&binary, &prior, prior_notices.as_deref(), true);
+        rollback_files(&binary, &prior, &companions, true);
     } else {
         stop_failed_start(&binary);
-        rollback_files(&binary, &prior, prior_notices.as_deref(), false);
+        rollback_files(&binary, &prior, &companions, false);
     }
     if !shutting_down() && !instance_running() {
         let mut restart = Command::new(&binary);
@@ -671,21 +710,34 @@ mod tests {
         let dir = crate::history::files::Temp::new();
         let binary = dir.0.join("screenz.exe");
         let notices = dir.0.join(NOTICES_FILE);
-        let prior_exe = b"old-screenz-0.11.0";
-        let prior_notices = b"old-notices-0.11.0";
-        fs::write(&binary, b"new-broken-0.11.1")?;
-        fs::write(&notices, b"new-notices-0.11.1")?;
+        let license = dir.0.join(LICENSE_FILE);
+        let cli = dir.0.join(CLI_FILE);
+        let prior_exe = b"old-screenz-0.13.0";
+        let prior_notices = b"old-notices-0.13.0";
+        let prior_license = b"old-license-gpl3";
+        let prior_cli = b"old-cli-0.13.0";
+        let companions = CompanionBackup {
+            notices: Some(prior_notices.to_vec()),
+            license: Some(prior_license.to_vec()),
+            cli: Some(prior_cli.to_vec()),
+        };
+        fs::write(&binary, b"new-broken-0.13.1")?;
+        fs::write(&notices, b"new-notices-0.13.1")?;
+        fs::write(&license, b"new-license-0.13.1")?;
+        fs::write(&cli, b"new-cli-0.13.1")?;
 
-        rollback_files(&binary, prior_exe, Some(prior_notices), false);
+        rollback_files(&binary, prior_exe, &companions, false);
         assert_eq!(fs::read(&binary)?, prior_exe);
         assert_eq!(fs::read(&notices)?, prior_notices);
+        assert_eq!(fs::read(&license)?, prior_license);
+        assert_eq!(fs::read(&cli)?, prior_cli);
 
         // Even when exe was unchanged on a failed setup, modified read-only notices are still restored.
         fs::write(&notices, b"partial-new-notices")?;
         let mut perms = fs::metadata(&notices)?.permissions();
         perms.set_readonly(true);
         fs::set_permissions(&notices, perms)?;
-        rollback_files(&binary, prior_exe, Some(prior_notices), true);
+        rollback_files(&binary, prior_exe, &companions, true);
         assert_eq!(fs::read(&binary)?, prior_exe);
         assert_eq!(fs::read(&notices)?, prior_notices);
 

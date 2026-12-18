@@ -184,6 +184,7 @@ impl Receipt {
 }
 struct Job {
     receipt: Option<Sender<bool>>,
+    path_reply: Option<Sender<Option<PathBuf>>>,
     key: Key,
     bytes: usize,
     image: Image,
@@ -267,22 +268,50 @@ impl History {
         self.enabled
     }
     pub fn enqueue(&mut self, image: Arc<Bgra8Image>) {
-        self.submit(Image::Region(image), None);
+        self.submit(Image::Region(image), None, None);
+    }
+    pub fn enqueue_with_path(
+        &mut self,
+        image: Arc<Bgra8Image>,
+    ) -> Option<mpsc::Receiver<Option<PathBuf>>> {
+        if self.session_only || self.history_error || !self.enabled {
+            self.submit(Image::Region(image), None, None);
+            return None;
+        }
+        let (tx, rx) = mpsc::channel();
+        if self.submit(Image::Region(image), None, Some(tx)) == SaveState::Queued {
+            Some(rx)
+        } else {
+            None
+        }
     }
     pub fn enqueue_scroll(&mut self, image: screenz_stitch::Rows) -> Receipt {
-        self.submit_scroll(image, None)
+        self.submit_scroll(image, None, None)
     }
     pub fn protect_scroll(&mut self, image: screenz_stitch::Rows) -> (Receipt, Sender<()>) {
         let (guard, wait) = mpsc::channel();
-        (self.submit_scroll(image, Some(wait)), guard)
+        (self.submit_scroll(image, Some(wait), None), guard)
+    }
+    pub fn enqueue_scroll_with_path(
+        &mut self,
+        image: screenz_stitch::Rows,
+    ) -> (Receipt, Option<mpsc::Receiver<Option<PathBuf>>>) {
+        if self.session_only || self.history_error || !self.enabled {
+            return (self.submit_scroll(image, None, None), None);
+        }
+        let (tx, rx) = mpsc::channel();
+        let receipt = self.submit_scroll(image, None, Some(tx));
+        let path_rx = (receipt.state == SaveState::Queued).then_some(rx);
+        (receipt, path_rx)
     }
     fn submit_scroll(
         &mut self,
         image: screenz_stitch::Rows,
         wait: Option<mpsc::Receiver<()>>,
+        path_reply: Option<Sender<Option<PathBuf>>>,
     ) -> Receipt {
         let (tx, result) = mpsc::channel();
-        let state = self.submit(Image::Scroll(Arc::new(image), wait), Some(tx));
+        let state = self.submit(Image::Scroll(Arc::new(image), wait), Some(tx), path_reply);
         let state = if self.session_only && state == SaveState::Queued {
             if self.history_error {
                 SaveState::Failed
@@ -294,7 +323,12 @@ impl History {
         };
         Receipt { result, state }
     }
-    fn submit(&mut self, image: Image, receipt: Option<Sender<bool>>) -> SaveState {
+    fn submit(
+        &mut self,
+        image: Image,
+        receipt: Option<Sender<bool>>,
+        path_reply: Option<Sender<Option<PathBuf>>>,
+    ) -> SaveState {
         if self.history_error {
             self.shared.failed.store(true, Ordering::Release);
         }
@@ -348,6 +382,7 @@ impl History {
                 bytes,
                 image,
                 receipt,
+                path_reply,
             }))
             .is_err()
         {
@@ -487,6 +522,7 @@ impl Writer {
                     job.bytes,
                 );
             }
+            let mut saved_path: Option<PathBuf> = None;
             let result = (|| -> Result<()> {
                 if codec.is_none() {
                     codec = Some(codec::Codec::new()?)
@@ -504,7 +540,7 @@ impl Writer {
                 let folder = Folder::open(&path)?;
                 let key = folder.next_key(key)?;
                 let limit = limits.map_or(u64::MAX, |l| l.bytes);
-                match image {
+                let key = match image {
                     Image::Scroll(rows, _) if options.after.file => {
                         folder.save_scroll(key, rows.as_ref(), codec, limit)?
                     }
@@ -520,7 +556,8 @@ impl Writer {
                         )?
                     }
                     Image::Region(image) => folder.save(key, image, codec, limit)?,
-                }
+                };
+                saved_path = Some(folder.path(key, false));
                 if let Some(limits) = limits
                     && let Err(e) = folder.retain_except(limits, &shared.pinned, Some(key))
                 {
@@ -536,6 +573,9 @@ impl Writer {
                 }
                 Ok(())
             })();
+            if let Some(reply) = job.path_reply {
+                let _ = reply.send(if result.is_ok() { saved_path } else { None });
+            }
             if stalled {
                 let notice = if !options.keep {
                     "Clipboard delayed. History off."
@@ -921,5 +961,29 @@ mod tests {
                 assert!(folder.read(key, thumb).unwrap().starts_with(b"\x89PNG"));
             }
         }
+    }
+    #[test]
+    fn enqueue_with_path_returns_existing_history_file_only_when_history_is_on() {
+        let dir = files::Temp::new();
+        let mut on = crate::config::Config::default();
+        on.after.copy_path = true;
+        let mut h = History::in_temp_folder(&dir.0, &on).unwrap();
+        let img = Arc::new(Bgra8Image::new_zeroed(33, 21).unwrap());
+        let rx = h
+            .enqueue_with_path(img.clone())
+            .expect("path channel when history is on");
+        let saved = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .expect("saved history path");
+        assert!(saved.is_file());
+        assert!(std::fs::read(&saved).unwrap().starts_with(b"\x89PNG"));
+        h.shutdown();
+
+        let mut off = on;
+        off.history = false;
+        let mut h_off = History::in_temp_folder(&dir.0, &off).unwrap();
+        assert!(h_off.enqueue_with_path(img).is_none());
+        h_off.shutdown();
     }
 }

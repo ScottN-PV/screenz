@@ -18,6 +18,8 @@ try {
     $root=(Get-Location).Path
     $notices=Join-Path $root 'THIRD-PARTY-NOTICES.txt'
     if (!(Test-Path -LiteralPath $notices)){throw 'Missing THIRD-PARTY-NOTICES.txt'}
+    $license=Join-Path $root 'LICENSE'
+    if (!(Test-Path -LiteralPath $license)){throw 'Missing LICENSE'}
     $rustcVer=(rustc --version).Trim()
     if ($LASTEXITCODE -or $rustcVer -notmatch '^rustc \d+\.\d+\.\d+\s+\([0-9a-f]+\s+\d{4}-\d{2}-\d{2}\)$'){
         throw "Cannot identify rustc version: $rustcVer"
@@ -30,7 +32,7 @@ try {
     }
     $name='Screenz'
     $out=Join-Path $root 'dist'
-    $cargoArgs=@('build','-j','1','--locked','--release','-p','screenz')
+    $cargoArgs=@('build','-j','1','--locked','--release','-p','screenz','-p','screenz-cli')
     $defines=@("-DVersion=$version","-DCommit=$commit")
     if ($TestIdentity){
         $name='Screenz Test'
@@ -40,7 +42,7 @@ try {
         if(Test-Path -LiteralPath $legacy){
             $defines+=@("-DOldExe=$legacy","-DOldHash=$((Get-FileHash -LiteralPath $legacy).Hash)")
         }
-        $cargoArgs+=@('--features','setup-test')
+        $cargoArgs+=@('--features','screenz/setup-test,screenz-cli/setup-test')
     }
     if ($Render){$defines+="-DRenderDir=$out"}
     $null=New-Item -ItemType Directory -Force -Path $out
@@ -74,8 +76,12 @@ try {
     $binary=Get-Item 'target\release\screenz.exe'
     if($binary.VersionInfo.ProductVersion -ne $version -or $binary.VersionInfo.ProductName -ne $name){throw 'Incorrect executable identity'}
     if ($binary.VersionInfo.Comments -ne "Commit $commit"){throw 'Executable commit mismatch.'}
+    $cliBinary=Get-Item 'target\release\screenz-cli.exe'
+    if($cliBinary.VersionInfo.ProductVersion -ne $version -or $cliBinary.VersionInfo.ProductName -ne $name){throw 'Incorrect CLI executable identity'}
+    if ($cliBinary.VersionInfo.Comments -ne "Commit $commit"){throw 'CLI executable commit mismatch.'}
     & "$PSScriptRoot\check-imports.ps1" -Binary $binary.FullName
-    & "$PSScriptRoot\check-privacy.ps1" -Path @($binary.FullName, $notices) -CheckPdb -CheckVersionInfo
+    & "$PSScriptRoot\check-imports.ps1" -Binary $cliBinary.FullName
+    & "$PSScriptRoot\check-privacy.ps1" -Path @($binary.FullName, $cliBinary.FullName, $notices, $license) -CheckPdb -CheckVersionInfo
     & "$PSScriptRoot\art.ps1" -IconFile $env:SCREENZ_ICON_OUT
     & $iscc -Q @defines "-O$out" installer\Screenz.iss
     if($LASTEXITCODE){throw 'Setup compilation failed'}
@@ -89,12 +95,13 @@ try {
     & $iscc -Q @uncompressedDefines "-O$privacyDir" installer\Screenz.iss
     if($LASTEXITCODE){throw 'Uncompressed setup privacy check build failed'}
     $uncompressedSetup=Join-Path $privacyDir "$name-Setup-$version.exe"
-    $setupCheckPaths=@($setup.FullName, $uncompressedSetup)
+    $setupCheckPaths=@($uncompressedSetup)
     $latestPath=Join-Path $out 'latest.json'
     if (Test-Path -LiteralPath $latestPath){
         $setupCheckPaths+=$latestPath
     }
     & "$PSScriptRoot\check-privacy.ps1" -Path $setupCheckPaths -IsSetup -CheckVersionInfo
+    & "$PSScriptRoot\check-privacy.ps1" -Path @($setup.FullName) -IsSetup -CompressedSetup -CheckVersionInfo
 
     $changes=git status --porcelain --untracked-files=normal
     if($LASTEXITCODE -or $changes -or (git rev-parse HEAD) -ne $commit){throw 'Source changed during packaging.'}

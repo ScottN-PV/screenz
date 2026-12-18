@@ -94,6 +94,7 @@ pub enum Action {
     Install,
     Settings,
     Copy,
+    CopyPath,
     Save,
     Delete,
     Reset,

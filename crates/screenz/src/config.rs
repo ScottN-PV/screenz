@@ -66,6 +66,7 @@ fn hex([r, g, b]: [u8; 3]) -> String {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct After {
+    pub copy_path: bool,
     pub editor: bool,
     pub file: bool,
     pub folder: PathBuf,
@@ -342,6 +343,7 @@ impl Config {
                         _ => 2,
                     }
                 }
+                "after_copy_path" => config.after.copy_path = v == "on",
                 "after_editor" => config.after.editor = v == "on",
                 "after_file" => config.after.file = v == "on",
                 "save_folder" => config.after.folder = v.into(),
@@ -428,6 +430,7 @@ impl Config {
                 "tray_click",
                 ["region", "scroll", "editor"][self.tray_click].into(),
             ),
+            ("after_copy_path", flag(self.after.copy_path)),
             ("after_editor", flag(self.after.editor)),
             ("after_file", flag(self.after.file)),
             ("save_folder", self.after.folder.to_string_lossy().into()),
@@ -704,7 +707,7 @@ mod tests {
         let file = d.0.join("config.txt");
         for policy in ["history=off", "history=bad", "history_max_mb=bad"] {
             let c = Config::parse(&format!(
-                "{policy}\nwidget=off\nwidget_editor=on\ntray=off\ntray_click=scroll\nhotkeys=off\nscroll_hotkey=Ctrl+A\neditor_hotkey=F2\nafter_file=on\nafter_editor=on\nsave_format=jpg\nsave_folder=C:\\example"
+                "{policy}\nwidget=off\nwidget_editor=on\ntray=off\ntray_click=scroll\nhotkeys=off\nscroll_hotkey=Ctrl+A\neditor_hotkey=F2\nafter_copy_path=on\nafter_file=on\nafter_editor=on\nsave_format=jpg\nsave_folder=C:\\example"
             ));
             c.write(&file).unwrap();
             assert_eq!(c, Config::read(&file));

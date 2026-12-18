@@ -54,7 +54,9 @@ Name: startup; Description: "Start with Windows"; Flags: unchecked; Check: not K
 
 [Files]
 Source: "..\target\release\screenz.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\screenz-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\{#Name}"; Filename: "{app}\screenz.exe"; Parameters: "--pinned"; AppUserModelID: "{#Id}"; IconFilename: "{app}\screenz.exe"

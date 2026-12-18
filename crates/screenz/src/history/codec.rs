@@ -190,4 +190,54 @@ mod tests {
         assert_eq!((small.width(), small.height()), (384, 288));
         assert!(codec.decode(&[0; 64], false).is_err());
     }
+
+    #[test]
+    fn decodes_32bit_rgba_png_from_cli_window_capture() {
+        let codec = Codec::new().unwrap();
+        // Build a 4x4 32-bit RGBA PNG with a transparent corner via WIC, as screenz-cli does.
+        let mut pixels = vec![0u8; 4 * 4 * 4];
+        for px in pixels.as_chunks_mut::<4>().0 {
+            *px = [210, 140, 30, 255];
+        }
+        pixels[0..4].copy_from_slice(&[0, 0, 0, 0]);
+        let rgba_png = unsafe {
+            let bitmap = codec
+                .factory
+                .CreateBitmapFromMemory(4, 4, &GUID_WICPixelFormat32bppBGRA, 16, &pixels)
+                .unwrap();
+            let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true).unwrap();
+            let encoder = codec
+                .factory
+                .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())
+                .unwrap();
+            encoder
+                .Initialize(&stream, WICBitmapEncoderNoCache)
+                .unwrap();
+            let (mut frame, mut opts) = (None, None);
+            encoder.CreateNewFrame(&mut frame, &mut opts).unwrap();
+            let frame = frame.unwrap();
+            frame.Initialize(opts.as_ref()).unwrap();
+            frame.SetSize(4, 4).unwrap();
+            let mut fmt = GUID_WICPixelFormat32bppBGRA;
+            frame.SetPixelFormat(&mut fmt).unwrap();
+            frame.WriteSource(&bitmap, std::ptr::null()).unwrap();
+            frame.Commit().unwrap();
+            encoder.Commit().unwrap();
+            let mut size = 0u64;
+            stream.Seek(0, STREAM_SEEK_END, Some(&mut size)).unwrap();
+            stream.Seek(0, STREAM_SEEK_SET, None).unwrap();
+            let mut out = vec![0u8; size as usize];
+            let mut read = 0;
+            stream
+                .Read(out.as_mut_ptr().cast(), out.len() as u32, Some(&mut read))
+                .ok()
+                .unwrap();
+            out
+        };
+        assert_eq!(rgba_png[25], 6);
+        let decoded = codec.decode(&rgba_png, false).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (4, 4));
+        assert_eq!(&decoded.row(0)[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&decoded.row(1)[4..8], &[210, 140, 30, 255]);
+    }
 }

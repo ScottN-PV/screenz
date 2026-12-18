@@ -125,9 +125,34 @@ fn write_row(dst: &mut [MaybeUninit<[u8; 4]>], src: &[u8]) {
 
 pub struct Publication {
     data: OwnedBlock,
+    text: Option<OwnedBlock>,
     pub next_try: Instant,
     deadline: Instant,
     delay: Duration,
+}
+
+fn alloc_unicode_text(text: &str) -> Result<OwnedBlock> {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let bytes = wide
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| Error::from(E_INVALIDARG))?;
+    let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes)? };
+    let owned = OwnedBlock(Some(handle));
+    unsafe {
+        let ptr = GlobalLock(handle).cast::<u16>();
+        if ptr.is_null() {
+            return Err(Error::from_thread());
+        }
+        ptr.copy_from_nonoverlapping(wide.as_ptr(), wide.len());
+        if let Err(err) = GlobalUnlock(handle)
+            && GetLastError() != ERROR_SUCCESS
+        {
+            return Err(err);
+        }
+    }
+    Ok(owned)
 }
 
 struct OwnedBlock(Option<HGLOBAL>);
@@ -199,10 +224,28 @@ impl Publication {
         let now = Instant::now();
         Ok(Self {
             data,
+            text: None,
             next_try: now,
             deadline: now + Duration::from_secs(1),
             delay: Duration::from_millis(1),
         })
+    }
+
+    /// Attaches UTF-16 text (`CF_UNICODETEXT`) to be published together with the image in a single
+    /// clipboard update (`OpenClipboard` -> `EmptyClipboard` -> `CF_DIB` + `CF_UNICODETEXT`).
+    pub fn with_text(mut self, text: &str) -> Result<Self> {
+        if !text.is_empty() {
+            self.text = Some(alloc_unicode_text(text)?);
+        }
+        Ok(self)
+    }
+
+    /// Restarts the 1-second clipboard retry budget (for example after waiting for a History file).
+    pub fn reset_retry(&mut self) {
+        let now = Instant::now();
+        self.next_try = now;
+        self.deadline = now + Duration::from_secs(1);
+        self.delay = Duration::from_millis(1);
     }
 
     pub fn try_publish(&mut self, owner: HWND) -> Result<bool> {
@@ -211,6 +254,7 @@ impl Publication {
             return Ok(false);
         }
         let handle = self.data.0.ok_or_else(|| Error::from(E_INVALIDARG))?;
+        let text_handle = self.text.as_ref().and_then(|b| b.0);
         // The capture thread publishes both sources with its resident tab as owner.
         unsafe {
             if let Err(err) = OpenClipboard(Some(owner)) {
@@ -221,16 +265,40 @@ impl Publication {
                 self.delay = (self.delay * 2).min(Duration::from_millis(50));
                 return Ok(false);
             }
-            let result =
-                EmptyClipboard().and_then(|()| SetClipboardData(CF_DIB, Some(HANDLE(handle.0))));
-            if result.is_ok() {
+            let result = EmptyClipboard().and_then(|()| {
+                SetClipboardData(CF_DIB, Some(HANDLE(handle.0)))?;
+                // Ownership of the DIB block transferred to the clipboard.
                 self.data.0 = None;
-            }
+                if let Some(th) = text_handle {
+                    SetClipboardData(CF_UNICODETEXT, Some(HANDLE(th.0)))?;
+                    if let Some(slot) = self.text.as_mut() {
+                        slot.0 = None;
+                    }
+                }
+                Ok(())
+            });
             let closed = CloseClipboard();
             result?;
             closed?;
         }
         Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_formats(&self) -> (bool, Option<String>) {
+        let has_dib = self.data.0.is_some();
+        let text = self.text.as_ref().and_then(|b| b.0).map(|h| unsafe {
+            let ptr = GlobalLock(h).cast::<u16>();
+            assert!(!ptr.is_null());
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            let _ = GlobalUnlock(h);
+            s
+        });
+        (has_dib, text)
     }
 }
 impl Drop for OwnedBlock {
@@ -337,5 +405,37 @@ mod tests {
         assert_eq!(&dib[16..24], &[0, 0, 0, 0, 8, 0, 0, 0]);
         assert_eq!(&dib[24..40], &[0; 16]);
         assert_eq!(&dib[40..], &[9, 10, 11, 255, 1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn publication_with_text_prepares_both_dib_and_unicode_path_without_opening_clipboard() {
+        let image = Bgra8Image::new_zeroed(4, 4).unwrap();
+        let plain = Publication::from_image(&image).unwrap();
+        assert_eq!(plain.test_formats(), (true, None));
+
+        let path =
+            r"C:\Users\example\AppData\Local\Screenz\history\screenz-000000000000000001-4x4.png";
+        let with_path = Publication::from_image(&image)
+            .unwrap()
+            .with_text(path)
+            .unwrap();
+        assert_eq!(with_path.test_formats(), (true, Some(path.to_owned())));
+    }
+
+    #[test]
+    fn reset_retry_restarts_one_second_deadline_after_delay() {
+        let img = Bgra8Image::new_zeroed(4, 4).unwrap();
+        let mut item = Publication::from_image(&img).unwrap();
+        let expired = Instant::now() - Duration::from_secs(5);
+        item.deadline = expired;
+        item.next_try = expired;
+        item.delay = Duration::from_millis(50);
+
+        item.reset_retry();
+
+        let now = Instant::now();
+        assert!(item.deadline > now + Duration::from_millis(800));
+        assert!(item.next_try <= now + Duration::from_millis(5));
+        assert_eq!(item.delay, Duration::from_millis(1));
     }
 }

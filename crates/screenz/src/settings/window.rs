@@ -573,9 +573,27 @@ impl Host {
                 self.state.borrow_mut().cancel();
                 open_folder(crate::config::path("LOCALAPPDATA", "")?)
             }
+            OpenLicense => {
+                self.state.borrow_mut().cancel();
+                open_gpl_license(self.h)
+            }
+            SourceCode => {
+                self.state.borrow_mut().cancel();
+                open_source_code(self.h)
+            }
             Licenses => {
                 self.state.borrow_mut().cancel();
                 open_licenses(self.h)
+            }
+            CopyCliPath => {
+                self.state.borrow_mut().cancel();
+                let path = cli_path()?;
+                #[cfg(not(test))]
+                crate::clipboard::write_unicode_text(self.h, &path.to_string_lossy())?;
+                #[cfg(test)]
+                let _ = path;
+                self.state.borrow_mut().model.notice = "Command line path copied.".into();
+                Ok(())
             }
             ShowWelcome => {
                 let tab = {
@@ -875,12 +893,41 @@ fn open_folder(path: PathBuf) -> Result<()> {
         .spawn()?;
     Ok(())
 }
-pub(super) fn licenses_path() -> Result<PathBuf> {
+fn installed_sibling(name: &str) -> Result<PathBuf> {
     let dir = std::env::current_exe()?
         .parent()
         .ok_or("missing program folder")?
         .to_path_buf();
-    Ok(dir.join("THIRD-PARTY-NOTICES.txt"))
+    Ok(dir.join(name))
+}
+pub(super) fn licenses_path() -> Result<PathBuf> {
+    installed_sibling("THIRD-PARTY-NOTICES.txt")
+}
+pub(super) fn gpl_license_path() -> Result<PathBuf> {
+    installed_sibling("LICENSE")
+}
+pub(super) fn cli_path() -> Result<PathBuf> {
+    installed_sibling("screenz-cli.exe")
+}
+pub(super) fn shorten_middle_path(path: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = path.chars().collect();
+    if chars.len() <= max_chars || max_chars < 8 {
+        return path.to_owned();
+    }
+    let tail_budget = (max_chars - 1) * 3 / 5;
+    let head_budget = (max_chars - 1) - tail_budget;
+    let head: String = chars[..head_budget].iter().collect();
+    let tail: String = chars[chars.len() - tail_budget..].iter().collect();
+    format!("{head}…{tail}")
+}
+pub(super) fn cli_display_path() -> String {
+    #[cfg(test)]
+    let raw = r"%LOCALAPPDATA%\Programs\Screenz\screenz-cli.exe".to_string();
+    #[cfg(not(test))]
+    let raw = cli_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "screenz-cli.exe".into());
+    shorten_middle_path(&raw, 54)
 }
 fn verify_licenses_file(path: &std::path::Path) -> Result<u64> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -901,34 +948,125 @@ fn verify_licenses_file(path: &std::path::Path) -> Result<u64> {
     }
     Ok(meta.len())
 }
-fn open_licenses(h: HWND) -> Result<()> {
-    let path = licenses_path()?;
-    let len = verify_licenses_file(&path)?;
-    #[cfg(feature = "setup-test")]
-    if let Ok(marker) = crate::config::path("LOCALAPPDATA", "test-licenses-no-shell")
-        && std::fs::remove_file(marker).is_ok()
+fn open_gpl_license(h: HWND) -> Result<()> {
+    #[cfg(test)]
     {
-        crate::log::record(format!(
-            "licenses open verified: {} ({len} bytes)",
-            path.display()
-        ));
-        return Ok(());
+        let _ = h;
+        Ok(())
     }
-    let _ = len;
-    let res = unsafe {
-        ShellExecuteW(
-            Some(h),
-            w!("open"),
-            &HSTRING::from(path.as_os_str()),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        )
-    };
-    if (res.0 as isize) <= 32 {
-        return Err("Could not open license file.".into());
+    #[cfg(not(test))]
+    {
+        let path = gpl_license_path()?;
+        let len = verify_licenses_file(&path)?;
+        #[cfg(feature = "setup-test")]
+        if let Ok(marker) = crate::config::path("LOCALAPPDATA", "test-gpl-no-shell")
+            && std::fs::remove_file(marker).is_ok()
+        {
+            crate::log::record(format!(
+                "license open verified: {} ({len} bytes)",
+                path.display()
+            ));
+            return Ok(());
+        }
+        let _ = len;
+        // LICENSE has no file extension; open with System32 notepad.exe so Windows does not
+        // prompt with an "Open with" dialog.
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let notepad = PathBuf::from(root).join("System32").join("notepad.exe");
+            if notepad.is_file()
+                && std::process::Command::new(&notepad)
+                    .arg(&path)
+                    .spawn()
+                    .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        let res = unsafe {
+            ShellExecuteW(
+                Some(h),
+                w!("open"),
+                &HSTRING::from(path.as_os_str()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res.0 as isize) <= 32 {
+            return Err("Could not open license file.".into());
+        }
+        Ok(())
     }
-    Ok(())
+}
+#[cfg(not(test))]
+const SOURCE_REPO_URL: &str = "https://github.com/ScottN-PV/screenz";
+fn open_source_code(h: HWND) -> Result<()> {
+    #[cfg(test)]
+    {
+        let _ = h;
+        Ok(())
+    }
+    #[cfg(not(test))]
+    {
+        #[cfg(feature = "setup-test")]
+        if let Ok(marker) = crate::config::path("LOCALAPPDATA", "test-source-no-shell")
+            && std::fs::remove_file(marker).is_ok()
+        {
+            crate::log::record(format!("source open verified: {SOURCE_REPO_URL}"));
+            return Ok(());
+        }
+        let res = unsafe {
+            ShellExecuteW(
+                Some(h),
+                w!("open"),
+                &HSTRING::from(SOURCE_REPO_URL),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res.0 as isize) <= 32 {
+            return Err("Could not open source repository.".into());
+        }
+        Ok(())
+    }
+}
+fn open_licenses(h: HWND) -> Result<()> {
+    #[cfg(test)]
+    {
+        let _ = h;
+        Ok(())
+    }
+    #[cfg(not(test))]
+    {
+        let path = licenses_path()?;
+        let len = verify_licenses_file(&path)?;
+        #[cfg(feature = "setup-test")]
+        if let Ok(marker) = crate::config::path("LOCALAPPDATA", "test-licenses-no-shell")
+            && std::fs::remove_file(marker).is_ok()
+        {
+            crate::log::record(format!(
+                "licenses open verified: {} ({len} bytes)",
+                path.display()
+            ));
+            return Ok(());
+        }
+        let _ = len;
+        let res = unsafe {
+            ShellExecuteW(
+                Some(h),
+                w!("open"),
+                &HSTRING::from(path.as_os_str()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res.0 as isize) <= 32 {
+            return Err("Could not open license file.".into());
+        }
+        Ok(())
+    }
 }
 struct FitMove {
     x: i32,
@@ -1111,6 +1249,7 @@ impl Window {
             }
             Review => return sub(c, false, false, Some(Review)),
             KeepCurrent => c.limits = history::current(&c, self.model.data.shared.limit_review()),
+            CopyPath => c.after.copy_path = !c.after.copy_path,
             Editor => c.after.editor = !c.after.editor,
             File => c.after.file = !c.after.file,
             Format(b) => c.after.jpg = b,
@@ -1153,8 +1292,8 @@ impl Window {
                 c.limits = Default::default();
                 return sub(c, true, false, None);
             }
-            Folder | Color(_) | Check | Install | OpenFolder | Logs | Licenses | ShowWelcome
-            | Record(_) => {
+            Folder | Color(_) | Check | Install | OpenFolder | Logs | OpenLicense | SourceCode
+            | Licenses | CopyCliPath | ShowWelcome | Record(_) => {
                 return Ok(None);
             }
         }
@@ -1818,11 +1957,60 @@ fn about_licenses_control_and_file_check() -> Result<()> {
         .find(|i| i.action == Licenses)
         .expect("About page must show Third-party licenses");
     assert!(item.name.contains("Third-party licenses"));
+    let gpl = about
+        .items
+        .iter()
+        .find(|i| i.action == OpenLicense)
+        .expect("About page must show GPL License button");
+    assert!(gpl.name.contains("Read license"));
+    assert!(!gpl.name.contains("License License"));
+    let src = about
+        .items
+        .iter()
+        .find(|i| i.action == SourceCode)
+        .expect("About page must show Source code button");
+    assert!(src.name.contains("Source code"));
+
+    let capture = super::samples::model(1).page();
+    assert!(capture.items.iter().any(|i| i.action == CopyPath));
+    assert!(capture.items.iter().any(|i| i.action == CopyCliPath));
+
+    // E1: Capture page shows a History-off note when copy_path is on and History is off.
+    let mut off_model = super::samples::model(1);
+    off_model.data.c.history = false;
+    off_model.data.c.after.copy_path = true;
+    off_model.data.c.after.editor = false;
+    assert!(off_model.page().note.contains("History is off"));
+
+    // E5: Long CLI paths are middle-shortened while keeping the executable name intact.
+    let long = r"C:\Users\very-long-windows-account-name-example\AppData\Local\Programs\Screenz\screenz-cli.exe";
+    let short = shorten_middle_path(long, 54);
+    assert!(short.chars().count() <= 54);
+    assert!(short.starts_with(r"C:\Users\"));
+    assert!(short.contains('…'));
+    assert!(short.ends_with(r"\screenz-cli.exe"));
+    assert_eq!(
+        shorten_middle_path(r"C:\a\screenz-cli.exe", 54),
+        r"C:\a\screenz-cli.exe"
+    );
+
+    // D1: Guarded external-program openers never launch external apps during tests.
+    assert!(open_gpl_license(HWND::default()).is_ok());
+    assert!(open_source_code(HWND::default()).is_ok());
+    assert!(open_licenses(HWND::default()).is_ok());
 
     let path = licenses_path()?;
     assert_eq!(
         path.file_name().and_then(|n| n.to_str()),
         Some("THIRD-PARTY-NOTICES.txt")
+    );
+    assert_eq!(
+        gpl_license_path()?.file_name().and_then(|n| n.to_str()),
+        Some("LICENSE")
+    );
+    assert_eq!(
+        cli_path()?.file_name().and_then(|n| n.to_str()),
+        Some("screenz-cli.exe")
     );
     let tmp = crate::history::files::Temp::new();
     let missing = tmp.0.join("THIRD-PARTY-NOTICES.txt");
@@ -1835,6 +2023,8 @@ fn about_licenses_control_and_file_check() -> Result<()> {
     let repo_notices =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../THIRD-PARTY-NOTICES.txt");
     assert!(verify_licenses_file(&repo_notices)? > 1000);
+    let repo_gpl = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../LICENSE");
+    assert!(verify_licenses_file(&repo_gpl)? > 10_000);
     Ok(())
 }
 
@@ -2025,7 +2215,16 @@ fn settings_500_random_nested_messages_and_fake_dialog_stress() -> Result<()> {
                 let act = host.state.borrow().model.page().items[idx].action;
                 if !matches!(
                     act,
-                    OpenFolder | Logs | Licenses | Desktop(_) | Startup | Check | Install
+                    OpenFolder
+                        | Logs
+                        | Licenses
+                        | OpenLicense
+                        | SourceCode
+                        | CopyCliPath
+                        | Desktop(_)
+                        | Startup
+                        | Check
+                        | Install
                 ) {
                     unsafe {
                         let _ = SendMessageW(hwnd, PRESS, Some(WPARAM(idx + 1)), Some(LPARAM(0)));

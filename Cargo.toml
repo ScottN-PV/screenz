@@ -2,13 +2,14 @@
 resolver = "3"
 members = [
     "crates/screenz",
+    "crates/screenz-cli",
     "crates/screenz-core",
     "crates/screenz-stitch",
     "crates/screenz-win",
 ]
 
 [workspace.package]
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 authors = ["Screenz contributors"]
 repository = "https://github.com/ScottN-PV/screenz"

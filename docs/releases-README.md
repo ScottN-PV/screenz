@@ -6,7 +6,9 @@ Screenz is a fast screenshot tool for Windows.
 - **Edge widget**: a thin strip at the screen edge that opens at once when you point at it. Drag its center grip to move it along any screen edge.
 - **Region capture**: freezes all monitors immediately so you can drag a box and copy the image to the clipboard.
 - **Scrolling capture**: captures long pages automatically or as you scroll, with a live preview.
-- **History and Editor**: keeps recent captures locally so you can crop, blur, draw arrows and boxes, add text, and pick any pixel color from the screen with the eyedropper.
+- **History and Editor**: keeps recent captures locally so you can crop, blur, draw arrows and boxes, add text, pick any pixel color from the screen with the eyedropper, and copy a capture's file path (`Ctrl+Shift+C` or right-click).
+- **Command line (`screenz-cli.exe`)**: installed beside `screenz.exe` (find its full path in **Settings > Capture**). Supports `capture` (`--window`, `--hwnd`, `--active`, `--region`, `--monitor`), `last`, and `list` with plain text or `--json` output.
+- **File path on clipboard**: optional setting in **Settings > Capture** (**Also copy the file path as text**) to copy the picture and its History file path together in one clipboard update for terminals and AI tools.
 
 ## Install
 
@@ -48,4 +50,4 @@ After the first install, Screenz opens a short Welcome window once to show where
 
 ## License and source
 
-Screenz is free software. The installers on this page, from version 0.12.0, are licensed under the GNU General Public License, version 3 or any later version, unless the release notes state a different license. The source code and the license text are at [github.com/ScottN-PV/screenz](https://github.com/ScottN-PV/screenz).
+Screenz is free software. The installers on this page, from version 0.12.0, are licensed under the GNU General Public License, version 3 or any later version, unless the release notes state a different license. From version 0.13.0, the installer includes the full `LICENSE` text, which you can also open from **Settings > About**. The source code and license are at [github.com/ScottN-PV/screenz](https://github.com/ScottN-PV/screenz).

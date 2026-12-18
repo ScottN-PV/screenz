@@ -4,13 +4,19 @@ pub fn draw(p: &mut Page, c: &Config) {
     p.row(
         "Copy to the clipboard",
         "Always on. This is the main job of Screenz.",
-        74,
+        62,
         None,
+    );
+    p.row(
+        "Also copy the file path as text",
+        "Copies the History file path with the picture (needs History on).\nSome programs then paste the path and not the picture.",
+        80,
+        Some((CopyPath, c.after.copy_path)),
     );
     p.row(
         "Open the editor after a capture",
         "",
-        72,
+        62,
         Some((Editor, c.after.editor)),
     );
     let path = if c.after.folder.as_os_str().is_empty() {
@@ -21,7 +27,7 @@ pub fn draw(p: &mut Page, c: &Config) {
     p.row(
         "Also save a file",
         &format!("Folder: {path}"),
-        82,
+        76,
         Some((File, c.after.file)),
     );
     p.choices(&[
@@ -29,7 +35,18 @@ pub fn draw(p: &mut Page, c: &Config) {
         (Format(false), "PNG", 54, !c.after.jpg),
         (Format(true), "JPG", 54, c.after.jpg),
     ]);
-    if c.after.editor && !c.history {
-        p.note = "History is off. Use Save as before you close the editor.".into()
+    let cli = window::cli_display_path();
+    p.row("Command line", &cli, 72, None);
+    p.button(CopyCliPath, "Copy path", 96);
+    if !c.history {
+        if c.after.editor && c.after.copy_path {
+            p.note =
+                "History is off. File path copy is paused, and use Save as in the editor.".into();
+        } else if c.after.editor {
+            p.note = "History is off. Use Save as before you close the editor.".into();
+        } else if c.after.copy_path {
+            p.note =
+                "History is off. Turn on History in Settings > History to copy file paths.".into();
+        }
     }
 }

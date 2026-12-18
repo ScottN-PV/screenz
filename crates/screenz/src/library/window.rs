@@ -597,12 +597,22 @@ impl Window {
                 }
                 continue;
             }
+            if let Command::CopyPath(key) = command {
+                let folder = self.with_session(|s| Ok(s.folder.clone()))?;
+                let mut clip = crate::clipboard::WinClipboard { owner: self.hwnd };
+                let msg = actions::copy_path(&folder, key, &mut clip);
+                self.with_session(|s| {
+                    s.view.notify(msg);
+                    Ok(())
+                })?;
+                continue;
+            }
             let (folder, shared) =
                 self.with_session(|s| Ok((s.folder.clone(), s.shared.clone())))?;
             let (tx, rx) = std::sync::mpsc::channel();
             let owner = self.hwnd.0 as isize;
             match command {
-                Command::Menu(_) | Command::Pick => unreachable!(),
+                Command::Menu(_) | Command::Pick | Command::CopyPath(_) => unreachable!(),
                 Command::Copy(key, generation) => {
                     let source = self.with_session(|s| actions::Source::current(&s.view, key))?;
                     let state = shared.clone();

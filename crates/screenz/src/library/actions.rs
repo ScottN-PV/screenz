@@ -32,6 +32,7 @@ pub fn menu(hwnd: HWND, edited: bool) -> Result<Option<Action>> {
         let menu = CreatePopupMenu()?;
         let result = (|| -> Result<_> {
             AppendMenuW(menu, MF_STRING, 1, w!("Copy\tCtrl+C"))?;
+            AppendMenuW(menu, MF_STRING, 5, w!("Copy file path\tCtrl+Shift+C"))?;
             AppendMenuW(menu, MF_STRING, 2, w!("Save as…\tCtrl+S"))?;
             if edited {
                 AppendMenuW(menu, MF_STRING, 4, w!("Remove all edits"))?;
@@ -56,6 +57,7 @@ pub fn menu(hwnd: HWND, edited: bool) -> Result<Option<Action>> {
                     2 => Some(Action::Save),
                     3 => Some(Action::Delete),
                     4 => Some(Action::Reset),
+                    5 => Some(Action::CopyPath),
                     _ => None,
                 },
             )
@@ -110,6 +112,31 @@ pub fn copy(folder: &Folder, key: Key, source: Source) -> Result<Publication> {
         return Ok(Publication::from_image(&image)?);
     }
     Ok(Publication::from_render(&Render::new(&image, &doc)?)?)
+}
+
+pub fn copy_path(
+    folder: &Folder,
+    key: Key,
+    clip: &mut impl crate::clipboard::TextClipboard,
+) -> &'static str {
+    if folder.session.lock().unwrap().contains_key(&key) {
+        return "History off · no saved file";
+    }
+    let path = folder.path(key, false);
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    let ok = fs::symlink_metadata(&path)
+        .is_ok_and(|m| m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0);
+    if !ok {
+        return "File not found";
+    }
+    match clip.write_text(&path.to_string_lossy()) {
+        Ok(()) => "Path copied",
+        Err(e) => {
+            crate::log::recovered(format!("history copy path: {e}"));
+            "Copy path failed"
+        }
+    }
 }
 pub fn choose(hwnd: HWND, stamp: &str, last: &Path) -> Result<Option<(PathBuf, Format)>> {
     let mut buf = vec![0u16; 32768];
@@ -271,5 +298,39 @@ mod tests {
         let dest = dir.0.join("export.png");
         export(&dest, &png, Format::Png).unwrap();
         assert!(fs::read(dest).unwrap() == png);
+    }
+    #[test]
+    fn copy_path_copies_saved_history_file_and_rejects_missing_or_session_only() {
+        let dir = crate::history::files::Temp::new();
+        let folder = Folder::open(&dir.0).unwrap();
+        let key = Key {
+            ticks: 134_116_992_000_000_000,
+            width: 32,
+            height: 24,
+        };
+        let mut clip = crate::clipboard::FakeClipboard::default();
+
+        // Missing file on disk -> error notice, no clipboard write.
+        assert_eq!(copy_path(&folder, key, &mut clip), "File not found");
+        assert!(clip.writes.is_empty());
+
+        // Session-only entry (History off) -> clear notice, no clipboard write.
+        folder
+            .session
+            .lock()
+            .unwrap()
+            .insert(key, crate::history::files::SessionImage::new(vec![1, 2, 3]));
+        assert_eq!(
+            copy_path(&folder, key, &mut clip),
+            "History off · no saved file"
+        );
+        assert!(clip.writes.is_empty());
+        folder.session.lock().unwrap().clear();
+
+        // Real saved file on disk -> copies full path.
+        let saved = folder.path(key, false);
+        fs::write(&saved, b"png").unwrap();
+        assert_eq!(copy_path(&folder, key, &mut clip), "Path copied");
+        assert_eq!(clip.writes, vec![saved.to_string_lossy().into_owned()]);
     }
 }

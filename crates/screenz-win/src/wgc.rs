@@ -10,7 +10,7 @@ use windows::Graphics::Capture::{
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
 use windows::Win32::Graphics::Gdi::HMONITOR;
@@ -97,15 +97,38 @@ impl WgcCapture {
         cursor_capture: Option<bool>,
     ) -> Result<Self, WinError> {
         ensure_winrt_initialized()?;
-
-        let device = D3d11Device::for_adapter_luid_multithreaded(adapter_luid)?;
-
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .map_err(|e| WinError::windows("factory<IGraphicsCaptureItemInterop>", e))?;
-
         // SAFETY: `hmonitor` is a valid monitor handle enumerated from DXGI.
         let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(hmonitor) }
             .map_err(|e| WinError::windows("IGraphicsCaptureItemInterop::CreateForMonitor", e))?;
+        Self::start_for_item(adapter_luid, item, disable_border, cursor_capture)
+    }
+
+    /// Starts a window capture session via `CreateForWindow` on its own multithread-protected
+    /// D3D11 device without moving, activating, or sending input to the target window.
+    pub fn start_for_window(
+        adapter_luid: AdapterLuid,
+        hwnd: HWND,
+        disable_border: bool,
+        cursor_capture: Option<bool>,
+    ) -> Result<Self, WinError> {
+        ensure_winrt_initialized()?;
+        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .map_err(|e| WinError::windows("factory<IGraphicsCaptureItemInterop>", e))?;
+        // SAFETY: `hwnd` is a top-level window handle validated by the caller.
+        let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }
+            .map_err(|e| WinError::windows("IGraphicsCaptureItemInterop::CreateForWindow", e))?;
+        Self::start_for_item(adapter_luid, item, disable_border, cursor_capture)
+    }
+
+    fn start_for_item(
+        adapter_luid: AdapterLuid,
+        item: GraphicsCaptureItem,
+        disable_border: bool,
+        cursor_capture: Option<bool>,
+    ) -> Result<Self, WinError> {
+        let device = D3d11Device::for_adapter_luid_multithreaded(adapter_luid)?;
 
         let dxgi_device = device.dxgi_device()?;
         // SAFETY: `dxgi_device` is a valid multithread-protected `IDXGIDevice`.
@@ -118,6 +141,9 @@ impl WgcCapture {
         let size = item
             .Size()
             .map_err(|e| WinError::windows("GraphicsCaptureItem::Size", e))?;
+        if size.Width <= 0 || size.Height <= 0 {
+            return Err(WinError::InvalidTexture("capture target has empty size"));
+        }
 
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &winrt_device,

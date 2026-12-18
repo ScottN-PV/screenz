@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "screenz"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "screenz-core",
  "screenz-stitch",
@@ -31,19 +31,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "screenz-cli"
+version = "0.13.0"
+dependencies = [
+ "screenz-core",
+ "screenz-win",
+ "windows",
+]
+
+[[package]]
 name = "screenz-core"
-version = "0.12.0"
+version = "0.13.0"
 
 [[package]]
 name = "screenz-stitch"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "screenz-core",
 ]
 
 [[package]]
 name = "screenz-win"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "screenz-core",
  "windows",

@@ -5,7 +5,7 @@ This distribution of Screenz includes or is packaged with the following
 third-party software components.
 
 ------------------------------------------------------------------------
-1. Rust crates linked into screenz.exe
+1. Rust crates linked into screenz.exe and screenz-cli.exe
 ------------------------------------------------------------------------
 
 - windows 0.101.0 (MIT OR Apache-2.0) - https://github.com/microsoft/windows-rs
@@ -252,14 +252,14 @@ Apache License
    limitations under the License.
 
 ------------------------------------------------------------------------
-2. Rust Standard Library (statically linked into screenz.exe)
+2. Rust Standard Library (statically linked into screenz.exe and screenz-cli.exe)
 ------------------------------------------------------------------------
 
 Toolchain: rustc 1.100.0 (0ef1bc386 2026-11-09)
 Target: x86_64-pc-windows-msvc (panic = "abort")
 Source: share/doc/rust/COPYRIGHT-library.html and share/doc/rust/licenses
 
-Components linked into screenz.exe for this target:
+Components linked into screenz.exe and screenz-cli.exe for this target:
 
 - std (Rust 1.100.0, library/std)
   License: Apache-2.0 OR MIT
@@ -433,11 +433,11 @@ jr-2020 AT jrsoftware.org
 https://jrsoftware.org/
 
 ------------------------------------------------------------------------
-4. Microsoft Visual C++ and Universal C runtime (statically linked into screenz.exe)
+4. Microsoft Visual C++ and Universal C runtime (statically linked into screenz.exe and screenz-cli.exe)
 ------------------------------------------------------------------------
 
-screenz.exe is built with the static C runtime of the MSVC toolchain (Rust
-target feature "crt-static"). It contains parts of the Microsoft Visual C++
+screenz.exe and screenz-cli.exe are built with the static C runtime of the MSVC toolchain (Rust
+target feature "crt-static"). They contain parts of the Microsoft Visual C++
 runtime and of the Universal C runtime.
 
 Copyright (c) Microsoft Corporation. All rights reserved.

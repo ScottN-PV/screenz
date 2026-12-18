@@ -244,8 +244,25 @@ impl App {
         hud.finish();
         let image = stitch.into_rows();
         let height = image.height();
+        let copy_path = self.tab.config.after.copy_path
+            && self.tab.config.history
+            && !self.tab.config.history_error;
         let item = Publication::from_scroll(&image);
-        let (mut receipt, guard) = self.history.protect_scroll(image);
+        let (mut receipt, guard, item) = if copy_path {
+            let (receipt, path_rx) = self.history.enqueue_scroll_with_path(image);
+            let saved = self.wait_history_path(path_rx, Duration::from_secs(3));
+            let item = item.and_then(|mut dib| {
+                dib.reset_retry();
+                match saved {
+                    Some(ref p) if p.is_file() => dib.with_text(&p.to_string_lossy()),
+                    _ => Ok(dib),
+                }
+            });
+            (receipt, None, item)
+        } else {
+            let (receipt, guard) = self.history.protect_scroll(image);
+            (receipt, Some(guard), item)
+        };
         self.watchdog.renew()?;
         let result = item
             .map_err(Into::into)

@@ -17,7 +17,8 @@ Built-in quick reference in Settings > Help:
 - **Edge widget**: a thin strip on any screen edge that opens on hover and can be dragged to any edge or monitor.
 - **Region capture**: freezes all monitors immediately using Desktop Duplication and Direct3D 11, then copies the selected region to the clipboard.
 - **Scrolling capture**: captures long pages automatically or as you scroll manually, with a live preview, undo support, and overlap verification.
-- **Local history and editor**: browse recent captures locally, crop, blur, draw arrows and boxes, add text, and pick exact screen colors with an eyedropper magnifier.
+- **Local history and editor**: browse recent captures locally, crop, blur, draw arrows and boxes, add text, pick exact screen colors with an eyedropper magnifier, and copy any capture's file path (`Ctrl+Shift+C` or right-click).
+- **Command line (`screenz-cli.exe`)**: capture a window (`--window`, `--hwnd`, `--active`), region (`--region`), or display (`--monitor`), or query Screenz History (`last`, `list`) with plain text or `--json` output, without needing a running Screenz instance.
 - **Signed updates**: background update checks (on by default; you can turn them off in Settings > Updates) read a signed manifest (`latest.json` and `latest.json.sig`) from GitHub over HTTPS with cookies and authentication disabled. Screenz downloads a verified newer installer in the background and installs it only when you choose to update.
 
 ## Install
@@ -34,7 +35,7 @@ Because Screenz does not use a commercial Authenticode certificate, Windows Defe
 
 - **OS**: Windows 10 or Windows 11 (64-bit, `x86_64-pc-windows-msvc`).
 - **Rust toolchain**: `1.100.0` with `clippy` and `rustfmt` (pinned in [rust-toolchain.toml](rust-toolchain.toml); `rustup` installs it automatically).
-- **C++ / Windows SDK**: Visual Studio Build Tools with the **Desktop development with C++** workload and a **Windows 10 or 11 SDK** (provides the MSVC linker and `rc.exe` used by `crates/screenz/build.rs`).
+- **C++ / Windows SDK**: Visual Studio Build Tools with the **Desktop development with C++** workload and a **Windows 10 or 11 SDK** (provides the MSVC linker and `rc.exe` used by `crates/screenz/build.rs` and `crates/screenz-cli/build.rs`).
 - **Git**: used by `build.rs` to embed the commit hash in the executable.
 
 ### Commands
@@ -44,11 +45,11 @@ Clone the repository and run the release build and test suite from the workspace
 ```powershell
 git clone https://github.com/ScottN-PV/screenz.git
 cd screenz
-cargo build -j 1 --locked --release -p screenz
+cargo build -j 1 --locked --release -p screenz -p screenz-cli
 cargo test --workspace -j 1 -- --test-threads=2
 ```
 
-The compiled executable is at `target\release\screenz.exe`.
+The compiled executables are at `target\release\screenz.exe` and `target\release\screenz-cli.exe`.
 
 To check formatting and lints:
 
@@ -62,9 +63,10 @@ cargo clippy --workspace --all-targets -j 1 -- -D warnings
 | Path | Role |
 | --- | --- |
 | `crates/screenz` | Main Windows GUI application: edge widget, tray icon, hotkeys, clipboard, sound, scrolling HUD, local history, editor, eyedropper, Settings, Welcome window, and signed updater. |
+| `crates/screenz-cli` | Standalone console tool (`screenz-cli.exe`): `capture`, `last`, and `list` commands using `screenz-win` and `screenz-core` directly. |
 | `crates/screenz-core` | Platform-independent image buffers (`Bgra8Image`), pixel helpers, rectangles, and statistics. |
 | `crates/screenz-stitch` | Scrolling capture stitcher: overlap alignment, stationary/translucent overlay detection, patch masks, and undo history. |
-| `crates/screenz-win` | Windows capture and display layer: DXGI Desktop Duplication, Direct3D 11 / DirectComposition overlays, standalone WGC and GDI capture types (not used by the app), DPI, monitor layout, and system event handling. |
+| `crates/screenz-win` | Windows capture and display layer: DXGI Desktop Duplication, Direct3D 11 / DirectComposition overlays, Windows Graphics Capture (used by `screenz-cli` for window capture), GDI capture, DPI, monitor layout, and system event handling. |
 | `installer` | Inno Setup script (`Screenz.iss`) and PowerShell packaging, import-audit, and privacy-check scripts. |
 | `tools/scroll-corpus` | Synthetic scrolling test fixtures used by `screenz-stitch` and `screenz` tests. The Python fixture-generation scripts (`glass.py`, `render.py`) need Python, Pillow, Playwright, and Microsoft Edge; a normal build and `cargo test --workspace` do not need them. |
 

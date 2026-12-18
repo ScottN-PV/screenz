@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory)][string[]]$Path,
     [switch]$IsSetup,
+    [switch]$CompressedSetup,
     [switch]$CheckPdb,
     [switch]$CheckVersionInfo
 )
@@ -97,22 +98,24 @@ foreach ($item in $Path) {
         }
     }
 
-    # Scan printable ASCII runs.
-    $asciiSb = [Text.StringBuilder]::new()
-    foreach ($m in $asciiRunsRx.Matches($raw)) {
-        [void]$asciiSb.Append($m.Value)
-        [void]$asciiSb.Append("`n")
-    }
-    Test-Text ($asciiSb.ToString()) "$name (ASCII)" $IsSetup.IsPresent $hits
+    if (!$CompressedSetup) {
+        # Scan printable ASCII runs.
+        $asciiSb = [Text.StringBuilder]::new()
+        foreach ($m in $asciiRunsRx.Matches($raw)) {
+            [void]$asciiSb.Append($m.Value)
+            [void]$asciiSb.Append("`n")
+        }
+        Test-Text ($asciiSb.ToString()) "$name (ASCII)" $IsSetup.IsPresent $hits
 
-    # Scan printable UTF-16LE runs (both alignments are matched naturally by regex).
-    $u16Sb = [Text.StringBuilder]::new()
-    foreach ($m in $u16RunsRx.Matches($raw)) {
-        $slice = [Text.Encoding]::Unicode.GetString($bytes, $m.Index, $m.Length)
-        [void]$u16Sb.Append($slice)
-        [void]$u16Sb.Append("`n")
+        # Scan printable UTF-16LE runs (both alignments are matched naturally by regex).
+        $u16Sb = [Text.StringBuilder]::new()
+        foreach ($m in $u16RunsRx.Matches($raw)) {
+            $slice = [Text.Encoding]::Unicode.GetString($bytes, $m.Index, $m.Length)
+            [void]$u16Sb.Append($slice)
+            [void]$u16Sb.Append("`n")
+        }
+        Test-Text ($u16Sb.ToString()) "$name (UTF-16)" $IsSetup.IsPresent $hits
     }
-    Test-Text ($u16Sb.ToString()) "$name (UTF-16)" $IsSetup.IsPresent $hits
 
     # Verify CodeView RSDS PDB entry has no directory path.
     if ($CheckPdb) {
