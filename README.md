@@ -1,0 +1,88 @@
+# Screenz
+
+Screenz is a native Rust screenshot tool for Windows. It freezes displays immediately for region capture, stitches scrolling pages automatically or manually, and keeps a local history with a built-in editor. Captures stay on your computer, with no telemetry and no account required.
+
+![Screenz editor](docs/screens/editor-top-bar.png)
+
+Welcome window shown on first install:
+
+![Screenz Welcome window](docs/screens/welcome-100.png)
+
+Built-in quick reference in Settings > Help:
+
+![Screenz Settings Help page](docs/screens/settings-help-100.png)
+
+## Features
+
+- **Edge widget**: a thin strip on any screen edge that opens on hover and can be dragged to any edge or monitor.
+- **Region capture**: freezes all monitors immediately using Desktop Duplication and Direct3D 11, then copies the selected region to the clipboard.
+- **Scrolling capture**: captures long pages automatically or as you scroll manually, with a live preview, undo support, and overlap verification.
+- **Local history and editor**: browse recent captures locally, crop, blur, draw arrows and boxes, add text, and pick exact screen colors with an eyedropper magnifier.
+- **Signed updates**: background update checks (on by default; you can turn them off in Settings > Updates) read a signed manifest (`latest.json` and `latest.json.sig`) from GitHub over HTTPS with cookies and authentication disabled. Screenz downloads a verified newer installer in the background and installs it only when you choose to update.
+
+## Install
+
+1. Open the [latest release page](https://github.com/ScottN-PV/screenz-releases/releases/latest).
+2. Download `Screenz-Setup-<version>.exe`.
+3. Run the installer. Screenz installs for the current Windows user (`%LOCALAPPDATA%\Programs\Screenz`) and does not require administrator rights.
+
+Because Screenz does not use a commercial Authenticode certificate, Windows Defender SmartScreen may show a warning on first run. Select **More info** and then **Run anyway**, and optionally verify the installer SHA-256 hash against the `sha256` field in `latest.json` on the same release page.
+
+## Build from source
+
+### Prerequisites
+
+- **OS**: Windows 10 or Windows 11 (64-bit, `x86_64-pc-windows-msvc`).
+- **Rust toolchain**: `1.100.0` with `clippy` and `rustfmt` (pinned in [rust-toolchain.toml](rust-toolchain.toml); `rustup` installs it automatically).
+- **C++ / Windows SDK**: Visual Studio Build Tools with the **Desktop development with C++** workload and a **Windows 10 or 11 SDK** (provides the MSVC linker and `rc.exe` used by `crates/screenz/build.rs`).
+- **Git**: used by `build.rs` to embed the commit hash in the executable.
+
+### Commands
+
+Clone the repository and run the release build and test suite from the workspace root:
+
+```powershell
+git clone https://github.com/ScottN-PV/screenz.git
+cd screenz
+cargo build -j 1 --locked --release -p screenz
+cargo test --workspace -j 1 -- --test-threads=2
+```
+
+The compiled executable is at `target\release\screenz.exe`.
+
+To check formatting and lints:
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -j 1 -- -D warnings
+```
+
+## Crate map
+
+| Path | Role |
+| --- | --- |
+| `crates/screenz` | Main Windows GUI application: edge widget, tray icon, hotkeys, clipboard, sound, scrolling HUD, local history, editor, eyedropper, Settings, Welcome window, and signed updater. |
+| `crates/screenz-core` | Platform-independent image buffers (`Bgra8Image`), pixel helpers, rectangles, and statistics. |
+| `crates/screenz-stitch` | Scrolling capture stitcher: overlap alignment, stationary/translucent overlay detection, patch masks, and undo history. |
+| `crates/screenz-win` | Windows capture and display layer: DXGI Desktop Duplication, Direct3D 11 / DirectComposition overlays, standalone WGC and GDI capture types (not used by the app), DPI, monitor layout, and system event handling. |
+| `installer` | Inno Setup script (`Screenz.iss`) and PowerShell packaging, import-audit, and privacy-check scripts. |
+| `tools/scroll-corpus` | Synthetic scrolling test fixtures used by `screenz-stitch` and `screenz` tests. The Python fixture-generation scripts (`glass.py`, `render.py`) need Python, Pillow, Playwright, and Microsoft Edge; a normal build and `cargo test --workspace` do not need them. |
+
+## License
+
+Screenz is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+
+Screenz is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the [GNU General Public License](LICENSE) for more details.
+
+Copyright (C) 2026 Screenz contributors.
+
+- Third-party component notices: [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)
+- Contributions: [CONTRIBUTING.md](CONTRIBUTING.md) and the [Screenz Contributor Agreement](CLA.md)
+- Name and icon: [TRADEMARKS.md](TRADEMARKS.md)
+
+Source repository: [github.com/ScottN-PV/screenz](https://github.com/ScottN-PV/screenz)  
+Binary releases: [github.com/ScottN-PV/screenz-releases](https://github.com/ScottN-PV/screenz-releases)
+
+## How Screenz pays for itself
+
+The Screenz app in this repository is free and open source under the GNU General Public License, version 3 or later. The project does not withdraw this license from versions that it released under it. To pay for the work, the project may later offer optional paid services, for example hosted sharing or team features, or separately licensed editions or components.

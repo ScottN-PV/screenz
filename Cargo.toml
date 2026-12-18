@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/screenz",
+    "crates/screenz-core",
+    "crates/screenz-stitch",
+    "crates/screenz-win",
+]
+
+[workspace.package]
+version = "0.12.0"
+edition = "2024"
+authors = ["Screenz contributors"]
+repository = "https://github.com/ScottN-PV/screenz"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+screenz-stitch = { path = "crates/screenz-stitch" }
+screenz-core = { path = "crates/screenz-core" }
+screenz-win = { path = "crates/screenz-win" }
+windows = "0.101.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

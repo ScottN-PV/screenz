@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#fdfdfd;color:#262833;--bg:255 255 255;--line:145 151 160;--blur:16px;--sat:1.08;font:14px/20px "Segoe UI"}
+body.dark{background:#17191d;color:#eee;--bg:30 32 36;--line:111 115 121;--blur:12px;--sat:1.14}
+section{width:720px;height:720px;position:relative;overflow:hidden;display:inline-block;vertical-align:top}
+main{width:720px;position:relative;padding:0 24px}
+article{padding:10px 16px;margin-bottom:12px;border-radius:10px;background:#5e8cc212}
+article:nth-child(odd){margin-left:96px;background:#488bd21f}
+pre,table{font:13px/20px Consolas;background:#82889321;padding:8px;width:100%;margin:8px 0;border-radius:4px}
+td{padding:2px 6px}
+aside,footer{position:absolute;background:rgb(var(--bg)/.8);backdrop-filter:blur(var(--blur)) saturate(var(--sat));border:1px solid rgb(var(--line)/.6);box-shadow:0 2px 5px #0002;display:flex;align-items:center}
+aside{width:105px;height:24px;left:308px;bottom:20px;justify-content:center;gap:6px;font:12px "Segoe UI";border-radius:999px}
+aside:before{content:"";border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);width:6px;height:6px;margin-top:-3px}
+footer{bottom:0;left:68px;width:584px;height:96px;padding:12px;border-radius:16px}
+footer:after{content:"↑";background:#2873cb;color:white;font-size:18px;padding:6px 10px;border-radius:16px;margin-left:auto}
+footer+aside{bottom:112px}
+</style>
+<body>
+<script>
+let params=new URLSearchParams(location.search)
+document.body.className=params.get("theme")
+let text=Array.from({length:32},(_,i)=>`<article><b>${i%2?"Alex":"Robin"} · ${10+i}:0${i%10}</b><br>
+I checked run ${114+i} for sample ${17*i+6}. The ${["April","June","October","July"][i%4]} data includes ${i*71+15} records.
+Use the last ${i+3} observations to compare the responses across regions. Which test should we run next?
+${i%3==1?`<pre>let changes = logs.iter().skip(${i*11});\nlet total = changes.map(|x| x.count).sum(); // ${i*38+44}</pre>`:i%3==0?`<table><tr><td>Case ${i}</td><td>Run time</td><td>Samples</td></tr><tr><td>Case ${i+1}</td><td>${80+i} ms</td><td>${i*22+14}</td></tr></table>`:""}</article>`).join("")
+if (params.has("source")) document.body.innerHTML='<main>'+text+'</main>'
+else for(let y of params.get('positions').split(',')){
+ for(let mode of [0,1,2]){
+  let s=document.createElement("section")
+  s.style.background="url("+params.get("doc")+") 0 -"+y+"px / 720px 3820px no-repeat"
+  s.innerHTML=(mode==2?'<footer>Send a message</footer>':'')+(mode?'<aside>Scroll to end</aside>':'')
+  document.body.appendChild(s)
+ }
+}
+</script>

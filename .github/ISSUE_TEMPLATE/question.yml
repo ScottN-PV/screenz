@@ -1,0 +1,11 @@
+name: Question
+description: Ask a question about Screenz, its license, or the use of its name and icon
+labels: ["question"]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+      description: For a question about the name or the icon, describe the use that you plan.
+    validations:
+      required: true

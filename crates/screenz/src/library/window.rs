@@ -1,0 +1,1363 @@
+use super::{
+    Command, Session, View, actions,
+    layout::Area,
+    loader::{DECODED, Loader},
+    paint::Surface,
+};
+use crate::{
+    Result,
+    geometry::scaled,
+    history::{Shared, codec::Apartment, files::Folder},
+    log,
+};
+use std::{
+    cell::{Cell, RefCell},
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    sync::atomic::Ordering,
+    time::Instant,
+};
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::{Dwm::*, Gdi::*},
+        System::{Com::COINIT_APARTMENTTHREADED, LibraryLoader::GetModuleHandleW},
+        UI::{HiDpi::*, WindowsAndMessaging::*},
+    },
+    core::w,
+};
+
+pub const FRONT: u32 = WM_APP + 82;
+pub const LOST: u32 = WM_APP + 83;
+pub const DONE: u32 = WM_APP + 87;
+pub(super) const EDIT_SAVED: u32 = WM_APP + 88;
+pub const CHANGED: u32 = WM_APP + 85;
+pub const PICK_DONE: u32 = WM_APP + 91;
+const DPI_CHANGED: u32 = WM_APP + 92;
+const SIZE_CHANGED: u32 = WM_APP + 84;
+
+#[derive(Default)]
+pub struct Probe {
+    pub first_ms: f64,
+    pub loaded_ms: f64,
+    #[cfg(test)]
+    pub memory: usize,
+    #[cfg(test)]
+    pub visible: bool,
+    #[cfg(test)]
+    hidden_start: bool,
+}
+#[cfg(test)]
+pub fn memory() -> usize {
+    use windows::Win32::System::{ProcessStatus::*, Threading::GetCurrentProcess};
+    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+    unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut counters,
+            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        )
+        .unwrap();
+    }
+    counters.WorkingSetSize
+}
+mod text;
+struct ModalGuard<'a>(&'a Cell<bool>);
+impl Drop for ModalGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+struct Window {
+    text: RefCell<Option<text::TextBox>>,
+    hwnd: HWND,
+    frame: RefCell<Option<Surface>>,
+    session: RefCell<Option<Session>>,
+    pending: Cell<u32>,
+    notice_deadline: Cell<Option<Instant>>,
+    closing: Cell<bool>,
+    close_after_action: Cell<bool>,
+    modal: Cell<bool>,
+    restoring: Cell<bool>,
+    clear_focus_pending: Cell<bool>,
+}
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.text.take();
+        unsafe {
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+fn clears_focus_message(msg: u32) -> bool {
+    matches!(
+        msg,
+        WM_KILLFOCUS
+            | WM_NCLBUTTONDOWN
+            | WM_NCRBUTTONDOWN
+            | WM_NCMBUTTONDOWN
+            | WM_NCXBUTTONDOWN
+            | WM_XBUTTONDOWN
+            | WM_ENTERMENULOOP
+            | WM_INITMENUPOPUP
+            | WM_SYSCOMMAND
+    )
+}
+
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let state = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Window).as_ref();
+        match msg {
+            WM_SETFOCUS => {
+                if let Some(w) = state {
+                    w.restore_text_focus();
+                }
+            }
+            m if clears_focus_message(m) => {
+                if let Some(w) = state {
+                    w.on_focus_clearing_message(m);
+                }
+            }
+            WM_ACTIVATE if (wp.0 & 0xffff) == WA_INACTIVE as usize => {
+                if let Some(w) = state {
+                    w.clear_focus_now_or_later();
+                }
+            }
+            FRONT => {
+                if state.is_some_and(|w| w.closing.get()) {
+                    return LRESULT(0);
+                }
+                if let Some(w) = state {
+                    w.close_after_action.set(false);
+                }
+                if let Some(window) = state
+                    && let Ok(slot) = window.session.try_borrow()
+                    && let Some(s) = slot.as_ref()
+                {
+                    s.shared.requested.store(false, Ordering::Release);
+                }
+                if let Some(w) = state
+                    && let Err(e) = show_history(w, false)
+                {
+                    log::recovered(format!("history restore: {e}"));
+                }
+                return LRESULT(0);
+            }
+            DECODED | SIZE_CHANGED | CHANGED | DONE | PICK_DONE | EDIT_SAVED | LOST | WM_TIMER
+                if msg != WM_TIMER || wp.0 == 1 =>
+            {
+                if let Some(window) = state {
+                    if msg == WM_TIMER {
+                        let _ = KillTimer(Some(hwnd), 1);
+                        window.notice_deadline.set(None);
+                    }
+                    if let Err(e) = window.service(msg) {
+                        log::recovered(format!("history paint: {e}"));
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut paint);
+                if let Some(state) = state
+                    && let Ok(slot) = state.frame.try_borrow()
+                    && let Some(frame) = slot.as_ref()
+                {
+                    let _ = BitBlt(dc, 0, 0, frame.w, frame.h, Some(frame.dc), 0, 0, SRCCOPY);
+                }
+                let _ = EndPaint(hwnd, &paint);
+                return LRESULT(0);
+            }
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_DPICHANGED => {
+                if let Some(w) = state {
+                    if let Ok(mut frame) = w.frame.try_borrow_mut() {
+                        frame.take();
+                    } else {
+                        let _ = PostMessageW(Some(hwnd), DPI_CHANGED, WPARAM(0), LPARAM(0));
+                    }
+                }
+                if state.is_some_and(|w| w.restoring.get()) {
+                    let _ = PostMessageW(Some(hwnd), SIZE_CHANGED, WPARAM(0), LPARAM(0));
+                    return LRESULT(0);
+                }
+                let r = &*(lp.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let _ = PostMessageW(Some(hwnd), SIZE_CHANGED, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            DPI_CHANGED => {
+                if let Some(w) = state {
+                    if let Ok(mut frame) = w.frame.try_borrow_mut() {
+                        frame.take();
+                        let _ = PostMessageW(Some(hwnd), SIZE_CHANGED, WPARAM(0), LPARAM(0));
+                    } else {
+                        let _ = PostMessageW(Some(hwnd), DPI_CHANGED, WPARAM(0), LPARAM(0));
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_GETMINMAXINFO => {
+                let dpi = GetDpiForWindow(hwnd).max(96);
+                let limits = &mut *(lp.0 as *mut MINMAXINFO);
+                limits.ptMinTrackSize = POINT {
+                    x: scaled(600, dpi),
+                    y: scaled(420, dpi),
+                };
+                return LRESULT(0);
+            }
+            WM_SIZE => {
+                let _ = PostMessageW(Some(hwnd), SIZE_CHANGED, WPARAM(0), LPARAM(0));
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                // ReleaseCapture sends this synchronously. A posted cancel can
+                // arrive after the next press and clear the new drag instead.
+                if let Some(w) = state
+                    && let Err(e) = w.service(LOST)
+                {
+                    log::recovered(format!("history capture loss: {e}"));
+                }
+            }
+            crate::update::REDRAW => {
+                let _ = PostMessageW(Some(hwnd), SIZE_CHANGED, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            crate::update::SAVE => {
+                if let Some(w) = state
+                    && !w.closing.get()
+                {
+                    let has_memory = w.session.try_borrow().is_ok_and(|slot| {
+                        slot.as_ref().is_some_and(|s| {
+                            !s.shared
+                                .session
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .is_empty()
+                        })
+                    });
+                    if has_memory {
+                        if let Ok(mut slot) = w.session.try_borrow_mut()
+                            && let Some(s) = slot.as_mut()
+                        {
+                            s.view.notify("Save your captures first.");
+                        }
+                        let _ = crate::update::request_with(
+                            crate::update::SAVE_FAILED,
+                            crate::update::REFUSE_MEMORY,
+                        );
+                        let _ = PostMessageW(Some(hwnd), SIZE_CHANGED, WPARAM(0), LPARAM(0));
+                        return LRESULT(0);
+                    }
+                    let modal_or_action = w.modal.get()
+                        || !windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd)
+                            .as_bool()
+                        || w.session.try_borrow().map_or(true, |slot| {
+                            slot.as_ref().is_none_or(|s| s.actions.response.is_some())
+                        });
+                    if modal_or_action {
+                        if let Ok(mut slot) = w.session.try_borrow_mut()
+                            && let Some(s) = slot.as_mut()
+                        {
+                            s.view.notify("Finish saving before updating.");
+                        }
+                        let _ = crate::update::request_with(
+                            crate::update::SAVE_FAILED,
+                            crate::update::REFUSE_BUSY,
+                        );
+                        let _ = PostMessageW(Some(hwnd), SIZE_CHANGED, WPARAM(0), LPARAM(0));
+                        return LRESULT(0);
+                    }
+                    let dragging = w.session.try_borrow().map_or(true, |slot| {
+                        slot.as_ref()
+                            .is_none_or(|s| s.view.editor.as_ref().is_some_and(|e| e.dragging()))
+                    });
+                    let ok = !dragging
+                        && w.finish_draft().unwrap_or(false)
+                        && w.session.try_borrow_mut().is_ok_and(|mut slot| {
+                            slot.as_mut()
+                                .is_some_and(|s| s.persist().is_ok() && s.drain_edits().is_ok())
+                        });
+                    if ok {
+                        w.closing.set(true);
+                        PostQuitMessage(0);
+                    } else {
+                        if let Ok(mut slot) = w.session.try_borrow_mut()
+                            && let Some(s) = slot.as_mut()
+                        {
+                            s.view.notify("Cannot update. Save edits first.");
+                        }
+                        let _ = crate::update::request_with(
+                            crate::update::SAVE_FAILED,
+                            crate::update::REFUSE_EDITS,
+                        );
+                        let _ = PostMessageW(Some(hwnd), SIZE_CHANGED, WPARAM(0), LPARAM(0));
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_CLOSE => {
+                if let Some(w) = state {
+                    if let Ok(slot) = w.session.try_borrow()
+                        && let Some(s) = slot.as_ref()
+                        && s.actions.response.is_some()
+                        && !s.shared.stopping.load(Ordering::Acquire)
+                    {
+                        w.close_after_action.set(true);
+                        return LRESULT(0);
+                    }
+                    let check_draft = w.text.try_borrow().is_ok_and(|t| t.is_some())
+                        && w.session.try_borrow_mut().is_ok_and(|slot| {
+                            slot.as_ref()
+                                .is_some_and(|s| !s.shared.stopping.load(Ordering::Acquire))
+                        });
+                    if check_draft && !w.finish_draft().unwrap_or(false) {
+                        let _ = PostMessageW(Some(hwnd), SIZE_CHANGED, WPARAM(0), LPARAM(0));
+                        return LRESULT(0);
+                    }
+                    if let Ok(mut slot) = w.session.try_borrow_mut()
+                        && let Some(s) = slot.as_mut()
+                        && !s.shared.stopping.load(Ordering::Acquire)
+                        && s.view.request_close()
+                    {
+                        let _ = PostMessageW(Some(hwnd), SIZE_CHANGED, WPARAM(0), LPARAM(0));
+                        return LRESULT(0);
+                    }
+                    w.closing.set(true);
+                }
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+fn drawable(w: i32, h: i32) -> bool {
+    w > 0 && h > 0
+}
+
+fn clamp_window(r: Area, b: Area) -> Area {
+    let w = r.w.min(b.w).max(1);
+    let h = r.h.min(b.h).max(1);
+    Area::new(
+        r.x.clamp(b.x, b.right() - w),
+        r.y.clamp(b.y, b.bottom() - h),
+        w,
+        h,
+    )
+}
+fn placement(state: &str) -> Result<Area> {
+    let saved = state.lines().next().and_then(|line| {
+        let [x, y, w, h]: [i32; 4] = line
+            .split(',')
+            .map(str::parse)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .ok()?
+            .try_into()
+            .ok()?;
+        (x.abs_diff(0) < 1_000_000
+            && y.abs_diff(0) < 1_000_000
+            && (480..=32000).contains(&w)
+            && (320..=32000).contains(&h))
+        .then_some(Area::new(x, y, w, h))
+    });
+    unsafe {
+        let monitor = MonitorFromPoint(
+            saved.map_or(POINT::default(), |r| POINT {
+                x: r.x + r.w / 2,
+                y: r.y + r.h / 2,
+            }),
+            MONITOR_DEFAULTTONEAREST,
+        );
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(monitor, &mut info).ok()?;
+        let mut dpi = GetDpiForSystem();
+        let mut y = 0;
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut y);
+        let r = info.rcWork;
+        let work = Area::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
+        let (w, h) = (scaled(1040, dpi), scaled(720, dpi));
+        Ok(clamp_window(
+            saved.unwrap_or_else(|| {
+                Area::new(work.x + (work.w - w) / 2, work.y + (work.h - h) / 2, w, h)
+            }),
+            work,
+        ))
+    }
+}
+impl Window {
+    fn new(r: Area) -> Result<Box<Self>> {
+        unsafe {
+            let class = WNDCLASSW {
+                style: CS_DBLCLKS,
+                hInstance: GetModuleHandleW(None)?.into(),
+                lpfnWndProc: Some(proc),
+                hIcon: LoadIconW(
+                    Some(GetModuleHandleW(None)?.into()),
+                    windows::core::PCWSTR(1 as _),
+                )
+                .unwrap_or_default(),
+                lpszClassName: crate::identity::HISTORY,
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                ..Default::default()
+            };
+            if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+                return Err(windows::core::Error::from_thread().into());
+            }
+            let hwnd = CreateWindowExW(
+                if cfg!(test) {
+                    WS_EX_APPWINDOW | WS_EX_NOACTIVATE
+                } else {
+                    WS_EX_APPWINDOW
+                },
+                class.lpszClassName,
+                crate::identity::TITLE,
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                None,
+                None,
+                Some(class.hInstance),
+                None,
+            )?;
+
+            screenz_win::enable_dark_title_bar(hwnd);
+            let dark = 1i32;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&raw const dark).cast(),
+                4,
+            );
+            let window = Box::new(Self {
+                hwnd,
+                text: Default::default(),
+                frame: Default::default(),
+                session: Default::default(),
+                pending: Cell::new(0),
+                notice_deadline: Cell::new(None),
+                closing: Cell::new(false),
+                close_after_action: Cell::new(false),
+                modal: Cell::new(false),
+                restoring: Cell::new(false),
+                clear_focus_pending: Cell::new(false),
+            });
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const *window) as isize);
+            Ok(window)
+        }
+    }
+
+    fn clear_focus_now_or_later(&self) {
+        if let Ok(mut slot) = self.session.try_borrow_mut() {
+            self.clear_focus_pending.set(false);
+            if let Some(s) = slot.as_mut()
+                && s.view.clear_focus()
+            {
+                unsafe {
+                    let _ = PostMessageW(Some(self.hwnd), SIZE_CHANGED, WPARAM(0), LPARAM(0));
+                }
+            }
+        } else {
+            self.clear_focus_pending.set(true);
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), SIZE_CHANGED, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn on_focus_clearing_message(&self, msg: u32) {
+        if clears_focus_message(msg) {
+            self.clear_focus_now_or_later();
+        }
+    }
+
+    fn with_session<T>(&self, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+        let mut slot = self.session.borrow_mut();
+        f(slot.as_mut().ok_or("missing history session")?)
+    }
+
+    fn dispatch(&self, mut msg: MSG, interactive: bool) -> Result<()> {
+        if self.text_key(&mut msg)? {
+            return Ok(());
+        }
+        if msg.hwnd == self.hwnd
+            && interactive
+            && matches!(
+                msg.message,
+                WM_KEYDOWN
+                    | WM_MOUSEMOVE
+                    | WM_LBUTTONDOWN
+                    | WM_LBUTTONUP
+                    | WM_LBUTTONDBLCLK
+                    | WM_RBUTTONDOWN
+                    | WM_RBUTTONUP
+                    | WM_MBUTTONDOWN
+                    | WM_MOUSEWHEEL
+                    | WM_MOUSEHWHEEL
+                    | 0x02a3
+            )
+        {
+            let changed = match self.input(&msg) {
+                Ok(redraw) => redraw,
+                Err(e) => {
+                    log::recovered(format!("history action: {e}"));
+                    self.with_session(|s| {
+                        s.view.notify("Action failed");
+                        Ok(())
+                    })?;
+                    true
+                }
+            };
+            self.service(if changed { SIZE_CHANGED } else { 0 })?;
+        } else {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        Ok(())
+    }
+
+    fn input(&self, msg: &MSG) -> Result<bool> {
+        if matches!(
+            msg.message,
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONUP
+        ) {
+            if self.text.borrow().is_some() && msg.message == WM_LBUTTONDOWN {
+                let p = (
+                    msg.lParam.0 as i16 as i32,
+                    (msg.lParam.0 >> 16) as i16 as i32,
+                );
+                if self.with_session(|s| {
+                    Ok(matches!(
+                        s.view.button_at(p),
+                        Some(super::Action::Copy | super::Action::Save)
+                    ))
+                })? {
+                    self.with_session(|s| {
+                        s.view.clear_focus();
+                        s.view.notify("Finish the edit first");
+                        Ok(())
+                    })?;
+                    return Ok(true);
+                }
+            }
+            if !self.finish_draft()? {
+                return Ok(true);
+            }
+        }
+        let redraw = self.with_session(|s| s.input(msg))?;
+        while let Some(command) = self.with_session(|s| Ok(s.actions.command.take()))? {
+            if matches!(command, Command::Pick) {
+                let shared = self.with_session(|s| Ok(s.shared.clone()))?;
+                let (tx, rx) = std::sync::mpsc::channel();
+                let req = super::picker::PickRequest {
+                    editor_hwnd: self.hwnd.0 as isize,
+                    reply: tx,
+                };
+                if shared.request_pick(req).is_ok() {
+                    self.with_session(|s| {
+                        s.actions.pick_rx = Some(rx);
+                        Ok(())
+                    })?;
+                } else {
+                    self.with_session(|s| {
+                        s.view.notify("Cannot pick color right now");
+                        Ok(())
+                    })?;
+                }
+                continue;
+            }
+            if let Command::Menu(key) = command {
+                let edited = self.with_session(|s| {
+                    Ok(s.view.docs.get(&key).is_some_and(|d| !d.doc.0.is_empty()))
+                })?;
+                self.modal.set(true);
+                let _modal = ModalGuard(&self.modal);
+                let picked = actions::menu(self.hwnd, edited)?;
+                drop(_modal);
+                if let Some(action) = picked {
+                    self.with_session(|s| s.menu_action(key, action))?;
+                }
+                continue;
+            }
+            let (folder, shared) =
+                self.with_session(|s| Ok((s.folder.clone(), s.shared.clone())))?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let owner = self.hwnd.0 as isize;
+            match command {
+                Command::Menu(_) | Command::Pick => unreachable!(),
+                Command::Copy(key, generation) => {
+                    let source = self.with_session(|s| actions::Source::current(&s.view, key))?;
+                    let state = shared.clone();
+                    shared.spawn("Screenz copy", move || {
+                        if let Err(e) = actions::copy(&folder, key, source)
+                            .and_then(|item| state.request_copy(generation, item, tx.clone()))
+                        {
+                            log::recovered(format!("history copy: {e}"));
+                            state.complete(tx, "Copy failed");
+                        }
+                    })?;
+                }
+                Command::Save(key, stamp, last) => {
+                    let source = self.with_session(|s| actions::Source::current(&s.view, key))?;
+                    self.modal.set(true);
+                    let _modal = ModalGuard(&self.modal);
+                    let chosen = actions::choose(self.hwnd, &stamp, &last)?;
+                    drop(_modal);
+                    let Some((path, format)) = chosen else {
+                        continue;
+                    };
+                    if let Some(parent) = path.parent() {
+                        self.with_session(|s| {
+                            s.last = parent.to_owned();
+                            Ok(())
+                        })?;
+                    }
+                    let state = shared.clone();
+                    shared.spawn("Screenz export", move || {
+                        let message = actions::save(&folder, key, &path, format, source)
+                            .unwrap_or_else(|e| {
+                                log::record(format!("history export: {e}"));
+                                actions::save_failure(e.as_ref())
+                            });
+                        state.complete(tx, message);
+                    })?;
+                }
+                Command::Delete(key) => {
+                    let state = shared.clone();
+                    shared.spawn("Screenz recycle", move || {
+                        let message = Apartment::new(COINIT_APARTMENTTHREADED)
+                            .and_then(|_com| actions::recycle(HWND(owner as _), &folder, key))
+                            .unwrap_or_else(|e| {
+                                log::record(format!("history delete: {e}"));
+                                "Delete failed"
+                            });
+                        state.changed.store(true, Ordering::Release);
+                        let _ = state.post(&state.window, CHANGED);
+                        state.complete(tx, message);
+                    })?;
+                }
+            }
+            self.with_session(|s| {
+                s.actions.response = Some(rx);
+                Ok(())
+            })?;
+        }
+        Ok(redraw)
+    }
+
+    fn service(&self, msg: u32) -> Result<()> {
+        const PAINT: u32 = 1;
+        const RECEIVE: u32 = 2;
+        const REFRESH: u32 = 4;
+        const CANCEL: u32 = 8;
+        const EXPIRE: u32 = 16;
+        const FINISH: u32 = 32;
+        const PICK: u32 = 64;
+        self.pending.set(
+            self.pending.get()
+                | match msg {
+                    DONE => FINISH,
+                    PICK_DONE => PICK,
+                    DECODED => RECEIVE,
+                    CHANGED => REFRESH,
+                    LOST => CANCEL,
+                    WM_TIMER => EXPIRE,
+                    0 => 0,
+                    _ => PAINT,
+                },
+        );
+        let Ok(mut slot) = self.session.try_borrow_mut() else {
+            return Ok(());
+        };
+        let Some(s) = slot.as_mut() else {
+            return Ok(());
+        };
+        while self.pending.get() != 0 || self.clear_focus_pending.get() {
+            let bits = self.pending.replace(0);
+            let mut redraw = bits & PAINT != 0;
+            if self.clear_focus_pending.replace(false) && s.view.clear_focus() {
+                redraw = true;
+            }
+            if bits & FINISH != 0
+                && let Some(rx) = &s.actions.response
+                && let Ok(message) = rx.try_recv()
+            {
+                s.actions.response = None;
+                s.view.clear_focus();
+                if self.close_after_action.replace(false)
+                    && matches!(
+                        message,
+                        "Copied" | "Saved" | "Moved to Recycle Bin" | "Deleted permanently"
+                    )
+                {
+                    unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))? };
+                }
+                s.view.notify(message);
+                redraw = true;
+            }
+            if bits & PICK != 0
+                && let Some(rx) = &s.actions.pick_rx
+                && let Ok(outcome) = rx.try_recv()
+            {
+                s.actions.pick_rx = None;
+                match outcome {
+                    super::picker::PickOutcome::Picked { rgb, copied } => {
+                        if let Some(e) = &mut s.view.editor {
+                            e.last_picked = Some(rgb);
+                            e.color_panel = Some(super::picker::ColorPanel::new(rgb, copied));
+                        }
+                    }
+                    super::picker::PickOutcome::Cancelled => {}
+                    super::picker::PickOutcome::Failed(msg) => {
+                        s.view.notify(msg);
+                    }
+                }
+                redraw = true;
+            }
+            if bits & CANCEL != 0
+                && let Some(canvas) = &mut s.view.canvas
+            {
+                canvas.drag = None;
+                if let Some(e) = &mut s.view.editor
+                    && e.dragging()
+                {
+                    e.cancel_drag();
+                    redraw = true;
+                }
+            }
+            if bits & RECEIVE != 0 {
+                redraw |= s.view.receive(&s.loader);
+            }
+            if bits & REFRESH != 0 && s.shared.changed.load(Ordering::Acquire) {
+                if let Err(e) = s.refresh() {
+                    log::recovered(format!("history refresh: {e}"));
+                    s.view.notify("Refresh failed");
+                }
+                redraw = true;
+            }
+            if bits & EXPIRE != 0 {
+                let now = Instant::now();
+                if s.view.notice_deadline().is_some_and(|t| now >= t) {
+                    s.view.notice = None;
+                    redraw = true;
+                }
+                if let Some(e) = &mut s.view.editor
+                    && let Some(panel) = &mut e.color_panel
+                    && panel.expire(now)
+                {
+                    redraw = true;
+                }
+            }
+            redraw |= s.advance_saves();
+            let panel_deadline = s
+                .view
+                .editor
+                .as_ref()
+                .and_then(|e| e.color_panel.as_ref())
+                .and_then(super::picker::ColorPanel::next_deadline);
+            self.timer(
+                s.view
+                    .notice_deadline()
+                    .into_iter()
+                    .chain(s.view.saves.deadline())
+                    .chain(panel_deadline)
+                    .min(),
+            )?;
+            if redraw {
+                self.draw(s)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn timer(&self, deadline: Option<Instant>) -> Result<()> {
+        if self.notice_deadline.get() == deadline {
+            return Ok(());
+        }
+        unsafe {
+            if let Some(t) = deadline {
+                let ms = t
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .max(1) as u32;
+                if SetTimer(Some(self.hwnd), 1, ms, None) == 0 {
+                    return Err("history timer".into());
+                }
+            } else {
+                let _ = KillTimer(Some(self.hwnd), 1);
+            }
+        }
+        self.notice_deadline.set(deadline);
+        Ok(())
+    }
+
+    fn draw(&self, s: &mut Session) -> Result<()> {
+        unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                s.view.warning_painted(false);
+                return Ok(());
+            }
+            let mut r = RECT::default();
+            GetClientRect(self.hwnd, &mut r)?;
+            let (w, h) = (r.right, r.bottom);
+            if !drawable(w, h) {
+                s.view.warning_painted(false);
+                return Ok(());
+            }
+            let dpi = GetDpiForWindow(self.hwnd).max(96);
+            let Ok(mut slot) = self.frame.try_borrow_mut() else {
+                let _ = PostMessageW(Some(self.hwnd), SIZE_CHANGED, WPARAM(0), LPARAM(0));
+                return Ok(());
+            };
+            if slot.as_ref().is_none_or(|f| f.w != w || f.h != h) || s.view.grid.dpi != dpi {
+                if s.view.grid.dpi != dpi
+                    && let Some(e) = &s.view.editor
+                {
+                    e.backing.borrow_mut().take();
+                }
+                *slot = Some(Surface::new(w, h)?);
+                s.view.grid.layout(w, h, dpi);
+            }
+            s.view.sync(&mut s.loader, &s.shared);
+            if let Some(frame) = slot.as_mut() {
+                frame.draw(&s.view);
+            }
+            let dirty = slot.as_ref().and_then(|f| f.damage).map(|r| RECT {
+                left: r.x,
+                top: r.y,
+                right: r.right(),
+                bottom: r.bottom(),
+            });
+            if let Some(r) = slot.as_ref().and_then(|f| f.header_damage) {
+                let header = RECT {
+                    left: r.x,
+                    top: r.y,
+                    right: r.right(),
+                    bottom: r.bottom(),
+                };
+                let _ = InvalidateRect(Some(self.hwnd), Some(&header), false);
+            }
+            drop(slot);
+            self.update_text(&s.view)?;
+            let _ = InvalidateRect(
+                Some(self.hwnd),
+                dirty.as_ref().map(std::ptr::from_ref),
+                false,
+            );
+            if UpdateWindow(self.hwnd).as_bool()
+                && s.view.notice.is_some()
+                && IsWindowVisible(self.hwnd).as_bool()
+            {
+                s.view.warning_painted(true);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&self, settings: &Path) -> Result<()> {
+        let text = self.commit_text();
+        let mut s = self.session.take().ok_or("missing session")?;
+        let saved = s.drain_edits();
+        text?;
+        saved?;
+        self.remember(settings, &s.last)
+    }
+
+    fn remember(&self, path: &Path, last: &Path) -> Result<()> {
+        let mut p = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetWindowPlacement(self.hwnd, &mut p)? };
+        let r = p.rcNormalPosition;
+        fs::write(
+            path,
+            format!(
+                "{},{},{},{}\n{}",
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                last.display()
+            ),
+        )?;
+        Ok(())
+    }
+}
+
+fn show_history(window: &Window, no_activate: bool) -> Result<RECT> {
+    let hwnd = window.hwnd;
+    unsafe {
+        let how = if no_activate {
+            SW_SHOWNOACTIVATE
+        } else if IsIconic(hwnd).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        let _ = ShowWindow(hwnd, how);
+        if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, how);
+        }
+        if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_invalid() {
+            let r = placement("")?;
+            // placement already uses physical pixels at the destination DPI.
+            window.restoring.set(true);
+            let moved = SetWindowPos(
+                hwnd,
+                None,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            window.restoring.set(false);
+            moved?;
+        }
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect)?;
+        if !no_activate && !cfg!(test) {
+            let _ = SetForegroundWindow(hwnd);
+        }
+        Ok(rect)
+    }
+}
+
+pub fn run(
+    path: PathBuf,
+    shared: &Arc<Shared>,
+    hotkey: String,
+    mut probe: Option<&mut Probe>,
+) -> Result<()> {
+    let started = Instant::now();
+    shared.changed.store(false, Ordering::Release);
+    let session = shared.session.clone();
+    let index_path = path.clone();
+    let scan_job = std::thread::Builder::new()
+        .name("Screenz index".into())
+        .spawn(move || {
+            let load = || -> Result<_> {
+                let mut folder = Folder::open(&index_path)?;
+                folder.session = session;
+                let mut grid = super::layout::Grid::default();
+                grid.update(folder.scan()?);
+                Ok((folder, grid))
+            };
+            load().map_err(|e| e.to_string())
+        })?;
+    let settings = path.with_file_name("history-window.txt");
+    let state = if probe.is_none() {
+        fs::read_to_string(&settings).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let window = Window::new(placement(&state)?)?;
+    let hwnd = window.hwnd;
+    shared.window.store(hwnd.0 as isize, Ordering::Release);
+    if shared.stopping.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    #[cfg(test)]
+    let phase = || started.elapsed().as_secs_f64() * 1000.;
+    #[cfg(test)]
+    let create = phase();
+    let (folder, grid) = scan_job
+        .join()
+        .map_err(|_| "history index thread stopped")??;
+    let s = Session {
+        last_mark_delete: None,
+        hwnd,
+        folder: Arc::new(folder),
+        actions: Default::default(),
+        shared: shared.clone(),
+        view: View {
+            grid,
+            empty: if hotkey.is_empty() {
+                "Use Capture region to make a capture.".into()
+            } else {
+                format!("Press {hotkey} to capture a region.")
+            },
+            ..Default::default()
+        },
+        loader: Loader::with_session(path, hwnd, shared.session.clone())?,
+        last: PathBuf::from(state.lines().nth(1).unwrap_or_default()),
+    };
+    #[cfg(test)]
+    let scan = phase();
+    let mut s = s;
+    s.open_pending();
+    window.session.replace(Some(s));
+    window.service(SIZE_CHANGED)?;
+    window.service(CHANGED)?;
+    #[cfg(test)]
+    let draw = phase();
+    let no_activate = probe.is_some();
+    #[cfg(test)]
+    let no_activate = no_activate && !probe.as_ref().unwrap().hidden_start;
+    let r = show_history(&window, no_activate)?;
+    unsafe {
+        let _ = UpdateWindow(hwnd);
+    }
+    let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+    let count = window.with_session(|s| Ok(s.view.grid.items.len()))?;
+    log::record(format!(
+        "history visible={visible} rect=({},{},{},{}) items={count}",
+        r.left, r.top, r.right, r.bottom
+    ));
+    if let Some(p) = probe.as_deref_mut() {
+        #[cfg(test)]
+        {
+            p.visible = visible;
+        }
+        p.first_ms = started.elapsed().as_secs_f64() * 1000.;
+        #[cfg(test)]
+        println!(
+            "create {create:.2}, scan {:.2}, draw {:.2}, show {:.2}",
+            scan - create,
+            draw - scan,
+            p.first_ms - draw
+        );
+    }
+    let _com = Apartment::new(COINIT_APARTMENTTHREADED)?;
+    let mut msg = MSG::default();
+    loop {
+        let status = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
+        if status < 0 {
+            return Err(windows::core::Error::from_thread().into());
+        }
+        if status == 0 {
+            break;
+        }
+        window.dispatch(msg, probe.is_none())?;
+        if let Some(p) = probe.as_deref_mut() {
+            let slot = window.session.borrow();
+            let s = slot.as_ref().ok_or("missing session")?;
+            if started.elapsed().as_secs() > 5 {
+                return Err("history probe timeout".into());
+            }
+            if s.view.thumbs.len() == s.view.grid.visible().count() {
+                if s.view.thumbs.values().any(Option::is_none) {
+                    return Err("preview decode failed".into());
+                }
+                p.loaded_ms = started.elapsed().as_secs_f64() * 1000.;
+                #[cfg(test)]
+                {
+                    p.memory = memory();
+                }
+                break;
+            }
+        }
+    }
+    if probe.is_none() {
+        window.finish(&settings)?;
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "launched by history_hidden_start with a hidden startup flag"]
+    fn hidden_start_child() {
+        use windows::Win32::System::Threading::*;
+        let mut info = STARTUPINFOW::default();
+        unsafe {
+            GetStartupInfoW(&mut info);
+        }
+        if !info.dwFlags.contains(STARTF_USESHOWWINDOW)
+            || info.wShowWindow != SW_HIDE.0 as u16
+            || !std::env::args().any(|a| a == "library::window::tests::hidden_start_child")
+        {
+            return;
+        }
+        screenz_win::enable_per_monitor_dpi_v2().unwrap();
+        let tmp = crate::history::files::Temp::new();
+        let shared = Arc::new(Shared::default());
+        let mut probe = Probe {
+            hidden_start: true,
+            ..Default::default()
+        };
+        run(tmp.0.clone(), &shared, String::new(), Some(&mut probe)).unwrap();
+        drop(tmp);
+        if !probe.visible {
+            std::process::exit(74);
+        }
+        let w = Window::new(Area::new(50000, 400, 800, 600)).unwrap();
+        unsafe {
+            SendMessageW(w.hwnd, FRONT, None, None);
+            assert!(IsWindowVisible(w.hwnd).as_bool());
+            assert!(!MonitorFromWindow(w.hwnd, MONITOR_DEFAULTTONULL).is_invalid());
+            let expected = placement("").unwrap();
+            let mut actual = RECT::default();
+            GetWindowRect(w.hwnd, &mut actual).unwrap();
+            if (actual.right - actual.left, actual.bottom - actual.top) != (expected.w, expected.h)
+            {
+                std::process::exit(75);
+            }
+        }
+        drop(w);
+        std::process::exit(73);
+    }
+
+    #[test]
+    #[ignore = "needs a visible window on a real display"]
+    fn history_hidden_start() -> Result<()> {
+        use windows::{Win32::System::Threading::*, core::PWSTR};
+        let exe = std::env::current_exe()?;
+        let mut command: Vec<_> = format!(
+            r#""{}" --exact library::window::tests::hidden_start_child --ignored --nocapture"#,
+            exe.display()
+        )
+        .encode_utf16()
+        .chain([0])
+        .collect();
+        let si = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            dwFlags: STARTF_USESHOWWINDOW,
+            wShowWindow: SW_HIDE.0 as u16,
+            ..Default::default()
+        };
+        let mut child = PROCESS_INFORMATION::default();
+        unsafe {
+            CreateProcessW(
+                None,
+                Some(PWSTR(command.as_mut_ptr())),
+                None,
+                None,
+                false,
+                CREATE_NO_WINDOW,
+                None,
+                None,
+                &si,
+                &mut child,
+            )?;
+            CloseHandle(child.hThread)?;
+            let waited = WaitForSingleObject(child.hProcess, 10000);
+            let mut code = 0;
+            GetExitCodeProcess(child.hProcess, &mut code)?;
+            CloseHandle(child.hProcess)?;
+            assert_eq!(waited, WAIT_OBJECT_0);
+            assert_eq!(code, 73, "hidden start failed");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn skip_empty_client_until_restored() {
+        for (w, h) in [(0, 100), (10, 0), (0, 0)] {
+            assert!(!drawable(w, h));
+        }
+        assert!(drawable(1, 1));
+    }
+    #[test]
+    fn nested_dispatch_refreshes_and_decodes_without_idle_timer() {
+        use crate::history::{
+            codec::Codec,
+            files::{Key, Temp},
+        };
+        let d = Temp::new();
+        let win = Window::new(Area::new(0, 0, 800, 600)).unwrap();
+        let shared = Arc::new(Shared::default());
+        shared.window.store(win.hwnd.0 as isize, Ordering::Release);
+        let folder = Folder::open(&d.0).unwrap();
+        let key = Key {
+            ticks: 133000000000000000,
+            width: 10,
+            height: 10,
+        };
+        folder
+            .save(
+                key,
+                &screenz_core::Bgra8Image::new_zeroed(10, 10).unwrap(),
+                &Codec::new().unwrap(),
+                u64::MAX,
+            )
+            .unwrap();
+        win.session.replace(Some(Session {
+            last_mark_delete: None,
+            hwnd: win.hwnd,
+            folder: Arc::new(folder),
+            actions: Default::default(),
+            shared: shared.clone(),
+            view: View::default(),
+            loader: Loader::new(d.0.clone(), win.hwnd).unwrap(),
+            last: Default::default(),
+        }));
+        shared.changed.store(true, Ordering::Release);
+        shared.post(&shared.window, CHANGED).unwrap();
+        let end = Instant::now() + std::time::Duration::from_secs(3);
+        let mut msg = MSG::default();
+        while win
+            .session
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .view
+            .thumbs
+            .is_empty()
+        {
+            assert!(Instant::now() < end);
+            unsafe {
+                if PeekMessageW(&mut msg, Some(win.hwnd), 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
+        assert!(win.session.borrow().as_ref().unwrap().view.thumbs[&key].is_some());
+        assert!(win.notice_deadline.get().is_none());
+        win.session.borrow_mut().as_mut().unwrap().view.notice = Some(("Test", Instant::now()));
+        win.service(SIZE_CHANGED).unwrap();
+        assert!(win.notice_deadline.get().is_some());
+        unsafe {
+            SendMessageW(win.hwnd, WM_TIMER, Some(WPARAM(1)), None);
+        }
+        assert!(win.notice_deadline.get().is_none());
+        win.with_session(|s| {
+            s.menu_action(
+                Key {
+                    ticks: key.ticks + 1,
+                    ..key
+                },
+                super::super::layout::Action::Delete,
+            )?;
+            assert!(s.actions.command.is_none());
+            Ok(())
+        })
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        win.session.borrow_mut().as_mut().unwrap().actions.response = Some(rx);
+        unsafe {
+            SendMessageW(win.hwnd, WM_CLOSE, None, None);
+        }
+        assert!(win.close_after_action.get());
+        shared.complete(tx, "Save failed");
+        unsafe {
+            SendMessageW(win.hwnd, DONE, None, None);
+        }
+        assert!(!win.closing.get());
+        assert!(!win.close_after_action.get());
+        win.closing.set(true);
+        shared.requested.store(true, Ordering::Release);
+        unsafe {
+            SendMessageW(win.hwnd, FRONT, None, None);
+        }
+        assert!(shared.requested.load(Ordering::Acquire));
+    }
+    #[test]
+    fn missing_monitor_clamps_position_and_size() {
+        assert_eq!(
+            clamp_window(
+                Area::new(2440, 30, 3000, 2000),
+                Area::new(-1280, 0, 1280, 960)
+            ),
+            Area::new(-1280, 0, 1280, 960)
+        );
+    }
+
+    #[test]
+    fn titlebar_xbuttons_and_sysmenu_clear_focus_and_busy_dpichanged_defers() {
+        let dir = crate::history::files::Temp::new();
+        let win = Window::new(Area::new(-31000, -31000, 720, 480)).unwrap();
+        let shared = Arc::new(Shared::default());
+        let folder = Arc::new(Folder::open(&dir.0).unwrap());
+        let loader = Loader::new(dir.0.clone(), win.hwnd).unwrap();
+        *win.session.borrow_mut() = Some(Session {
+            last_mark_delete: None,
+            actions: Default::default(),
+            hwnd: win.hwnd,
+            folder,
+            shared,
+            view: View::default(),
+            loader,
+            last: dir.0.clone(),
+        });
+
+        // Title bar press, X1/X2 press, and Alt+Space menu messages clear button focus.
+        for (msg, wp) in [
+            (WM_XBUTTONDOWN, WPARAM((1usize) << 16)),
+            (WM_XBUTTONDOWN, WPARAM((2usize) << 16)),
+            (WM_NCXBUTTONDOWN, WPARAM((1usize) << 16)),
+            (WM_ENTERMENULOOP, WPARAM(0)),
+            (WM_INITMENUPOPUP, WPARAM(0)),
+        ] {
+            win.session.borrow_mut().as_mut().unwrap().view.focus =
+                Some(super::super::layout::Action::Delete);
+            unsafe {
+                let _ = proc(win.hwnd, msg, wp, LPARAM(0));
+            }
+            assert_eq!(
+                win.session.borrow().as_ref().unwrap().view.focus,
+                None,
+                "message 0x{msg:x} did not clear button focus"
+            );
+        }
+        // Title-bar press (WM_NCLBUTTONDOWN) and Alt+Space menu (WM_SYSCOMMAND) enter blocking OS
+        // modal loops inside DefWindowProcW, so verify via the shared proc handler and route.
+        for msg in [WM_NCLBUTTONDOWN, WM_SYSCOMMAND] {
+            assert!(clears_focus_message(msg));
+            win.session.borrow_mut().as_mut().unwrap().view.focus =
+                Some(super::super::layout::Action::Delete);
+            win.on_focus_clearing_message(msg);
+            assert_eq!(win.session.borrow().as_ref().unwrap().view.focus, None);
+        }
+
+        // WM_DPICHANGED while frame is mutably borrowed does not panic, posts DPI_CHANGED,
+        // and clears the cached frame once the borrow is released.
+        *win.frame.borrow_mut() = Some(Surface::new(32, 32).unwrap());
+        win.restoring.set(true);
+        {
+            let _busy = win.frame.borrow_mut();
+            let rect = RECT {
+                left: -31000,
+                top: -31000,
+                right: -30280,
+                bottom: -30520,
+            };
+            unsafe {
+                let _ = proc(
+                    win.hwnd,
+                    WM_DPICHANGED,
+                    WPARAM(144 | (144 << 16)),
+                    LPARAM((&raw const rect) as isize),
+                );
+            }
+        }
+        assert!(win.frame.borrow().is_some());
+        let mut saw_dpi_retry = false;
+        let mut m = MSG::default();
+        while unsafe { PeekMessageW(&mut m, Some(win.hwnd), 0, 0, PM_REMOVE) }.as_bool() {
+            if m.message == DPI_CHANGED {
+                saw_dpi_retry = true;
+                unsafe {
+                    let _ = proc(win.hwnd, m.message, m.wParam, m.lParam);
+                }
+            }
+        }
+        assert!(saw_dpi_retry);
+        assert!(win.frame.borrow().is_none());
+    }
+}
+
+#[cfg(test)]
+mod arrow_tests;

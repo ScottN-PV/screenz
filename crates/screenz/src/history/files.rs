@@ -1,0 +1,1070 @@
+use super::{
+    LimitReview, Limits,
+    codec::{Codec, Format},
+};
+use crate::Result;
+use screenz_core::Bgra8Image;
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use windows::{
+    Win32::{
+        Foundation::{FILETIME, HANDLE, SYSTEMTIME},
+        Storage::FileSystem::*,
+        System::{
+            SystemInformation::GetSystemTimeAsFileTime,
+            Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+        },
+    },
+    core::HSTRING,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct Key {
+    pub ticks: u64,
+    pub width: u32,
+    pub height: u32,
+}
+pub fn utc_now() -> u64 {
+    let t = unsafe { GetSystemTimeAsFileTime() };
+    u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)
+}
+pub fn local_time(ticks: u64) -> Result<SYSTEMTIME> {
+    let time = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        FileTimeToSystemTime(&time, &mut utc)?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local)?;
+    }
+    Ok(local)
+}
+
+impl Key {
+    pub fn name(self, thumb: bool) -> String {
+        let suffix = if thumb { ".thumb" } else { "" };
+        format!(
+            "screenz-{:018}-{}x{}{suffix}.png",
+            self.ticks, self.width, self.height
+        )
+    }
+    pub fn marks(self) -> String {
+        format!("{}.marks", self.name(false))
+    }
+    fn part(name: &str) -> Option<(Self, usize)> {
+        if let Some(raw) = name.strip_suffix(".marks") {
+            let (key, false) = Self::parse(raw)? else {
+                return None;
+            };
+            return Some((key, 2));
+        }
+        Self::parse(name).map(|(key, thumb)| (key, usize::from(thumb)))
+    }
+    fn parse(name: &str) -> Option<(Self, bool)> {
+        let raw = name.strip_prefix("screenz-")?.strip_suffix(".png")?;
+        let thumb = raw.ends_with(".thumb");
+        let (stamp, size) = raw.strip_suffix(".thumb").unwrap_or(raw).split_once('-')?;
+        let (w, h) = size.split_once('x')?;
+        let key = Self {
+            ticks: stamp.parse().ok()?,
+            width: w.parse().ok()?,
+            height: h.parse().ok()?,
+        };
+        (stamp.len() == 18
+            && key.width > 0
+            && key.height > 0
+            && key.width <= 16384
+            && key.height <= screenz_stitch::MAX_HEIGHT as u32
+            && (key.height <= 16384
+                || u64::from(key.width) * u64::from(key.height) * 4
+                    <= screenz_stitch::MAX_BYTES as u64)
+            && name == key.name(thumb))
+        .then_some((key, thumb))
+    }
+}
+
+fn plain(meta: &fs::Metadata) -> bool {
+    safe_attributes(meta.file_attributes())
+}
+fn safe_attributes(attributes: u32) -> bool {
+    attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+}
+fn regular(meta: &fs::Metadata) -> bool {
+    meta.is_file() && plain(meta)
+}
+
+fn store_part(name: &str) -> bool {
+    let Some((prefix, seq)) = name.strip_suffix(".part").and_then(|s| s.rsplit_once('.')) else {
+        return false;
+    };
+    let Some((base, pid)) = prefix.rsplit_once('.') else {
+        return false;
+    };
+    pid.parse::<u32>()
+        .is_ok_and(|n| n != 0 && n.to_string() == pid)
+        && seq.parse::<u64>().is_ok_and(|n| n.to_string() == seq)
+        && (Key::part(base).is_some() || base == "confirmed-limits.v1")
+}
+
+pub fn atomic_write(temp: &Path, dest: &Path, bytes: &[u8], replace: bool) -> Result<File> {
+    atomic_stream(temp, dest, replace, |file| Ok(file.write_all(bytes)?))
+}
+pub(crate) fn atomic_stream(
+    temp: &Path,
+    dest: &Path,
+    replace: bool,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<File> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .access_mode(FILE_GENERIC_WRITE.0 | DELETE.0)
+        .create_new(true)
+        .share_mode(FILE_SHARE_DELETE.0)
+        .open(temp)?;
+    let result = (|| -> Result<()> {
+        write(&mut file)?;
+        file.sync_all()?;
+        let mut flags = MOVEFILE_WRITE_THROUGH;
+        if replace {
+            flags |= MOVEFILE_REPLACE_EXISTING;
+        }
+        unsafe {
+            MoveFileExW(
+                &HSTRING::from(temp.as_os_str()),
+                &HSTRING::from(dest.as_os_str()),
+                flags,
+            )?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        Folder::remove(&file)?;
+        return Err(e);
+    }
+    Ok(file)
+}
+
+#[derive(Default)]
+pub struct SessionImage {
+    pub png: std::sync::Arc<Vec<u8>>,
+    marks: Option<Vec<u8>>,
+    thumb: Option<Vec<u8>>,
+}
+impl SessionImage {
+    pub fn new(png: Vec<u8>) -> Self {
+        Self {
+            png: std::sync::Arc::new(png),
+            ..Default::default()
+        }
+    }
+}
+pub type SessionImages = std::sync::Arc<Mutex<BTreeMap<Key, SessionImage>>>;
+pub struct Folder {
+    pub session: SessionImages,
+    path: PathBuf,
+    _parents: Vec<File>,
+}
+impl Folder {
+    pub fn open(path: &Path) -> Result<Self> {
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err("invalid history root".into());
+        }
+        let mut parents = Vec::new();
+        let parts: Vec<_> = path.ancestors().filter(|p| p.parent().is_some()).collect();
+        for dir in parts.into_iter().rev() {
+            let open = || {
+                OpenOptions::new()
+                    .access_mode(FILE_READ_ATTRIBUTES.0)
+                    .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+                    .open(dir)
+            };
+            let file = match open() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if let Err(e) = fs::create_dir(dir)
+                        && e.kind() != io::ErrorKind::AlreadyExists
+                    {
+                        return Err(e.into());
+                    }
+                    open()?
+                }
+                result => result?,
+            };
+            let meta = file.metadata()?;
+            if !meta.is_dir() || !plain(&meta) {
+                return Err("history directory is a reparse point or file".into());
+            }
+            parents.push(file);
+        }
+        if parents.len() < 2 {
+            return Err("invalid history folder".into());
+        }
+        Ok(Self {
+            session: Default::default(),
+            path: path.to_owned(),
+            _parents: parents,
+        })
+    }
+
+    /// Recreates the history folder safely if it was deleted after `Folder::open`.
+    fn ensure_dir(&self) -> Result<()> {
+        if self.path.is_dir() {
+            return Ok(());
+        }
+        let _reopened = Self::open(&self.path)?;
+        Ok(())
+    }
+
+    fn index(&self) -> Result<BTreeMap<Key, [Option<u64>; 3]>> {
+        self.ensure_dir()?;
+        let mut files = BTreeMap::<Key, [Option<u64>; 3]>::new();
+        for item in fs::read_dir(&self.path)? {
+            let item = item?;
+            if let Some((key, part)) = item.file_name().to_str().and_then(Key::part) {
+                let meta = item.metadata()?;
+                if regular(&meta) {
+                    files.entry(key).or_default()[part] = Some(meta.len());
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    pub fn next_key(&self, mut proposed: Key) -> Result<Key> {
+        if let Some((&newest, _)) = self.index()?.last_key_value() {
+            proposed.ticks = proposed.ticks.max(
+                newest
+                    .ticks
+                    .checked_add(1)
+                    .ok_or("history timestamp overflow")?,
+            );
+        }
+        if Key::parse(&proposed.name(false)).is_none() {
+            return Err("invalid history timestamp or dimensions".into());
+        }
+        Ok(proposed)
+    }
+
+    pub fn scan(&self) -> Result<Vec<Key>> {
+        self.ensure_dir()?;
+        let mut keys = Vec::new();
+        for entry in fs::read_dir(&self.path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(name) = name.to_str()
+                && !name.ends_with(".thumb.png")
+                && let Some((key, false)) = Key::parse(name)
+                && regular(&entry.metadata()?)
+            {
+                keys.push(key);
+            }
+        }
+        keys.extend(self.session.lock().unwrap().keys().copied());
+        keys.sort_unstable_by(|a, b| b.cmp(a));
+        Ok(keys)
+    }
+    pub fn path(&self, key: Key, thumb: bool) -> PathBuf {
+        self.path.join(key.name(thumb))
+    }
+    pub fn original_png(&self, key: Key) -> Result<std::sync::Arc<Vec<u8>>> {
+        if let Some(entry) = self.session.lock().unwrap().get(&key) {
+            return Ok(entry.png.clone());
+        }
+        Ok(std::sync::Arc::new(
+            self.read_file(&self.path(key, false), 400 << 20)?,
+        ))
+    }
+    pub fn read(&self, key: Key, thumb: bool) -> Result<Vec<u8>> {
+        if let Some(entry) = self.session.lock().unwrap().get(&key) {
+            return if thumb {
+                entry.thumb.clone().ok_or("no session preview".into())
+            } else {
+                Ok((*entry.png).clone())
+            };
+        }
+        self.read_file(
+            &self.path(key, thumb),
+            if thumb { 2 << 20 } else { 400 << 20 },
+        )
+    }
+    pub fn marks_path(&self, key: Key) -> PathBuf {
+        self.path.join(key.marks())
+    }
+    pub fn read_marks(&self, key: Key) -> Result<Option<Vec<u8>>> {
+        if let Some(entry) = self.session.lock().unwrap().get(&key) {
+            return Ok(entry.marks.clone());
+        }
+        match self.read_file(&self.marks_path(key), 1 << 20) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e)
+                if e.downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    fn read_file(&self, path: &Path, max: u64) -> Result<Vec<u8>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !regular(&meta) || meta.len() > max {
+            return Err("invalid history file".into());
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(max).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    pub fn clean_parts(&self) -> Result<()> {
+        self.ensure_dir()?;
+        for entry in fs::read_dir(&self.path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let orphan = Key::part(name).and_then(|(key, part)| (part != 0).then_some(key));
+            if orphan.is_none() && !store_part(name) {
+                continue;
+            }
+            let file = OpenOptions::new()
+                .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(entry.path());
+            if let Ok(file) = file {
+                let meta = file.metadata()?;
+                if let Some(key) = orphan
+                    && !matches!(fs::symlink_metadata(self.path(key,false)), Err(e) if e.kind()==io::ErrorKind::NotFound)
+                {
+                    continue;
+                }
+                if regular(&meta) && !meta.permissions().readonly() {
+                    Self::remove(&file)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write_edits(&self, key: Key, bytes: &[u8], thumb: Option<&[u8]>) -> Result<()> {
+        if Key::parse(&key.name(false)) != Some((key, false)) || bytes.len() > 1 << 20 {
+            return Err("invalid edit".into());
+        }
+        if let Some(entry) = self.session.lock().unwrap().get_mut(&key) {
+            entry.marks = Some(bytes.into());
+            entry.thumb = thumb.map(Into::into);
+            return Ok(());
+        }
+        let original = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(self.path(key, false))?;
+        if !regular(&original.metadata()?) {
+            return Err("invalid original".into());
+        }
+        let dest = self.marks_path(key);
+        for path in [&dest, &self.path(key, true)] {
+            if let Ok(meta) = fs::symlink_metadata(path)
+                && (!regular(&meta) || meta.permissions().readonly())
+            {
+                return Err("protected history entry".into());
+            }
+        }
+        // Remove the old thumbnail first. If another handle prevents removal,
+        // commit the new marks and thumbnail hash before reporting the failure.
+        // Readers must reject the stale preview even during the retry interval.
+        let removed = match self.deletable(key, true) {
+            Ok(file) => Self::remove(&file),
+            Err(e)
+                if e.downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        };
+        drop(atomic_write(&self.part(key.marks()), &dest, bytes, true)?);
+        removed?;
+        if let Some(data) = thumb {
+            drop(atomic_write(
+                &self.temp(key, true),
+                &self.path(key, true),
+                data,
+                true,
+            )?);
+        }
+        Ok(())
+    }
+    fn temp(&self, key: Key, thumb: bool) -> PathBuf {
+        self.part(key.name(thumb))
+    }
+    fn part(&self, name: String) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        self.path.join(format!(
+            "{}.{}.{}.part",
+            name,
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+    fn commit(&self, key: Key, thumb: bool, bytes: &[u8]) -> Result<File> {
+        atomic_write(&self.temp(key, thumb), &self.path(key, thumb), bytes, false)
+    }
+
+    pub fn save_scroll(
+        &self,
+        key: Key,
+        rows: impl super::codec::Blocks,
+        codec: &Codec,
+        max_bytes: u64,
+    ) -> Result<()> {
+        self.ensure_dir()?;
+        let mut preview = None;
+        let result = atomic_stream(
+            &self.temp(key, false),
+            &self.path(key, false),
+            false,
+            |file| {
+                let small = codec.write_blocks(file, rows)?;
+                let thumb = codec.encode(&small, Format::Png, false)?;
+                if file.metadata()?.len() + thumb.len() as u64 > max_bytes {
+                    return Err("capture exceeds history limits".into());
+                }
+                preview = Some(self.commit(key, true, &thumb)?);
+                Ok(())
+            },
+        );
+        if result.is_err()
+            && let Some(p) = preview
+        {
+            Self::remove(&p)?;
+        }
+        result.map(drop)
+    }
+
+    pub fn save(&self, key: Key, image: &Bgra8Image, codec: &Codec, max_bytes: u64) -> Result<()> {
+        self.ensure_dir()?;
+        let full = codec.encode(image, Format::Png, false)?;
+        let thumb = codec.encode(image, Format::Png, true)?;
+        if (full.len() + thumb.len()) as u64 > max_bytes {
+            return Err("capture exceeds history limits".into());
+        }
+        let preview = self.commit(key, true, &thumb)?;
+        if let Err(e) = self.commit(key, false, &full) {
+            Self::remove(&preview)?;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn deletable(&self, key: Key, thumb: bool) -> Result<File> {
+        self.checked_delete(self.path(key, thumb), key)
+    }
+    pub fn delete_marks(&self, key: Key) -> Result<File> {
+        self.checked_delete(self.marks_path(key), key)
+    }
+    fn checked_delete(&self, path: PathBuf, key: Key) -> Result<File> {
+        if Key::parse(&key.name(false)) != Some((key, false)) {
+            return Err("invalid history key".into());
+        }
+        let file = OpenOptions::new()
+            .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !regular(&meta) || meta.permissions().readonly() {
+            return Err("history item protected".into());
+        }
+        Ok(file)
+    }
+
+    fn remove(file: &File) -> Result<()> {
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileDispositionInfo,
+                (&raw const info).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )?
+        };
+        Ok(())
+    }
+
+    pub fn clear_limits_on_uninstall(&self) -> Result<()> {
+        let file = OpenOptions::new()
+            .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(self.limits_path());
+        match file {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Ok(f) if regular(&f.metadata()?) => Self::remove(&f),
+            Ok(_) => Err("invalid limits file".into()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn limits_path(&self) -> PathBuf {
+        self.path.join("confirmed-limits.v1")
+    }
+
+    pub(crate) fn confirmed(&self) -> Option<Limits> {
+        let bytes = self.read_file(&self.limits_path(), 32).ok()?;
+        let raw: &[u8; 32] = bytes.as_slice().try_into().ok()?;
+        let [items, size, check_items, check_size] = raw
+            .as_chunks::<8>()
+            .0
+            .try_into()
+            .ok()
+            .map(|words: &[[u8; 8]; 4]| words.map(u64::from_le_bytes))?;
+        (items > 0 && size > 0 && items == !check_items && size == !check_size)
+            .then_some(Limits { items, bytes: size })
+    }
+
+    pub(super) fn confirm(&self, cap: Limits) -> Result<()> {
+        self.ensure_dir()?;
+        let words = [cap.items, cap.bytes, !cap.items, !cap.bytes].map(u64::to_le_bytes);
+        drop(atomic_write(
+            &self.part("confirmed-limits.v1".into()),
+            &self.limits_path(),
+            words.as_flattened(),
+            true,
+        )?);
+        Ok(())
+    }
+
+    // Only Settings can lower a confirmed cap, even if the folder is empty.
+    pub(super) fn startup_limits(
+        &self,
+        requested: Limits,
+        shared: &super::Shared,
+        maintenance: bool,
+    ) -> Result<Option<Limits>> {
+        let prior = self.confirmed();
+        let effective = match prior {
+            Some(old) => Limits {
+                items: requested.items.max(old.items),
+                bytes: requested.bytes.max(old.bytes),
+            },
+            None if !self.forecast(requested)?.1.is_empty() => {
+                shared.request_review(LimitReview::Paused);
+                return Ok(None);
+            }
+            None => requested,
+        };
+        if prior != Some(effective) {
+            self.confirm(effective)?;
+        }
+        if effective != requested {
+            shared.request_review(LimitReview::Active(effective));
+            return Ok(Some(effective));
+        }
+        if maintenance {
+            self.retain(requested, &shared.pinned)?;
+        }
+        Ok(Some(requested))
+    }
+
+    pub fn forecast(&self, limits: Limits) -> Result<(Limits, Vec<Key>)> {
+        let mut total = Limits { items: 0, bytes: 0 };
+        let mut remove = Vec::new();
+        for (key, [full, thumb, marks]) in self.index()?.into_iter().rev() {
+            total.items += u64::from(full.is_some());
+            for n in [full, thumb, marks].into_iter().flatten() {
+                total.bytes = total.bytes.saturating_add(n)
+            }
+            if full.is_some() && (total.items > limits.items || total.bytes > limits.bytes) {
+                remove.push(key)
+            }
+        }
+        Ok((total, remove))
+    }
+    pub fn retain(&self, limits: Limits, pinned: &Mutex<Option<Key>>) -> Result<()> {
+        self.retain_except(limits, pinned, None)
+    }
+    pub fn retain_except(
+        &self,
+        limits: Limits,
+        pinned: &Mutex<Option<Key>>,
+        saved: Option<Key>,
+    ) -> Result<()> {
+        self.retain_approved(limits, pinned, saved, None)
+    }
+    pub(super) fn retain_approved(
+        &self,
+        limits: Limits,
+        pinned: &Mutex<Option<Key>>,
+        saved: Option<Key>,
+        approved: Option<&[Key]>,
+    ) -> Result<()> {
+        let (mut count, mut size) = (0u64, 0u64);
+        let mut failed = false;
+        for (key, [full, thumb, marks]) in self.index()?.into_iter().rev() {
+            if full.is_some() {
+                count += 1;
+            }
+            size = size
+                .saturating_add(full.unwrap_or(0))
+                .saturating_add(thumb.unwrap_or(0))
+                .saturating_add(marks.unwrap_or(0));
+            if saved == Some(key)
+                || count <= limits.items && size <= limits.bytes
+                || approved.is_some_and(|keys| {
+                    keys.binary_search_by(|candidate| key.cmp(candidate))
+                        .is_err()
+                })
+            {
+                continue;
+            }
+            if *pinned.lock().unwrap_or_else(|e| e.into_inner()) == Some(key) {
+                continue;
+            }
+            let delete = || -> Result<()> {
+                let image = full.map(|_| self.deletable(key, false)).transpose()?;
+                let preview = thumb.map(|_| self.deletable(key, true)).transpose()?;
+                let edits = marks.map(|_| self.delete_marks(key)).transpose()?;
+                let pin = pinned.lock().unwrap_or_else(|e| e.into_inner());
+                if *pin == Some(key) {
+                    return Ok(());
+                }
+                if let Some(image) = &image {
+                    Self::remove(image)?;
+                }
+                if let Some(preview) = &preview {
+                    Self::remove(preview)?;
+                }
+                if let Some(edits) = &edits {
+                    Self::remove(edits)?;
+                }
+                Ok(())
+            };
+            if delete().is_err() {
+                failed = true
+            }
+        }
+        if failed {
+            return Err("could not remove protected or busy history items".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub struct Temp(pub PathBuf);
+#[cfg(test)]
+impl Temp {
+    pub fn new() -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "screenz-{}-{}-{}",
+            std::process::id(),
+            utc_now(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+#[cfg(test)]
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn key(n: u64) -> Key {
+        Key {
+            ticks: 133000000000000000 + n,
+            width: 80,
+            height: 60,
+        }
+    }
+    #[test]
+    fn lower_limits_wait_even_when_nothing_would_be_removed() -> Result<()> {
+        use crate::{config::Config, history::History};
+        use screenz_core::Bgra8Image;
+        use std::sync::Arc;
+        for (count, size) in [(999, false), (1000, false), (999, true), (1000, true)] {
+            let temp = Temp::new();
+            let folder = Folder::open(&temp.0)?;
+            let config = temp.0.join("config.txt");
+            let original = Config::parse("history_max_items=5000\nhistory_max_mb=2048");
+            original.persist(&config, &Config::default(), true)?;
+            folder.confirm(original.limits)?;
+            for i in 0..count {
+                let len = if size && i == 0 {
+                    (1 << 20) - count as usize + 1
+                } else {
+                    1
+                };
+                fs::write(folder.path(key(i), false), vec![1; len])?;
+            }
+            if size {
+                fs::write(&config, "history_max_items=5000\nhistory_max_mb=1")?;
+            } else {
+                fs::remove_file(&config)?;
+            }
+            let mut h = History::in_temp_folder(&temp.0, &Config::read(&config))?;
+            for _ in 0..5 {
+                h.enqueue(Arc::new(Bgra8Image::new_zeroed(8, 8).unwrap()));
+            }
+            h.shutdown();
+            assert_eq!(folder.confirmed(), Some(original.limits));
+            assert_eq!(
+                h.shared.limit_review(),
+                LimitReview::Active(original.limits)
+            );
+            assert_eq!(folder.scan()?.len(), count as usize + 5);
+            assert!(folder.path(key(0), false).is_file());
+        }
+        Ok(())
+    }
+    #[test]
+    fn raise_only_the_higher_limit_and_clean_old_records() -> Result<()> {
+        use crate::history::Shared;
+        let temp = Temp::new();
+        let folder = Folder::open(&temp.0)?;
+        let initial = Limits::default();
+        let larger = Limits {
+            items: 3000,
+            bytes: 5000 << 20,
+        };
+        folder.confirm(initial)?;
+        let state = Shared::default();
+        assert_eq!(folder.startup_limits(larger, &state, true)?, Some(larger));
+        assert_eq!(state.limit_review(), LimitReview::None);
+        for (request, effective) in [
+            (
+                Limits {
+                    items: 5,
+                    bytes: 6000 << 20,
+                },
+                Limits {
+                    items: 3000,
+                    bytes: 6000 << 20,
+                },
+            ),
+            (
+                Limits {
+                    items: 4000,
+                    bytes: 1 << 20,
+                },
+                Limits {
+                    items: 4000,
+                    bytes: 6000 << 20,
+                },
+            ),
+        ] {
+            assert_eq!(
+                folder.startup_limits(request, &state, true)?,
+                Some(effective)
+            );
+            assert_eq!(folder.confirmed(), Some(effective));
+            assert_eq!(state.limit_review(), LimitReview::Active(effective));
+            assert_eq!(
+                state.limits_notice.swap(false, Ordering::AcqRel),
+                effective.items == 3000
+            );
+        }
+        let abandoned = folder.part("confirmed-limits.v1".into());
+        let busy = folder.part("confirmed-limits.v1".into());
+        let other = folder.part("confirmed-limits.v2".into());
+        for file in [&abandoned, &busy, &other] {
+            fs::write(file, "test")?;
+        }
+        let locked = File::open(&busy)?;
+        folder.clean_parts()?;
+        assert!(!abandoned.exists());
+        assert!(busy.exists() && other.exists() && folder.limits_path().exists());
+        drop(locked);
+        folder.clean_parts()?;
+        assert!(!busy.exists());
+        Ok(())
+    }
+    #[test]
+    fn confirmation_covers_only_the_counted_captures() -> Result<()> {
+        let temp = Temp::new();
+        let folder = Folder::open(&temp.0)?;
+        let cap = Limits {
+            items: 1,
+            bytes: 1 << 20,
+        };
+        for n in 1..=3 {
+            fs::write(folder.path(key(n), false), b"image")?;
+        }
+        let (total, approved) = folder.forecast(cap)?;
+        assert_eq!(total.items, 3);
+        assert_eq!(approved, [key(2), key(1)]);
+        let pin = Mutex::new(None);
+        folder.retain_approved(cap, &pin, None, Some(&[]))?;
+        assert_eq!(folder.scan()?.len(), 3);
+        fs::write(folder.path(key(4), false), b"new")?;
+        folder.retain_approved(cap, &pin, None, Some(&approved))?;
+        assert_eq!(folder.scan()?, [key(4), key(3)]);
+        Ok(())
+    }
+    #[test]
+    fn marks_count_toward_retention_and_follow_the_original() {
+        let d = Temp::new();
+        let f = Folder::open(&d.0).unwrap();
+        let k = key(1);
+        fs::write(f.path(k, false), b"original").unwrap();
+        f.write_edits(k, b"changes", Some(b"preview")).unwrap();
+        let limit = Limits {
+            items: 100,
+            bytes: 21,
+        };
+        f.retain(limit, &Mutex::new(Some(k))).unwrap();
+        assert_eq!(f.read_marks(k).unwrap().unwrap(), b"changes");
+        f.retain(limit, &Mutex::new(None)).unwrap();
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 0);
+        assert!(f.write_edits(k, b"orphan", None).is_err());
+        let orphan = f.marks_path(k);
+        let temp = f.part(k.marks());
+        let other = d.0.join("other.png.marks");
+        for path in [&orphan, &temp, &other] {
+            fs::write(path, b"test").unwrap();
+        }
+        f.clean_parts().unwrap();
+        assert!(!orphan.exists() && !temp.exists() && other.exists());
+    }
+    #[test]
+    fn clock_rollback_and_newer_files_cannot_evict_just_saved_capture() {
+        let d = Temp::new();
+        let folder = Folder::open(&d.0).unwrap();
+        folder.commit(key(100), false, &[1]).unwrap();
+        let saved = folder.next_key(key(1)).unwrap();
+        assert_eq!(saved, key(101));
+        folder.commit(saved, false, &[2]).unwrap();
+        folder.commit(key(102), false, &[3]).unwrap();
+        folder
+            .retain_except(
+                Limits { items: 1, bytes: 1 },
+                &Mutex::new(None),
+                Some(saved),
+            )
+            .unwrap();
+        assert_eq!(folder.scan().unwrap(), [key(102), saved]);
+    }
+
+    #[test]
+    fn failed_commit_rolls_back_thumbnail_and_parts() {
+        let d = Temp::new();
+        let f = Folder::open(&d.0).unwrap();
+        f.commit(key(1), false, b"old").unwrap();
+        let image = Bgra8Image::new_zeroed(80, 60).unwrap();
+        assert!(
+            f.save(key(1), &image, &Codec::new().unwrap(), u64::MAX)
+                .is_err()
+        );
+        assert_eq!(f.read(key(1), false).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
+    }
+    #[test]
+    fn startup_removes_only_unpaired_closed_thumbnails() {
+        let d = Temp::new();
+        let f = Folder::open(&d.0).unwrap();
+        f.commit(key(1), true, &[1]).unwrap();
+        f.commit(key(1), false, &[1]).unwrap();
+        let busy = f.commit(key(2), true, &[1]).unwrap();
+        f.commit(key(3), true, &[1]).unwrap();
+        f.clean_parts().unwrap();
+        assert!(f.path(key(1), true).exists() && f.path(key(2), true).exists());
+        assert!(!f.path(key(3), true).exists());
+        drop(busy);
+    }
+    #[test]
+    fn cleanup_only_removes_closed_canonical_parts() {
+        let d = Temp::new();
+        let f = Folder::open(&d.0).unwrap();
+        let path = |tail: &str| d.0.join(format!("{}.{}", key(1).name(true), tail));
+        for tail in [
+            "23.1.part",
+            "23.02.part",
+            "23.3.part",
+            "23.4.part",
+            "0.1.part",
+            "part",
+        ] {
+            fs::write(path(tail), [1]).unwrap();
+        }
+        fs::create_dir(path("23.5.part")).unwrap();
+        let mut perms = fs::metadata(path("23.4.part")).unwrap().permissions();
+        let original = perms.clone();
+        perms.set_readonly(true);
+        fs::set_permissions(path("23.4.part"), perms).unwrap();
+        let lock = File::open(path("23.3.part")).unwrap();
+        f.clean_parts().unwrap();
+        assert!(!path("23.1.part").exists());
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 6);
+        drop(lock);
+        fs::set_permissions(path("23.4.part"), original).unwrap();
+        f.clean_parts().unwrap();
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 4);
+    }
+    #[test]
+    fn names_are_exact_and_canonical() {
+        for thumb in [true, false] {
+            let name = key(1).name(thumb);
+            assert_eq!(Key::parse(&name), Some((key(1), thumb)));
+            for bad in [
+                name.replace("80x", "080x"),
+                name.replace("80x", "0x"),
+                name.to_uppercase(),
+                format!("{name}.part"),
+                format!("../{name}"),
+                name.replace("133", "13"),
+            ] {
+                assert!(Key::parse(&bad).is_none())
+            }
+        }
+    }
+    #[test]
+    fn pinned_file_needs_no_delete_access() {
+        let d = Temp::new();
+        let folder = Folder::open(&d.0).unwrap();
+        folder.commit(key(1), false, b"pin").unwrap();
+        let _reader = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(folder.path(key(1), false))
+            .unwrap();
+        let pin = Mutex::new(Some(key(1)));
+        let limit = Limits { items: 0, bytes: 0 };
+        folder.retain(limit, &pin).unwrap();
+        *pin.lock().unwrap() = None;
+        assert!(folder.retain(limit, &pin).is_err());
+        assert_eq!(folder.scan().unwrap(), [key(1)]);
+    }
+    #[test]
+    fn retention_protects_selected_item_and_ignores_unrelated_entries() {
+        let dir = Temp::new();
+        let folder = Folder::open(&dir.0).unwrap();
+        for i in 1..=5 {
+            for thumb in [true, false] {
+                folder.commit(key(i), thumb, &[2; 20]).unwrap();
+            }
+        }
+        let unrelated = dir.0.join("keep.png");
+        fs::write(&unrelated, [5]).unwrap();
+        fs::create_dir(folder.path(key(6), false)).unwrap();
+        fs::write(folder.path(key(6), false).join(key(7).name(false)), [4]).unwrap();
+        let protected = folder.path(key(1), false);
+        let mut perms = protected.metadata().unwrap().permissions();
+        let original = perms.clone();
+        perms.set_readonly(true);
+        fs::set_permissions(&protected, perms).unwrap();
+        let pin = Mutex::new(Some(key(2)));
+        assert!(
+            folder
+                .retain(
+                    Limits {
+                        items: 2,
+                        bytes: u64::MAX
+                    },
+                    &pin
+                )
+                .is_err()
+        );
+        assert_eq!(folder.scan().unwrap(), [key(5), key(4), key(2), key(1)]);
+        fs::set_permissions(protected, original).unwrap();
+        *pin.lock().unwrap() = None;
+        folder
+            .retain(
+                Limits {
+                    items: 100,
+                    bytes: 40,
+                },
+                &pin,
+            )
+            .unwrap();
+        assert_eq!(folder.scan().unwrap(), [key(5)]);
+        assert!(unrelated.exists() && folder.path(key(6), false).join(key(7).name(false)).exists());
+        assert!(!folder.path(key(3), true).exists());
+    }
+    #[test]
+    fn reject_reparse_attributes_and_never_follow_links() {
+        for attr in [FILE_ATTRIBUTE_DIRECTORY.0, FILE_ATTRIBUTE_ARCHIVE.0, 0] {
+            assert!(!safe_attributes(attr | FILE_ATTRIBUTE_REPARSE_POINT.0))
+        }
+        let dir = Temp::new();
+        let f = Folder::open(&dir.0).unwrap();
+        let target = dir.0.join("untouched");
+        fs::write(&target, [1]).unwrap();
+        match std::os::windows::fs::symlink_file(&target, f.path(key(1), false)) {
+            Ok(()) => {
+                assert!(f.scan().unwrap().is_empty());
+                assert!(f.read(key(1), false).is_err());
+                assert!(f.deletable(key(1), false).is_err());
+                f.retain(Limits { items: 0, bytes: 0 }, &Mutex::new(None))
+                    .unwrap();
+                assert!(target.exists() && f.path(key(1), false).is_symlink());
+            }
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                eprintln!("symlink privilege unavailable, tested reparse attributes")
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn partial_and_thumbnail_only_writes_stay_invisible() {
+        let d = Temp::new();
+        let f = Folder::open(&d.0).unwrap();
+        f.commit(key(1), true, &[1]).unwrap();
+        fs::write(d.0.join(format!("{}.part", key(1).name(false))), [2]).unwrap();
+        assert!(f.scan().unwrap().is_empty());
+        assert!(f.commit(key(1), true, &[3]).is_err());
+    }
+
+    #[test]
+    fn deleted_history_folder_is_recreated_on_scan_and_save() -> Result<()> {
+        let root = Temp::new();
+        let nested = root.0.join("nested").join("history");
+        let codec = Codec::new()?;
+        let img = Bgra8Image::new_zeroed(16, 16)?;
+
+        // Missing folder is created on open and accepts saves.
+        let folder = Folder::open(&nested)?;
+        folder.save(key(1), &img, &codec, u64::MAX)?;
+        assert_eq!(folder.scan()?.len(), 1);
+        drop(folder);
+
+        // Delete the entire history folder (and its parent) while idle, then reopen, scan, and save.
+        fs::remove_dir_all(root.0.join("nested"))?;
+        assert!(!nested.exists());
+        let reopened = Folder::open(&nested)?;
+        assert!(nested.is_dir());
+        assert!(reopened.scan()?.is_empty());
+        reopened.save(key(2), &img, &codec, u64::MAX)?;
+        assert_eq!(reopened.scan()?.len(), 1);
+        Ok(())
+    }
+}

@@ -1,0 +1,57 @@
+name: Bug report
+description: Report a defect or unexpected behavior in Screenz
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please do not attach captures with personal information, credentials, or private documents.
+        For security vulnerabilities, use **Security > Report a vulnerability** instead of a public issue.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Give a short, clear description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start Screenz...
+        2. Trigger capture with...
+        3. Observe...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Screenz version
+      description: Found in Settings > About (for example, 0.12.0).
+      placeholder: "0.12.0"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows version and display setup
+      description: Windows version/build, monitor resolutions, DPI scaling, rotation, or HDR if relevant.
+      placeholder: "Windows 11 24H2, 2560x1440 at 125% (SDR)"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log lines (optional)
+      description: Open the log folder from Settings > About > Open logs. Remove any local paths or private details before pasting.
+      render: text
+    validations:
+      required: false

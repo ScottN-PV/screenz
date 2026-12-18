@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<style>
+* { box-sizing:border-box }
+body { margin:0; display:flex; font:16px/24px "Segoe UI"; color:#22344a }
+section { width:900px; flex:none; height:4800px; overflow:hidden }
+article { margin:20px 80px }
+h2 { font-size:23px; margin:22px 0 10px }
+p { margin:8px 0 16px }
+.cards { background:#f1f4f8; padding:10px 25px }
+.cards div { margin:12px; background:white; padding:15px 24px; border-radius:10px; box-shadow:0 2px 4px #20304020 }
+.code, .log { white-space:pre; font:15px/22px Consolas; padding:12px 20px; color:#cae7fd; background:#142333 }
+.log { background:white; color:#445265 }
+.files div,.table div { height:36px; padding:5px 22px; display:grid;grid-template-columns:3fr 2fr 1fr; border-bottom:1px solid #e6e9ee }
+.table div:nth-child(even) { background:#f6f9fc }
+.hover div { background:#d3eaff !important }
+.chat div { width:55%; padding:12px 19px; border-radius:14px; margin:12px 30px; background:#edf2f8 }
+.chat div:nth-child(odd) { margin-left:41%; background:#cceaff }
+header { height:60px; padding:16px 26px; font-size:19px; font-weight:600 }
+input { width:760px; margin:8px 24px; border:1px solid #8596ae; border-radius:12px; padding:10px }
+footer { height:60px }
+</style>
+<body><script>
+const words="For several weeks the field team studied the banks of the river and recorded changes along the path near the station before sunrise while a second group followed the trail through the forest to a shallow lake beneath the hills".split(" ");
+let seed=321;
+function phrase(n) { return Array.from({length:n},()=>words[(seed=(seed*48271)%2147483647)%words.length]).join(" ") }
+function line(type,i) {
+ const id=1000+i, num=(i*733)%10007;
+ switch(type) {
+ case "article": return '<article><h2>Chapter '+i+' · '+phrase(4)+'</h2><p>'+phrase(95)+'.</p><p>'+phrase(57)+'.</p></article>';
+ case "cards": return '<div><b>'+phrase(5)+'</b><br>'+phrase(12+i%20)+'.</div>';
+ case "code": return ['fn item_'+i+'(data: &[u8]) -> Option&lt;usize&gt; {','    let value = data.get('+i+')?;','    if *value == 0 {','        return None;','    }','    Some(value.saturating_add('+i+'))','}','','// Parse sample '+num][i%9]+'\n';
+ case "log": return '2026-12-15 13:'+String(i/60|0).padStart(2,0)+':'+String(i%60).padStart(2,0)+'.'+num+'  INFO  Worker '+i%4+'  completed batch '+id+'  status=200\n';
+ case "files": return '<div><span>IMG_'+id+'.jpg</span><span>12/15/2026  8:48 AM</span><span>'+num+' KB</span></div>';
+ case "table":return '<div><span>Invoice #'+id+'</span><span>Pending</span><span>$194.52</span></div>';
+ case "chat":return '<div><b>'+(i%2?'Chris':'Sam')+'</b> &nbsp; '+(i%12+1)+':'+String(i%60).padStart(2,0)+'<br>'+phrase(5+num%26)+'</div>';
+ case "fixed":return i?'':'<header>Field notes &nbsp; / &nbsp; Overview</header><header>Recent activity &nbsp; · &nbsp; This week</header><header>Invoice number &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; Status &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; Total</header><footer><input placeholder="Write a message">Send</footer>';
+ }}
+for(const type of location.search.slice(1).split(",")){
+ let s=document.createElement("section");s.className=type.replace("-"," ");
+ s.innerHTML=Array.from({length:240},(_,i)=>line(type.split("-")[0],i)).join("");
+ document.body.append(s);
+}
+</script>

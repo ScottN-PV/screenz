@@ -1,0 +1,32 @@
+name: Feature idea
+description: Suggest an improvement or new capability for Screenz
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: Describe the task you want to accomplish or the friction you ran into.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed idea
+      description: Describe how you envision this working in Screenz.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered (optional)
+      description: Any workarounds or other approaches you considered.
+    validations:
+      required: false
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Privacy, performance, or compatibility notes (optional)
+      description: Note any impact on capture latency, local-only privacy, or Windows 10/11 compatibility.
+    validations:
+      required: false
