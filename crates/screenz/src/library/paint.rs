@@ -889,17 +889,18 @@ impl Surface {
                 if v.focus == Some(action) {
                     self.focus_ring(r, d(8), dpi);
                 }
-                let (icon_kind, label) = match action {
-                    Copy => (Some(Icon::Copy), "Copy"),
-                    Save => (Some(Icon::Save), "Save as"),
-                    Settings | Install | Reset | CopyPath => unreachable!(),
-                    Delete => (Some(Icon::Delete), "Delete"),
-                    Back => (Some(Icon::Back), ""),
-                    Prev => (Some(Icon::Prev), ""),
-                    Next => (Some(Icon::Next), ""),
-                    Fit => (None, "Fit"),
-                    Actual => (None, "100%"),
+                let icon_kind = match action {
+                    Copy => Some(Icon::Copy),
+                    CopyPath => Some(Icon::CopyPath),
+                    Save => Some(Icon::Save),
+                    Settings | Install | Reset => unreachable!(),
+                    Delete => Some(Icon::Delete),
+                    Back => Some(Icon::Back),
+                    Prev => Some(Icon::Prev),
+                    Next => Some(Icon::Next),
+                    Fit | Actual => None,
                 };
+                let label = action.button_label();
                 let color = if disabled {
                     DISABLED_INK
                 } else if action == Delete && hover {
@@ -923,6 +924,22 @@ impl Surface {
             }
             for (tr, label, color) in text_draws {
                 self.text(tr, label, d(13), color, 600, DT_CENTER);
+            }
+            if compact
+                && let Some(hovered) = v.button
+                && matches!(
+                    hovered,
+                    Action::Copy | Action::CopyPath | Action::Save | Action::Delete
+                )
+                && let Some((_, r)) = btns.iter().find(|&&(act, _)| act == hovered)
+            {
+                let tip_label = hovered.accessible_name();
+                let tw = d(116);
+                let tx = (r.x + r.w / 2 - tw / 2).clamp(d(8), self.w - tw - d(8));
+                let tooltip = a(tx, r.bottom() + d(6), tw, d(32));
+                self.fill(tooltip, 0x1b344d, d(6));
+                self.stroke_rect(tooltip, 0x46627b, d(6) as f32, 1.0);
+                self.text(tooltip, tip_label, d(13), WHITE, 500, DT_CENTER);
             }
         }
         if single {
@@ -971,7 +988,8 @@ fn natural_text_ink_preserves_contrast() {
     for (text, font, annotation) in [
         ("WWWWWgj", 23, true),
         ("日本語の文字", 34, true),
-        ("Copy", 16, false),
+        ("Copy image", 16, false),
+        ("Copy path", 16, false),
         ("Save as", 20, false),
         ("Delete", 13, false),
     ] {

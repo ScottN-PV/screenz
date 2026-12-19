@@ -251,11 +251,11 @@ impl App {
         let (mut receipt, guard, item) = if copy_path {
             let (receipt, path_rx) = self.history.enqueue_scroll_with_path(image);
             let saved = self.wait_history_path(path_rx, Duration::from_secs(3));
-            let item = item.and_then(|mut dib| {
+            let item = item.map(|mut dib| {
                 dib.reset_retry();
                 match saved {
-                    Some(ref p) if p.is_file() => dib.with_text(&p.to_string_lossy()),
-                    _ => Ok(dib),
+                    Some(ref p) if p.is_file() => dib.with_saved_path(p),
+                    _ => dib,
                 }
             });
             (receipt, None, item)

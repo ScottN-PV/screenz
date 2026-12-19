@@ -1081,3 +1081,61 @@ fn eyedropper_click_clears_pressed_state() {
     assert_eq!(s.view.editor.as_ref().unwrap().pressed, None);
     assert_eq!(s.view.editor.as_ref().unwrap().hot, None);
 }
+
+#[test]
+fn copy_path_button_focus_order_and_activation_work_in_grid_and_editor() {
+    use crate::library::{Command, layout::Action};
+    use windows::Win32::UI::{
+        Input::KeyboardAndMouse::{VK_RETURN, VK_TAB},
+        WindowsAndMessaging::WM_LBUTTONDOWN,
+    };
+
+    for single in [false, true] {
+        let (_temp, mut s, k1, _k2) = make_two_card_session(single);
+
+        // Advance Tab until Action::Copy, then check exact sequence: Copy -> CopyPath -> Save -> Delete.
+        tab_until_action(&mut s, Action::Copy);
+        assert_eq!(s.view.focus, Some(Action::Copy));
+
+        for expected in [Action::CopyPath, Action::Save, Action::Delete] {
+            assert!(
+                s.route_with_mods(&key_msg(VK_TAB, false), false, false)
+                    .unwrap()
+            );
+            assert_eq!(
+                s.view.focus,
+                Some(expected),
+                "single={single} expected {expected:?}"
+            );
+        }
+
+        // Tab to CopyPath and press Enter -> emits Command::CopyPath(k1) and clears focus.
+        tab_until_action(&mut s, Action::CopyPath);
+        assert_eq!(s.view.focus, Some(Action::CopyPath));
+        assert!(
+            s.route_with_mods(&key_msg(VK_RETURN, false), false, false)
+                .unwrap()
+        );
+        assert!(matches!(s.actions.command.take(), Some(Command::CopyPath(k)) if k == k1));
+        assert_eq!(s.view.focus, None);
+
+        // Clicking the CopyPath button emits Command::CopyPath(k1).
+        let copy_path_rect = s
+            .view
+            .grid
+            .buttons(single)
+            .into_iter()
+            .find(|&(a, _)| a == Action::CopyPath)
+            .unwrap()
+            .1;
+        let pt = (
+            copy_path_rect.x + copy_path_rect.w / 2,
+            copy_path_rect.y + copy_path_rect.h / 2,
+        );
+        assert!(
+            s.route_with_mods(&mouse_msg(WM_LBUTTONDOWN, pt.0, pt.1), false, false)
+                .unwrap()
+        );
+        assert!(matches!(s.actions.command.take(), Some(Command::CopyPath(k)) if k == k1));
+    }
+}

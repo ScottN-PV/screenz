@@ -31,7 +31,7 @@ pub fn menu(hwnd: HWND, edited: bool) -> Result<Option<Action>> {
     unsafe {
         let menu = CreatePopupMenu()?;
         let result = (|| -> Result<_> {
-            AppendMenuW(menu, MF_STRING, 1, w!("Copy\tCtrl+C"))?;
+            AppendMenuW(menu, MF_STRING, 1, w!("Copy image\tCtrl+C"))?;
             AppendMenuW(menu, MF_STRING, 5, w!("Copy file path\tCtrl+Shift+C"))?;
             AppendMenuW(menu, MF_STRING, 2, w!("Save as…\tCtrl+S"))?;
             if edited {

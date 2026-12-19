@@ -9,7 +9,7 @@ pub fn draw(p: &mut Page, c: &Config) {
     );
     p.row(
         "Also copy the file path as text",
-        "Copies the History file path with the picture (needs History on).\nSome programs then paste the path and not the picture.",
+        "Copies the History file path with the picture (needs History on).\nImage apps paste the picture; text editors paste the file path.",
         80,
         Some((CopyPath, c.after.copy_path)),
     );

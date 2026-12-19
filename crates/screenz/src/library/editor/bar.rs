@@ -72,8 +72,8 @@ impl Bar {
     pub fn new(g: &Grid) -> Self {
         let d = |n| g.dp(n);
         let w = g.viewport.w;
-        // Right action block + 24 px margin: full = 300 + 24 = 324; compact = 136 + 24 = 160.
-        let right = w - d(if g.compact() { 160 } else { 324 });
+        // Right action block + 24 px margin: full = 452 + 24 = 476; compact = 184 + 24 = 208.
+        let right = w - d(if g.compact() { 208 } else { 476 });
         let x = if g.second_row() {
             (w - d(TOTAL_W)) / 2
         } else {

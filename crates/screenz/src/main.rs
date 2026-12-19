@@ -1073,7 +1073,7 @@ impl App {
                             if let Some(ref p) = saved
                                 && p.is_file()
                             {
-                                item = item.with_text(&p.to_string_lossy())?;
+                                item = item.with_saved_path(p);
                             }
                             publish(self, item)
                         });
@@ -2072,21 +2072,48 @@ mod tests {
             "first capture must be ended after clipboard error"
         );
 
-        // Second capture must start and finish cleanly on the same engine.
+        // Second capture must start and finish cleanly on the same engine, attaching PNG, CF_DIB,
+        // CF_HDROP, and CF_UNICODETEXT when a temporary History folder saves the PNG.
+        let temp_hist =
+            std::env::temp_dir().join(format!("screenz-main-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_hist);
+        std::fs::create_dir_all(&temp_hist).unwrap();
+        let mut hist_cfg = config::Config {
+            history: true,
+            ..config::Config::default()
+        };
+        hist_cfg.after.copy_path = true;
+        app.history = history::History::in_temp_folder(&temp_hist, &hist_cfg).unwrap();
+
         let id2 = app.engine.trigger_desktop(&display_name).unwrap();
         let item2 = Publication::from_image(&img).unwrap();
+        let mut observed_formats = Vec::new();
         let second = app.finish_region_capture(
             id2,
             false,
             None,
             Ok(Some((overlay_id, rect, Some((item2, img.clone()))))),
             None,
-            |_app, _item| Ok(true),
+            |_app, item| {
+                observed_formats = item.test_format_sequence();
+                Ok(true)
+            },
         );
         assert!(second.is_ok());
         assert!(app.engine.capture_status(id2).is_err());
+        assert_eq!(
+            observed_formats,
+            vec![
+                clipboard::ClipboardFormat::Registered(clipboard::FORMAT_PNG),
+                clipboard::ClipboardFormat::Standard(8),
+                clipboard::ClipboardFormat::Standard(clipboard::CF_HDROP),
+                clipboard::ClipboardFormat::Standard(13),
+            ]
+        );
+        app.history = history::History::start(&config::Config::default(), true, false);
+        let _ = std::fs::remove_dir_all(&temp_hist);
 
-        // N1: scroll selection that hits a hide_error must end the capture and skip region save/publish.
+        // Scroll selection that hits a hide_error must end the capture and skip region save/publish.
         let before = app.history.shared.capture_number();
         let id3 = app.engine.trigger_desktop(&display_name).unwrap();
         let mut publish_called = false;

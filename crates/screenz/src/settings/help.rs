@@ -19,8 +19,8 @@ pub fn draw(p: &mut Page) {
         None,
     );
     p.row(
-        "Editor, Settings, and color picker",
-        "Double-click the two lines for History, click the gear, or right-click the widget.\nIn the editor, click Pick a color to sample any pixel. Press Space to hide the editor.",
+        "History, editor, and color picker",
+        "Double-click the two lines for History, click the gear, or right-click the widget.\nUse Copy image (Ctrl+C) or Copy path (Ctrl+Shift+C); Pick a color samples any pixel.",
         64,
         None,
     );

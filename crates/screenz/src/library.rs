@@ -902,6 +902,7 @@ impl Session {
             if !v.grid.items.is_empty() {
                 for a in [
                     Action::Copy,
+                    Action::CopyPath,
                     Action::Save,
                     Action::Delete,
                     Action::Prev,
@@ -918,7 +919,7 @@ impl Session {
                 list.push(Target::Act(Action::Install));
             }
             if !v.grid.items.is_empty() {
-                for a in [Action::Copy, Action::Save, Action::Delete] {
+                for a in [Action::Copy, Action::CopyPath, Action::Save, Action::Delete] {
                     list.push(Target::Act(a));
                 }
             }

@@ -773,6 +773,7 @@ pub enum Icon {
     Undo,
     Redo,
     Copy,
+    CopyPath,
     Save,
     Delete,
     Back,
@@ -1030,6 +1031,42 @@ fn icon_sdf(icon: Icon, px: f32, py: f32, n: i32, si: i32, st: f32, r: f32, s: f
             );
             let d_back = d_back_full.max(-(front_fill - 0.5));
             d_front.min(d_back)
+        }
+        Icon::CopyPath => {
+            // Horizontal chain-link icon: snapped left/right link halves and center connector.
+            let y_top = sl(6.5);
+            let y_bot = sh(13.5);
+            let y_mid = sc(10.0);
+            let rad = (y_bot - y_top) * 0.5;
+            let cy = (y_top + y_bot) * 0.5;
+            let x_l_arc = edge(2.5).max(1.0) + r + rad;
+            let x_l_end = edge(8.5);
+            let x_r_arc = nf - edge(2.5).max(1.0) - r - rad;
+            let x_r_start = edge(11.5);
+            let d_left_arc = if px <= x_l_arc {
+                ((px - x_l_arc).hypot(py - cy) - rad).abs() - r
+            } else {
+                let d_a = (px - x_l_arc).hypot(py - y_top) - r;
+                let d_b = (px - x_l_arc).hypot(py - y_bot) - r;
+                d_a.min(d_b)
+            };
+            let d_right_arc = if px >= x_r_arc {
+                ((px - x_r_arc).hypot(py - cy) - rad).abs() - r
+            } else {
+                let d_a = (px - x_r_arc).hypot(py - y_top) - r;
+                let d_b = (px - x_r_arc).hypot(py - y_bot) - r;
+                d_a.min(d_b)
+            };
+            let d_left_bars = sd_capsule(px, py, x_l_arc, y_top, x_l_end, y_top, r)
+                .min(sd_capsule(px, py, x_l_arc, y_bot, x_l_end, y_bot, r));
+            let d_right_bars = sd_capsule(px, py, x_r_start, y_top, x_r_arc, y_top, r)
+                .min(sd_capsule(px, py, x_r_start, y_bot, x_r_arc, y_bot, r));
+            let d_bridge = sd_capsule(px, py, edge(7.0), y_mid, edge(13.0), y_mid, r);
+            d_left_arc
+                .min(d_left_bars)
+                .min(d_right_arc)
+                .min(d_right_bars)
+                .min(d_bridge)
         }
         Icon::Save => {
             // Floppy disk with snapped outer frame, top label cutout, bottom shutter.
@@ -1304,6 +1341,7 @@ mod tests {
             Icon::Undo,
             Icon::Redo,
             Icon::Copy,
+            Icon::CopyPath,
             Icon::Save,
             Icon::Delete,
             Icon::Back,
@@ -1430,16 +1468,18 @@ mod tests {
             let g3 = bar.tools[9].x - bar.tools[8].right();
             assert!((g3 - d(4)).abs() <= 1, "g3 gap dpi={dpi} got {g3}");
 
-            // Equal left and right margins (24) and Copy/Save/Delete gap 8.
+            // Equal left and right margins (24) and Copy image / Copy path / Save as / Delete gap 8.
             let buttons = g.buttons(true);
             let find = |act| buttons.iter().find(|&&(a, _)| a == act).unwrap().1;
             let back = find(Action::Back);
             let copy = find(Action::Copy);
+            let copy_path = find(Action::CopyPath);
             let save = find(Action::Save);
             let del = find(Action::Delete);
             assert_eq!(back.x, w - del.right(), "equal margins dpi={dpi}");
             assert_eq!(back.x, d(24));
-            assert_eq!(save.x - copy.right(), d(8));
+            assert_eq!(copy_path.x - copy.right(), d(8));
+            assert_eq!(save.x - copy_path.right(), d(8));
             assert_eq!(del.x - save.right(), d(8));
 
             // Color popup: padding 12, equal color cells, equal width cells.

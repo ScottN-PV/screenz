@@ -6,9 +6,9 @@ Screenz is a fast screenshot tool for Windows.
 - **Edge widget**: a thin strip at the screen edge that opens at once when you point at it. Drag its center grip to move it along any screen edge.
 - **Region capture**: freezes all monitors immediately so you can drag a box and copy the image to the clipboard.
 - **Scrolling capture**: captures long pages automatically or as you scroll, with a live preview.
-- **History and Editor**: keeps recent captures locally so you can crop, blur, draw arrows and boxes, add text, pick any pixel color from the screen with the eyedropper, and copy a capture's file path (`Ctrl+Shift+C` or right-click).
+- **History and Editor**: keeps recent captures locally so you can crop, blur, draw arrows and boxes, add text, pick any pixel color from the screen with the eyedropper, and copy either the image (**Copy image**, `Ctrl+C`) or the saved file path (**Copy path**, `Ctrl+Shift+C`, or right-click).
 - **Command line (`screenz-cli.exe`)**: installed beside `screenz.exe` (find its full path in **Settings > Capture**). Supports `capture` (`--window`, `--hwnd`, `--active`, `--region`, `--monitor`), `last`, and `list` with plain text or `--json` output.
-- **File path on clipboard**: optional setting in **Settings > Capture** (**Also copy the file path as text**) to copy the picture and its History file path together in one clipboard update for terminals and AI tools.
+- **File path on clipboard**: optional setting in **Settings > Capture** (**Also copy the file path as text**) that puts both the image and its saved History file path on the clipboard so picture-capable apps (such as PowerPoint and Outlook) paste the image while text editors and terminals paste the file path.
 
 ## Install
 

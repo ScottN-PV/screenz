@@ -104,6 +104,38 @@ pub enum Action {
     Prev,
     Next,
 }
+impl Action {
+    pub fn button_label(self) -> &'static str {
+        match self {
+            Self::Copy => "Copy image",
+            Self::CopyPath => "Copy path",
+            Self::Save => "Save as",
+            Self::Delete => "Delete",
+            Self::Fit => "Fit",
+            Self::Actual => "100%",
+            Self::Install | Self::Settings | Self::Reset | Self::Back | Self::Prev | Self::Next => {
+                ""
+            }
+        }
+    }
+
+    pub fn accessible_name(self) -> &'static str {
+        match self {
+            Self::Copy => "Copy image",
+            Self::CopyPath => "Copy path",
+            Self::Save => "Save as",
+            Self::Delete => "Delete",
+            Self::Fit => "Fit",
+            Self::Actual => "100%",
+            Self::Back => "Back",
+            Self::Prev => "Previous",
+            Self::Next => "Next",
+            Self::Settings => "Settings",
+            Self::Install => "Install update",
+            Self::Reset => "Remove all edits",
+        }
+    }
+}
 #[derive(Default)]
 pub struct Grid {
     pub items: Vec<Item>,
@@ -197,13 +229,13 @@ impl Grid {
         }
     }
     pub fn compact(&self) -> bool {
-        self.viewport.w < self.dp(1040)
+        self.viewport.w < self.dp(1200)
     }
     pub fn second_row(&self) -> bool {
         self.viewport.w < self.dp(900)
     }
     pub fn grid_compact(&self, has_update: bool) -> bool {
-        has_update && !self.items.is_empty() && self.viewport.w < self.dp(720)
+        !self.items.is_empty() && self.viewport.w < self.dp(if has_update { 880 } else { 760 })
     }
     pub fn install_button(&self) -> Option<(Area, String)> {
         let label = crate::update::status().button()?;
@@ -211,9 +243,9 @@ impl Grid {
         let reserve = if self.items.is_empty() {
             self.dp(24)
         } else if self.grid_compact(true) {
-            self.dp(160)
+            self.dp(204)
         } else {
-            self.dp(336)
+            self.dp(488)
         };
         let width = (self.viewport.w - reserve - left).min(self.dp(176));
         (width >= self.dp(108)).then_some((Area::new(left, self.dp(18), width, self.dp(36)), label))
@@ -226,8 +258,9 @@ impl Grid {
         let d = |n| self.dp(n);
         let end = self.viewport.w - d(24);
         let mut buttons = vec![
-            (Copy, Area::new(end - d(300), d(18), d(92), d(36))),
-            (Save, Area::new(end - d(200), d(18), d(104), d(36))),
+            (Copy, Area::new(end - d(452), d(18), d(124), d(36))),
+            (CopyPath, Area::new(end - d(320), d(18), d(116), d(36))),
+            (Save, Area::new(end - d(196), d(18), d(100), d(36))),
             (Delete, Area::new(end - d(88), d(18), d(88), d(36))),
         ];
         if single {
@@ -238,11 +271,11 @@ impl Grid {
         }
         if single && self.compact() {
             for (i, (_, r)) in buttons.iter_mut().enumerate() {
-                *r = Area::new(end - d(136 - 48 * i as i32), d(16), d(40), d(40));
+                *r = Area::new(end - d(184 - 48 * i as i32), d(16), d(40), d(40));
             }
         } else if !single && self.grid_compact(crate::update::status().button().is_some()) {
             for (i, (_, r)) in buttons.iter_mut().enumerate() {
-                *r = Area::new(end - d(124 - 44 * i as i32), d(18), d(36), d(36));
+                *r = Area::new(end - d(168 - 44 * i as i32), d(18), d(36), d(36));
             }
         }
         if single {
@@ -329,6 +362,89 @@ mod tests {
                         assert!(area.right() <= g.viewport.w);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn copy_image_and_copy_path_buttons_fit_at_min_size_and_all_scales() {
+        let overlap = |a: Area, b: Area| {
+            a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+        };
+        assert_eq!(Action::Copy.button_label(), "Copy image");
+        assert_eq!(Action::Copy.accessible_name(), "Copy image");
+        assert_eq!(Action::CopyPath.button_label(), "Copy path");
+        assert_eq!(Action::CopyPath.accessible_name(), "Copy path");
+        assert_eq!(Action::Save.button_label(), "Save as");
+        assert_eq!(Action::Save.accessible_name(), "Save as");
+        assert_eq!(Action::Delete.button_label(), "Delete");
+        assert_eq!(Action::Delete.accessible_name(), "Delete");
+
+        for dpi in [96, 120, 144, 192] {
+            for width in [600, 700, 760, 880, 900, 1040, 1200, 1440] {
+                for single in [false, true] {
+                    let w = scaled(width, dpi);
+                    let h = scaled(420, dpi);
+                    let mut g = Grid::default();
+                    g.layout(w, h, dpi);
+                    g.update(vec![key(1), key(2)]);
+                    let buttons = g.buttons(single);
+                    assert_eq!(
+                        &buttons[..4].iter().map(|(a, _)| *a).collect::<Vec<_>>(),
+                        &[Action::Copy, Action::CopyPath, Action::Save, Action::Delete],
+                        "dpi={dpi} width={width} single={single}"
+                    );
+                    for (i, (act, r)) in buttons.iter().enumerate() {
+                        assert!(
+                            r.x >= 0
+                                && r.y >= 0
+                                && r.right() <= w
+                                && r.bottom() <= h
+                                && r.w > 0
+                                && r.h > 0,
+                            "button {act:?} out of bounds at dpi={dpi} width={width} single={single}: {r:?} in {w}x{h}"
+                        );
+                        for (j, (other_act, other)) in buttons.iter().enumerate() {
+                            if i != j {
+                                assert!(
+                                    !overlap(*r, *other),
+                                    "buttons {act:?} and {other_act:?} overlap at dpi={dpi} width={width} single={single}"
+                                );
+                            }
+                        }
+                        if !single {
+                            assert!(
+                                !overlap(*r, g.gear()),
+                                "button {act:?} overlaps gear at dpi={dpi} width={width}"
+                            );
+                        }
+                    }
+                    // Verify top-right action order strictly left-to-right.
+                    assert!(buttons[..4].windows(2).all(|p| p[0].1.right() < p[1].1.x));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn labeled_copy_buttons_fit_rendered_text_at_all_scales() {
+        use crate::library::paint::Surface;
+        for dpi in [96, 120, 144, 192] {
+            let mut g = Grid::default();
+            g.layout(scaled(1240, dpi), scaled(720, dpi), dpi);
+            g.update(vec![key(1)]);
+            let mut surf = Surface::new(scaled(400, dpi), scaled(80, dpi)).unwrap();
+            let icon_sz = g.dp(20);
+            let gap = g.dp(8);
+            for (action, r) in &g.buttons(false)[..4] {
+                let label = action.button_label();
+                let (tw, _) = surf.extent(label, g.dp(13), 600).unwrap();
+                let needed = icon_sz + gap + tw + 2;
+                assert!(
+                    needed <= r.w,
+                    "label '{label}' needs {needed} px > button width {} px at dpi={dpi}",
+                    r.w
+                );
             }
         }
     }
