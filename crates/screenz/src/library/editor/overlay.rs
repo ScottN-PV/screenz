@@ -51,6 +51,11 @@ impl Editor {
                 .map(|b| std::mem::take(&mut b.means))
                 .unwrap_or_default();
             let bg = Surface::new(visible.w, visible.h)?;
+            bg.fill(
+                Area::new(0, 0, visible.w, visible.h),
+                crate::library::paint::BG,
+                0,
+            );
             if doc.0.is_empty() {
                 bg.image(map.target.offset(-visible.x, -visible.y), img);
             } else {

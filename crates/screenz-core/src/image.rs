@@ -1,6 +1,11 @@
 use core::fmt;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::Rect;
+
+const ALPHA_UNKNOWN: u8 = 0;
+const ALPHA_OPAQUE: u8 = 1;
+const ALPHA_MEANINGFUL: u8 = 2;
 
 /// Errors raised when constructing or comparing BGRA8 images.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,13 +69,47 @@ pub struct ImageDiff {
 }
 
 /// Owned 8-bit-per-channel BGRA image stored in top-down row order.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bgra8Image {
     width: u32,
     height: u32,
     stride: u32,
     pixels: Vec<u8>,
+    alpha_state: AtomicU8,
 }
+
+impl fmt::Debug for Bgra8Image {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Bgra8Image")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("stride", &self.stride)
+            .field("pixels_len", &self.pixels.len())
+            .finish()
+    }
+}
+
+impl Clone for Bgra8Image {
+    fn clone(&self) -> Self {
+        Self {
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            pixels: self.pixels.clone(),
+            alpha_state: AtomicU8::new(self.alpha_state.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+impl PartialEq for Bgra8Image {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.stride == other.stride
+            && self.pixels == other.pixels
+    }
+}
+
+impl Eq for Bgra8Image {}
 
 impl Bgra8Image {
     pub const BYTES_PER_PIXEL: u32 = 4;
@@ -87,6 +126,7 @@ impl Bgra8Image {
             height,
             stride,
             pixels: vec![0; len],
+            alpha_state: AtomicU8::new(ALPHA_OPAQUE),
         })
     }
 
@@ -116,6 +156,7 @@ impl Bgra8Image {
             height,
             stride,
             pixels,
+            alpha_state: AtomicU8::new(ALPHA_UNKNOWN),
         })
     }
 
@@ -136,7 +177,52 @@ impl Bgra8Image {
     }
 
     pub fn pixels_mut(&mut self) -> &mut [u8] {
+        self.alpha_state.store(ALPHA_UNKNOWN, Ordering::Relaxed);
         &mut self.pixels
+    }
+
+    /// Marks this image as known opaque (no alpha blending required) so callers skip alpha scans.
+    pub fn mark_opaque(&self) {
+        self.alpha_state.store(ALPHA_OPAQUE, Ordering::Relaxed);
+    }
+
+    /// Returns true when the image has both visible alpha (`> 0`) and transparent/translucent
+    /// alpha (`< 255`), and no `a == 0` pixels carrying non-zero RGB (opaque GDI/DXGI surfaces).
+    /// The result is cached on the image and invalidated whenever `pixels_mut()` is called.
+    pub fn has_meaningful_alpha(&self) -> bool {
+        match self.alpha_state.load(Ordering::Relaxed) {
+            ALPHA_OPAQUE => return false,
+            ALPHA_MEANINGFUL => return true,
+            _ => {}
+        }
+        let mut has_nonzero = false;
+        let mut has_transparent = false;
+        let mut meaningful = true;
+        'scan: for y in 0..self.height {
+            for px in self.row(y).as_chunks::<4>().0 {
+                let a = px[3];
+                if a == 0 && (px[0] != 0 || px[1] != 0 || px[2] != 0) {
+                    meaningful = false;
+                    break 'scan;
+                }
+                if a > 0 {
+                    has_nonzero = true;
+                }
+                if a < 255 {
+                    has_transparent = true;
+                }
+            }
+        }
+        let result = meaningful && has_nonzero && has_transparent;
+        self.alpha_state.store(
+            if result {
+                ALPHA_MEANINGFUL
+            } else {
+                ALPHA_OPAQUE
+            },
+            Ordering::Relaxed,
+        );
+        result
     }
 
     pub fn into_pixels(self) -> Vec<u8> {
@@ -199,6 +285,7 @@ impl Bgra8Image {
                 right: (rect.width, rect.height),
             });
         }
+        dst.alpha_state.store(ALPHA_UNKNOWN, Ordering::Relaxed);
         let copy_bytes = (rect.width as usize) * (Self::BYTES_PER_PIXEL as usize);
         let src_x_bytes = (rect.x as usize) * (Self::BYTES_PER_PIXEL as usize);
         let dst_stride = dst.stride as usize;
@@ -434,5 +521,26 @@ mod tests {
             img.to_rgb().unwrap(),
             vec![3, 2, 1, 6, 5, 4, 9, 8, 7, 12, 11, 10]
         );
+    }
+
+    #[test]
+    fn meaningful_alpha_cache_tracks_mutations_and_opaque_hint() {
+        let mut img = Bgra8Image::new_zeroed(4, 4).unwrap();
+        assert!(!img.has_meaningful_alpha());
+        for p in img.pixels_mut().as_chunks_mut::<4>().0 {
+            *p = [10, 20, 30, 255];
+        }
+        assert!(!img.has_meaningful_alpha());
+        // Adding a transparent corner invalidates cache via pixels_mut().
+        img.pixels_mut()[0..4].copy_from_slice(&[0, 0, 0, 0]);
+        assert!(img.has_meaningful_alpha());
+        // Cached hit stays true across clones too.
+        assert!(img.clone().has_meaningful_alpha());
+        // Explicit opaque hint overrides without scanning.
+        let mut opaque = Bgra8Image::new_zeroed(2, 2).unwrap();
+        opaque.pixels_mut()[0..4].copy_from_slice(&[0, 0, 0, 0]);
+        opaque.pixels_mut()[4..8].copy_from_slice(&[10, 20, 30, 255]);
+        opaque.mark_opaque();
+        assert!(!opaque.has_meaningful_alpha());
     }
 }

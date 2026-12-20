@@ -1,7 +1,72 @@
 #Requires -Version 7.0
-param([switch]$TestIdentity,[switch]$Render)
+param(
+    [switch]$TestIdentity,
+    [switch]$Render,
+    [string]$AzureSigningMetadata,
+    [string]$SignToolPath,
+    [string]$AzureSigningDlib
+)
 $ErrorActionPreference = 'Stop'
 if ($Render -and !$TestIdentity) {throw 'Render requires the test identity'}
+if (!$AzureSigningMetadata -and ($SignToolPath -or $AzureSigningDlib)) {
+    throw '-SignToolPath and -AzureSigningDlib require -AzureSigningMetadata.'
+}
+
+function Resolve-SignTool([string]$explicit) {
+    if ($explicit) {
+        return (Resolve-Path -LiteralPath $explicit).Path
+    }
+    $cmd = Get-Command 'signtool.exe' -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $kits = 'C:\Program Files (x86)\Windows Kits\10\bin'
+    if (Test-Path -LiteralPath $kits) {
+        $found = Get-ChildItem -LiteralPath $kits -Filter 'signtool.exe' -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.Directory.Name -eq 'x64' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+        if ($found) { return $found.FullName }
+    }
+    throw 'signtool.exe not found. Pass -SignToolPath or install the Windows 10/11 SDK.'
+}
+
+function Resolve-AzureSigningDlib([string]$explicit, [string]$metadataPath) {
+    if ($explicit) {
+        return (Resolve-Path -LiteralPath $explicit).Path
+    }
+    if ($env:AZURE_SIGNING_DLIB -and (Test-Path -LiteralPath $env:AZURE_SIGNING_DLIB)) {
+        return (Resolve-Path -LiteralPath $env:AZURE_SIGNING_DLIB).Path
+    }
+    $metaDir = Split-Path -Parent $metadataPath
+    $candidates = @(
+        (Join-Path $metaDir 'Azure.CodeSigning.Dlib.dll'),
+        (Join-Path $env:LOCALAPPDATA 'Microsoft\MicrosoftArtifactSigningClientTools\Azure.CodeSigning.Dlib.dll'),
+        (Join-Path $env:LOCALAPPDATA 'Microsoft\MicrosoftTrustedSigningClientTools\Azure.CodeSigning.Dlib.dll')
+    )
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath $c)) {
+            return (Resolve-Path -LiteralPath $c).Path
+        }
+    }
+    throw 'Azure.CodeSigning.Dlib.dll not found. Pass -AzureSigningDlib or set AZURE_SIGNING_DLIB.'
+}
+
+function Invoke-AzureSign([string]$filePath, [string]$signTool, [string]$dlib, [string]$metadata) {
+    & $signTool sign /v /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib $dlib /dmdf $metadata $filePath
+    if ($LASTEXITCODE) { throw "Azure Artifact Signing failed for $filePath" }
+    $sig = Get-AuthenticodeSignature -LiteralPath $filePath
+    if ($sig.Status -ne 'Valid') {
+        throw "Authenticode signature verification failed for $filePath (status: $($sig.Status))"
+    }
+}
+
+$resolvedSigningMetadata = $null
+$resolvedSignTool = $null
+$resolvedDlib = $null
+if ($AzureSigningMetadata) {
+    $resolvedSigningMetadata = (Resolve-Path -LiteralPath $AzureSigningMetadata).Path
+    $resolvedSignTool = Resolve-SignTool $SignToolPath
+    $resolvedDlib = Resolve-AzureSigningDlib $AzureSigningDlib $resolvedSigningMetadata
+}
 Push-Location (Split-Path $PSScriptRoot)
 $oldIcon=$env:SCREENZ_ICON_OUT
 $oldRustflags=$env:CARGO_ENCODED_RUSTFLAGS
@@ -83,12 +148,8 @@ try {
     & "$PSScriptRoot\check-imports.ps1" -Binary $cliBinary.FullName
     & "$PSScriptRoot\check-privacy.ps1" -Path @($binary.FullName, $cliBinary.FullName, $notices, $license) -CheckPdb -CheckVersionInfo
     & "$PSScriptRoot\art.ps1" -IconFile $env:SCREENZ_ICON_OUT
-    & $iscc -Q @defines "-O$out" installer\Screenz.iss
-    if($LASTEXITCODE){throw 'Setup compilation failed'}
-    $setup=Get-Item (Join-Path $out "$name-Setup-$version.exe")
-    if (!$setup.VersionInfo.FileDescription.Contains($commit)){throw 'Setup commit mismatch.'}
 
-    # Verify privacy of the setup, its version resources, and the uncompressed setup content.
+    # Verify privacy of the uncompressed setup payload before Authenticode signing.
     $privacyDir=Join-Path $root "target\privacy-check-$PID"
     $null=New-Item -ItemType Directory -Force -Path $privacyDir
     $uncompressedDefines=$defines + '-DNoCompress'
@@ -101,7 +162,27 @@ try {
         $setupCheckPaths+=$latestPath
     }
     & "$PSScriptRoot\check-privacy.ps1" -Path $setupCheckPaths -IsSetup -CheckVersionInfo
+
+    $isccArgs = @('-Q') + $defines
+    if ($resolvedSigningMetadata) {
+        Invoke-AzureSign $binary.FullName $resolvedSignTool $resolvedDlib $resolvedSigningMetadata
+        Invoke-AzureSign $cliBinary.FullName $resolvedSignTool $resolvedDlib $resolvedSigningMetadata
+        $signCmd = "`$q$resolvedSignTool`$q sign /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib `$q$resolvedDlib`$q /dmdf `$q$resolvedSigningMetadata`$q `$f"
+        $isccArgs += @('-DScreenzSign=1', "/Sscreenz=$signCmd")
+    }
+
+    & $iscc @isccArgs "-O$out" installer\Screenz.iss
+    if($LASTEXITCODE){throw 'Setup compilation failed'}
+    $setup=Get-Item (Join-Path $out "$name-Setup-$version.exe")
+    if (!$setup.VersionInfo.FileDescription.Contains($commit)){throw 'Setup commit mismatch.'}
     & "$PSScriptRoot\check-privacy.ps1" -Path @($setup.FullName) -IsSetup -CompressedSetup -CheckVersionInfo
+
+    if ($resolvedSigningMetadata) {
+        $sig = Get-AuthenticodeSignature -LiteralPath $setup.FullName
+        if ($sig.Status -ne 'Valid') {
+            throw "Authenticode signature verification failed for $($setup.FullName) (status: $($sig.Status))"
+        }
+    }
 
     $changes=git status --porcelain --untracked-files=normal
     if($LASTEXITCODE -or $changes -or (git rev-parse HEAD) -ne $commit){throw 'Source changed during packaging.'}

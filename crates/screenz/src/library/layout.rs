@@ -239,11 +239,11 @@ impl Grid {
     }
     pub fn install_button(&self) -> Option<(Area, String)> {
         let label = crate::update::status().button()?;
-        let left = self.dp(274);
+        let left = self.dp(270);
         let reserve = if self.items.is_empty() {
             self.dp(24)
         } else if self.grid_compact(true) {
-            self.dp(204)
+            self.dp(200)
         } else {
             self.dp(488)
         };
@@ -345,13 +345,15 @@ mod tests {
             version: "0.9.1".into(),
             ..Default::default()
         });
-        for dpi in [96, 120, 144] {
-            for width in [600, 700, 900] {
+        for dpi in [96, 120, 144, 192] {
+            for width in [584, 600, 700, 900] {
                 for count in [0, 3] {
                     let mut g = Grid::default();
                     g.layout(scaled(width, dpi), scaled(500, dpi), dpi);
                     g.update((0..count).map(key).collect());
-                    let (area, label) = g.install_button().expect("update button fits");
+                    let (area, label) = g
+                        .install_button()
+                        .unwrap_or_else(|| panic!("update button fits at width={width} dpi={dpi}"));
                     assert_eq!(label, "Update to 0.9.1");
                     assert!(area.x > g.gear().right());
                     if count > 0 {
@@ -381,7 +383,7 @@ mod tests {
         assert_eq!(Action::Delete.accessible_name(), "Delete");
 
         for dpi in [96, 120, 144, 192] {
-            for width in [600, 700, 760, 880, 900, 1040, 1200, 1440] {
+            for width in [584, 600, 700, 760, 880, 900, 1040, 1200, 1440] {
                 for single in [false, true] {
                     let w = scaled(width, dpi);
                     let h = scaled(420, dpi);

@@ -490,12 +490,73 @@ impl CompanionBackup {
     }
 }
 
+fn displace_locked_cli(target: &Path) -> Option<PathBuf> {
+    let old = target.with_file_name(format!("{CLI_FILE}.old"));
+    let _ = fs::remove_file(&old);
+    let moved = unsafe {
+        MoveFileExW(
+            &HSTRING::from(target.as_os_str()),
+            &HSTRING::from(old.as_os_str()),
+            MOVEFILE_REPLACE_EXISTING,
+        )
+    };
+    if moved.is_ok() {
+        return Some(old);
+    }
+    let unique = target.with_file_name(format!("{CLI_FILE}.{}.old", std::process::id()));
+    let moved_unique = unsafe {
+        MoveFileExW(
+            &HSTRING::from(target.as_os_str()),
+            &HSTRING::from(unique.as_os_str()),
+            MOVEFILE_REPLACE_EXISTING,
+        )
+    };
+    moved_unique.is_ok().then_some(unique)
+}
+
+fn restore_displaced_cli(backup: &Path, target: &Path) {
+    if !target.exists() && backup.exists() {
+        let _ = unsafe {
+            MoveFileExW(
+                &HSTRING::from(backup.as_os_str()),
+                &HSTRING::from(target.as_os_str()),
+                MOVEFILE_REPLACE_EXISTING,
+            )
+        };
+    }
+}
+
+fn restore_cli_with_displacement(
+    target: &Path,
+    bytes: &[u8],
+    replace_fn: impl Fn(&Path, &[u8]) -> Result<()>,
+) {
+    if let Err(e) = replace_fn(target, bytes) {
+        // A running screenz-cli.exe cannot be overwritten in-place, but Windows
+        // allows renaming a running executable aside so rollback still succeeds.
+        let Some(backup) = displace_locked_cli(target) else {
+            crate::log::record(format!("update restore {CLI_FILE}: {e}"));
+            return;
+        };
+        if let Err(e2) = replace_fn(target, bytes) {
+            restore_displaced_cli(&backup, target);
+            crate::log::record(format!("update restore {CLI_FILE}: {e2}"));
+        } else {
+            let _ = fs::remove_file(&backup);
+        }
+    }
+}
+
 fn restore_companion(binary: &Path, name: &str, max: usize, prior: Option<&[u8]>) {
     if let Some(bytes) = prior {
         let target = binary.with_file_name(name);
         if !locked(&target, max).is_ok_and(|(_, b)| b == bytes) {
             clear_readonly(&target);
-            if let Err(e) = replace_retry_for(&target, bytes, NOTICES_RETRY_TIMEOUT) {
+            if name == CLI_FILE {
+                restore_cli_with_displacement(&target, bytes, |p, b| {
+                    replace_retry_for(p, b, NOTICES_RETRY_TIMEOUT)
+                });
+            } else if let Err(e) = replace_retry_for(&target, bytes, NOTICES_RETRY_TIMEOUT) {
                 crate::log::record(format!("update restore {name}: {e}"));
             }
         }
@@ -755,6 +816,26 @@ mod tests {
             elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(6),
             "expected ~3 s retry limit, got {elapsed:?}"
         );
+
+        // A running screenz-cli.exe holds READ + DELETE sharing (blocking in-place overwrite,
+        // allowing rename); rollback must displace it aside and restore the prior CLI binary.
+        fs::write(&cli, b"running-new-cli-0.14.0")?;
+        let cli_lock = OpenOptions::new()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
+            .open(&cli)?;
+        restore_companion(&binary, CLI_FILE, MAX_EXE, Some(prior_cli));
+        assert_eq!(fs::read(&cli)?, prior_cli);
+        drop(cli_lock);
+        let _ = fs::remove_file(dir.0.join(format!("{CLI_FILE}.old")));
+
+        // If replacement fails after displacing screenz-cli.exe to .old, the displaced .old
+        // backup must be renamed back into place rather than deleted.
+        let running_bytes = b"still-present-cli-0.14.0";
+        fs::write(&cli, running_bytes)?;
+        restore_cli_with_displacement(&cli, prior_cli, |_, _| Err("simulated write error".into()));
+        assert_eq!(fs::read(&cli)?, running_bytes);
+        assert!(!dir.0.join(format!("{CLI_FILE}.old")).exists());
         Ok(())
     }
 }

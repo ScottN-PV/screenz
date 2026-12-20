@@ -20,13 +20,13 @@ pub fn draw(p: &mut Page) {
     );
     p.row(
         "History, editor, and color picker",
-        "Double-click the two lines for History, click the gear, or right-click the widget.\nUse Copy image (Ctrl+C) or Copy path (Ctrl+Shift+C); Pick a color samples any pixel.",
+        "Double-click the widget for History. While picking a color, press Space to hide the editor.\nUse Copy image (Ctrl+C) or Copy path (Ctrl+Shift+C); file path mode pastes files in Explorer.",
         64,
         None,
     );
     p.row(
         "Command line",
-        "Run screenz-cli.exe (path in Settings > Capture) without a running app.\nCommands: capture (--window, --hwnd, --active, --region, --monitor), last, list.",
+        "Run screenz-cli.exe (path in Settings > Capture) without a running app.\nCommands: capture, crop, pages, last, list (captures save to the Agent Store by default).",
         64,
         None,
     );

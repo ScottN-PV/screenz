@@ -214,35 +214,80 @@ pub fn desktop_editor() -> Result<()> {
     let _com = Apartment::new(COINIT_APARTMENTTHREADED)?;
     shortcut(2, true)
 }
-pub fn uninstall_options() -> Result<()> {
-    use windows::{Win32::UI::WindowsAndMessaging::*, core::w};
-    if unsafe {
-        MessageBoxW(
-            None,
-            w!(
-                "Permanently delete all Screenz history, edits and settings for this account? Select No to keep them. Separately exported files stay in their folders."
-            ),
-            identity::TITLE,
-            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
-        )
-    } != IDYES
-    {
+fn remove_agent_store(agent_dir: &Path) -> Result<()> {
+    if !agent_dir.exists() {
         return Ok(());
     }
-    use crate::history::{Limits, directory, files::Folder};
-    let path = directory()?;
-    if path.exists() {
-        let folder = Folder::open(&path)?;
-        folder.clean_parts()?;
-        folder.retain(Limits { items: 0, bytes: 0 }, &std::sync::Mutex::new(None))?;
-        folder.clear_limits_on_uninstall()?;
-        drop(folder);
-        let _ = fs::remove_dir(path);
+    let guard = crate::history::files::Folder::open(agent_dir)?;
+    let mut first_err: Result<()> = Ok(());
+    for entry in fs::read_dir(agent_dir)? {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                if first_err.is_ok() {
+                    first_err = Err(e.into());
+                }
+                continue;
+            }
+        };
+        let path = entry.path();
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            continue;
+        }
+        let is_agent_file = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("png")
+                    || ext.eq_ignore_ascii_case("json")
+                    || ext.eq_ignore_ascii_case("part")
+            });
+        if is_agent_file
+            && let Err(e) = fs::remove_file(path)
+            && first_err.is_ok()
+        {
+            first_err = Err(e.into());
+        }
     }
-    for (var, files) in [
-        ("APPDATA", &["config.txt"][..]),
+    drop(guard);
+    let _ = fs::remove_dir(agent_dir);
+    first_err
+}
+
+fn uninstall_data_in(local_dir: &Path, roaming_dir: &Path, delete_all: bool) -> Result<()> {
+    if !delete_all {
+        return Ok(());
+    }
+    use crate::history::{Limits, files::Folder};
+    let mut first_err: Result<()> = Ok(());
+    let mut record = |res: Result<()>| {
+        if let Err(e) = res
+            && first_err.is_ok()
+        {
+            first_err = Err(e);
+        }
+    };
+    let history_dir = local_dir.join("history");
+    if history_dir.exists() {
+        match Folder::open(&history_dir) {
+            Ok(folder) => {
+                record(folder.clean_parts());
+                record(folder.retain(Limits { items: 0, bytes: 0 }, &std::sync::Mutex::new(None)));
+                record(folder.clear_limits_on_uninstall());
+                drop(folder);
+                let _ = fs::remove_dir(history_dir);
+            }
+            Err(e) => record(Err(e)),
+        }
+    }
+    record(remove_agent_store(&local_dir.join("agent")));
+    for (dir, files) in [
+        (roaming_dir, &["config.txt"][..]),
         (
-            "LOCALAPPDATA",
+            local_dir,
             &[
                 "history-window.txt",
                 "trace.csv",
@@ -252,25 +297,51 @@ pub fn uninstall_options() -> Result<()> {
             ][..],
         ),
     ] {
-        let dir =
-            PathBuf::from(std::env::var_os(var).ok_or("no user profile")?).join(identity::NAME);
         if !dir.exists() {
             continue;
         }
-        let guard = Folder::open(&dir)?;
+        let guard = match Folder::open(dir) {
+            Ok(g) => g,
+            Err(e) => {
+                record(Err(e));
+                continue;
+            }
+        };
         for file in files {
             let name = dir.join(file);
             if let Ok(meta) = name.symlink_metadata()
                 && meta.is_file()
                 && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
             {
-                fs::remove_file(name)?;
+                record(fs::remove_file(name).map_err(Into::into));
             }
         }
         drop(guard);
         let _ = fs::remove_dir(dir);
     }
-    Ok(())
+    first_err
+}
+
+pub fn uninstall_options() -> Result<()> {
+    use windows::{Win32::UI::WindowsAndMessaging::*, core::w};
+    let delete_all = unsafe {
+        MessageBoxW(
+            None,
+            w!(
+                "Permanently delete all Screenz history, edits and settings for this account? Select No to keep them. Separately exported files stay in their folders."
+            ),
+            identity::TITLE,
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+        )
+    } == IDYES;
+    if !delete_all {
+        return Ok(());
+    }
+    let local_dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("no user profile")?)
+        .join(identity::NAME);
+    let roaming_dir =
+        PathBuf::from(std::env::var_os("APPDATA").ok_or("no user profile")?).join(identity::NAME);
+    uninstall_data_in(&local_dir, &roaming_dir, true)
 }
 
 pub fn cleanup() -> Result<()> {
@@ -367,5 +438,119 @@ fn shortcuts_preserve_foreign_files() -> Result<()> {
         );
         assert_eq!(fs::read(dest)?, b"foreign");
     }
+    Ok(())
+}
+
+#[test]
+fn uninstall_data_removes_agent_store_on_yes_and_preserves_on_no() -> Result<()> {
+    let tmp = crate::history::files::Temp::new();
+    let local_dir = tmp.0.join("local").join("Screenz");
+    let roaming_dir = tmp.0.join("roaming").join("Screenz");
+    let agent_dir = local_dir.join("agent");
+    fs::create_dir_all(&agent_dir)?;
+    fs::create_dir_all(&roaming_dir)?;
+    let png = agent_dir.join("agent-134116992000000000-100x80.png");
+    let sidecar = agent_dir.join("agent-134116992000000000-100x80.json");
+    let part = agent_dir.join("agent-134116992000000000-100x80.png.1.0.part");
+    let cfg = roaming_dir.join("config.txt");
+    fs::write(&png, b"png")?;
+    fs::write(&sidecar, b"{}")?;
+    fs::write(&part, b"part")?;
+    fs::write(&cfg, b"history=on\n")?;
+
+    // No ("keep data") must preserve agent\ and all its files.
+    uninstall_data_in(&local_dir, &roaming_dir, false)?;
+    assert!(agent_dir.exists());
+    assert!(png.exists() && sidecar.exists() && part.exists() && cfg.exists());
+
+    // Yes ("delete all") must remove .png, .json, .part inside agent\ and delete agent\.
+    uninstall_data_in(&local_dir, &roaming_dir, true)?;
+    assert!(!png.exists());
+    assert!(!sidecar.exists());
+    assert!(!part.exists());
+    assert!(!agent_dir.exists());
+    assert!(!local_dir.exists());
+    assert!(!cfg.exists());
+    assert!(!roaming_dir.exists());
+
+    // A locked file in agent\ must not abort deletion of remaining agent\ files, config.txt, or logs.
+    fs::create_dir_all(&agent_dir)?;
+    fs::create_dir_all(&roaming_dir)?;
+    let locked_png = agent_dir.join("agent-134116992000000001-100x80.png");
+    let other_json = agent_dir.join("agent-134116992000000002-100x80.json");
+    let log_file = local_dir.join("screenz.log");
+    fs::write(&locked_png, b"locked")?;
+    fs::write(&other_json, b"{}")?;
+    fs::write(&log_file, b"log")?;
+    fs::write(&cfg, b"history=on\n")?;
+
+    use std::os::windows::fs::OpenOptionsExt;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&locked_png)?;
+    let res = uninstall_data_in(&local_dir, &roaming_dir, true);
+    assert!(res.is_err(), "locked agent file must report an error");
+    assert!(
+        !other_json.exists(),
+        "unlocked agent files must still be removed"
+    );
+    assert!(!cfg.exists(), "config.txt must still be removed");
+    assert!(!log_file.exists(), "screenz.log must still be removed");
+    drop(lock);
+    Ok(())
+}
+
+#[test]
+fn uninstall_data_continues_past_locked_history_png() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tmp = crate::history::files::Temp::new();
+    let local_dir = tmp.0.join("local").join("Screenz");
+    let roaming_dir = tmp.0.join("roaming").join("Screenz");
+    let history_dir = local_dir.join("history");
+    let agent_dir = local_dir.join("agent");
+    fs::create_dir_all(&history_dir)?;
+    fs::create_dir_all(&agent_dir)?;
+    fs::create_dir_all(&roaming_dir)?;
+
+    let locked_hist = history_dir.join("screenz-000000000000000001-100x80.png");
+    let unlocked_hist = history_dir.join("screenz-000000000000000002-100x80.png");
+    let agent_png = agent_dir.join("agent-134116992000000000-100x80.png");
+    let agent_json = agent_dir.join("agent-134116992000000000-100x80.json");
+    let cfg = roaming_dir.join("config.txt");
+    let trace = local_dir.join("trace.csv");
+    let log = local_dir.join("screenz.log");
+    let state = local_dir.join("screenz.state");
+    fs::write(&locked_hist, b"locked-png")?;
+    fs::write(&unlocked_hist, b"unlocked-png")?;
+    fs::write(&agent_png, b"agent-png")?;
+    fs::write(&agent_json, b"{}")?;
+    fs::write(&cfg, b"history=on\n")?;
+    fs::write(&trace, b"trace\n")?;
+    fs::write(&log, b"log\n")?;
+    fs::write(&state, b"state\n")?;
+
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&locked_hist)?;
+    let res = uninstall_data_in(&local_dir, &roaming_dir, true);
+    assert!(res.is_err(), "locked history file must return an error");
+    assert!(
+        !unlocked_hist.exists(),
+        "unlocked history captures must still be removed"
+    );
+    assert!(
+        !agent_dir.exists(),
+        "agent folder must still be removed despite history error"
+    );
+    assert!(!cfg.exists(), "config.txt must still be removed");
+    assert!(!trace.exists(), "trace.csv must still be removed");
+    assert!(!log.exists(), "screenz.log must still be removed");
+    assert!(!state.exists(), "screenz.state must still be removed");
+    drop(lock);
     Ok(())
 }

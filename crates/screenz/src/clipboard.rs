@@ -261,6 +261,32 @@ fn read_png_capped(path: &Path, max_bytes: usize) -> std::result::Result<Vec<u8>
     png_clipboard_bytes(&buf).map_err(|_| "invalid png signature".to_owned())
 }
 
+fn resolve_entries(
+    entries: &mut Vec<Entry>,
+    mut resolver: impl FnMut(ClipboardFormat) -> Result<u32>,
+) -> Result<Vec<u32>> {
+    let mut ids = Vec::with_capacity(entries.len());
+    let mut i = 0;
+    while i < entries.len() {
+        let format = entries[i].format;
+        match resolver(format) {
+            Ok(id) => {
+                ids.push(id);
+                i += 1;
+            }
+            Err(err) if format == ClipboardFormat::Registered(FORMAT_PNG) => {
+                crate::log::recovered(format!("clipboard png format register failed: {err}"));
+                entries.remove(i);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    if entries.is_empty() {
+        return Err(Error::from(E_INVALIDARG));
+    }
+    Ok(ids)
+}
+
 fn publish_entries<E>(
     entries: &mut [Entry],
     format_ids: &[u32],
@@ -441,11 +467,9 @@ impl Publication {
         if self.entries.is_empty() || self.entries.iter().any(|e| e.block.0.is_none()) {
             return Err(Error::from(E_INVALIDARG));
         }
-        // Resolve every registered format ID before opening or emptying the clipboard.
-        let mut ids = Vec::with_capacity(self.entries.len());
-        for entry in &self.entries {
-            ids.push(entry.format.resolve()?);
-        }
+        // Resolve format IDs before opening or emptying the clipboard. If optional "PNG"
+        // registration fails, omit "PNG" gracefully rather than failing CF_DIB.
+        let ids = resolve_entries(&mut self.entries, ClipboardFormat::resolve)?;
         // The capture thread publishes all formats in sequence with its resident tab as owner.
         unsafe {
             if let Err(err) = OpenClipboard(Some(owner)) {
@@ -836,5 +860,43 @@ mod tests {
             drop(pub_item);
             drop(accepted_blocks);
         }
+    }
+
+    #[test]
+    fn resolve_entries_omits_png_when_registration_fails_and_keeps_dib_and_path() {
+        let img = Bgra8Image::new_zeroed(4, 4).unwrap();
+        let path = Path::new(r"C:\Temp\shot.png");
+        let png = sample_png();
+        let hdrop = dropfiles_bytes(path).unwrap();
+
+        let mut pub_item = Publication::from_image(&img).unwrap();
+        pub_item
+            .prepend_format(ClipboardFormat::Registered(FORMAT_PNG), &png)
+            .unwrap();
+        pub_item
+            .push_format(ClipboardFormat::Standard(CF_HDROP), &hdrop)
+            .unwrap();
+        pub_item.push_text(path.to_str().unwrap()).unwrap();
+
+        let ids = resolve_entries(&mut pub_item.entries, |fmt| match fmt {
+            ClipboardFormat::Registered(FORMAT_PNG) => Err(Error::from(E_FAIL)),
+            ClipboardFormat::Standard(id) => Ok(id),
+            ClipboardFormat::Registered(_) => Ok(0xC200),
+        })
+        .unwrap();
+
+        assert_eq!(ids, vec![CF_DIB, CF_HDROP, CF_UNICODETEXT]);
+        assert_eq!(
+            pub_item.test_format_sequence(),
+            vec![
+                ClipboardFormat::Standard(CF_DIB),
+                ClipboardFormat::Standard(CF_HDROP),
+                ClipboardFormat::Standard(CF_UNICODETEXT),
+            ]
+        );
+        assert_eq!(
+            pub_item.test_formats(),
+            (true, Some(path.to_string_lossy().into_owned()))
+        );
     }
 }

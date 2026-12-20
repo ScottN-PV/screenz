@@ -88,9 +88,9 @@ fn render_editor() {
     fs::create_dir_all(&dir).unwrap();
     let codec = Codec::new().unwrap();
     for (name, dpi, w, h) in [
-        ("top-bar-100", 96, 1080, 740),
-        ("top-bar", 120, 1080, 740),
-        ("top-bar-150", 144, 1080, 740),
+        ("top-bar-100", 96, 1240, 740),
+        ("top-bar", 120, 1240, 740),
+        ("top-bar-150", 144, 1240, 740),
         ("narrow", 144, 584, 480),
         ("popup-100", 96, 1080, 740),
         ("popup", 120, 1080, 740),

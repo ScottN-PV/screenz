@@ -8,6 +8,8 @@ use windows::Win32::{
     },
 };
 
+const MAX_DECODE_PIXELS: u64 = 256 * 1024 * 1024 / 4;
+
 struct ComGuard(bool);
 
 impl ComGuard {
@@ -55,29 +57,31 @@ pub fn has_meaningful_alpha(image: &Bgra8Image) -> bool {
     false
 }
 
-/// Encodes `image` as PNG. When `preserve_premul_alpha` is true and the image has meaningful
-/// premultiplied alpha (for example Windows 11 rounded window corners from WGC), writes a
-/// straight 32-bit RGBA PNG (`GUID_WICPixelFormat32bppBGRA`) so corners remain transparent
-/// instead of turning black. Otherwise writes an opaque 24-bit RGB PNG.
-pub fn encode_png(image: &Bgra8Image, preserve_premul_alpha: bool) -> Result<Vec<u8>, String> {
-    let _com = ComGuard::init()?;
-    let width = image.width();
-    let height = image.height();
-    let keep_alpha = preserve_premul_alpha && has_meaningful_alpha(image);
+/// Computes proportional dimensions so that `max(width, height) <= max_dim` without upscaling.
+pub fn scale_dimensions(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
+    let max_dim = max_dim.max(1);
+    let longest = width.max(height);
+    if longest <= max_dim || longest == 0 {
+        return (width, height);
+    }
+    let scale = f64::from(max_dim) / f64::from(longest);
+    if width >= height {
+        let h = ((f64::from(height) * scale).round() as u32).clamp(1, max_dim);
+        (max_dim, h)
+    } else {
+        let w = ((f64::from(width) * scale).round() as u32).clamp(1, max_dim);
+        (w, max_dim)
+    }
+}
+
+unsafe fn write_wic_png(
+    factory: &IWICImagingFactory,
+    source: &IWICBitmapSource,
+    width: u32,
+    height: u32,
+    dst_guid: &windows::core::GUID,
+) -> Result<Vec<u8>, String> {
     unsafe {
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| format!("WIC factory unavailable: {e}"))?;
-        let (src_guid, dst_guid) = if keep_alpha {
-            (GUID_WICPixelFormat32bppPBGRA, GUID_WICPixelFormat32bppBGRA)
-        } else {
-            (GUID_WICPixelFormat32bppBGR, GUID_WICPixelFormat24bppBGR)
-        };
-        let bitmap = factory
-            .CreateBitmapFromMemory(width, height, &src_guid, image.stride(), image.pixels())
-            .map_err(|e| format!("WIC bitmap creation failed: {e}"))?;
-        let source = WICConvertBitmapSource(&dst_guid, &bitmap)
-            .map_err(|e| format!("WIC pixel conversion failed: {e}"))?;
         let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true)
             .map_err(|e| format!("WIC memory stream creation failed: {e}"))?;
         let encoder = factory
@@ -97,12 +101,12 @@ pub fn encode_png(image: &Bgra8Image, preserve_premul_alpha: bool) -> Result<Vec
         frame
             .SetSize(width, height)
             .map_err(|e| format!("WIC PNG SetSize failed: {e}"))?;
-        let mut format = dst_guid;
+        let mut format = *dst_guid;
         frame
             .SetPixelFormat(&mut format)
             .map_err(|e| format!("WIC PNG SetPixelFormat failed: {e}"))?;
         frame
-            .WriteSource(&source, std::ptr::null())
+            .WriteSource(source, std::ptr::null())
             .map_err(|e| format!("WIC PNG WriteSource failed: {e}"))?;
         frame
             .Commit()
@@ -132,8 +136,121 @@ pub fn encode_png(image: &Bgra8Image, preserve_premul_alpha: bool) -> Result<Vec
     }
 }
 
-#[cfg(test)]
-pub(crate) fn decode_png_bgra(bytes: &[u8]) -> Result<Bgra8Image, String> {
+/// Encodes `image` as PNG. When `preserve_premul_alpha` is true and the image has meaningful
+/// premultiplied alpha (for example Windows 11 rounded window corners from WGC), writes a
+/// straight 32-bit RGBA PNG (`GUID_WICPixelFormat32bppBGRA`) so corners remain transparent
+/// instead of turning black. Otherwise writes an opaque 24-bit RGB PNG.
+pub fn encode_png(image: &Bgra8Image, preserve_premul_alpha: bool) -> Result<Vec<u8>, String> {
+    let _com = ComGuard::init()?;
+    let width = image.width();
+    let height = image.height();
+    let keep_alpha = preserve_premul_alpha && has_meaningful_alpha(image);
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("WIC factory unavailable: {e}"))?;
+        let (src_guid, dst_guid) = if keep_alpha {
+            (GUID_WICPixelFormat32bppPBGRA, GUID_WICPixelFormat32bppBGRA)
+        } else {
+            (GUID_WICPixelFormat32bppBGR, GUID_WICPixelFormat24bppBGR)
+        };
+        let bitmap = factory
+            .CreateBitmapFromMemory(width, height, &src_guid, image.stride(), image.pixels())
+            .map_err(|e| format!("WIC bitmap creation failed: {e}"))?;
+        let source = WICConvertBitmapSource(&dst_guid, &bitmap)
+            .map_err(|e| format!("WIC pixel conversion failed: {e}"))?;
+        write_wic_png(&factory, &source, width, height, &dst_guid)
+    }
+}
+
+/// Encodes a straight-alpha BGRA image (such as one decoded by `decode_png_bgra`) as PNG,
+/// preserving alpha when transparent/translucent pixels exist and writing opaque 24-bit RGB
+/// otherwise.
+pub fn encode_png_straight(image: &Bgra8Image) -> Result<Vec<u8>, String> {
+    let _com = ComGuard::init()?;
+    let width = image.width();
+    let height = image.height();
+    let keep_alpha = has_meaningful_alpha(image);
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("WIC factory unavailable: {e}"))?;
+        let (src_guid, dst_guid) = if keep_alpha {
+            (GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppBGRA)
+        } else {
+            (GUID_WICPixelFormat32bppBGR, GUID_WICPixelFormat24bppBGR)
+        };
+        let bitmap = factory
+            .CreateBitmapFromMemory(width, height, &src_guid, image.stride(), image.pixels())
+            .map_err(|e| format!("WIC bitmap creation failed: {e}"))?;
+        let source = WICConvertBitmapSource(&dst_guid, &bitmap)
+            .map_err(|e| format!("WIC pixel conversion failed: {e}"))?;
+        write_wic_png(&factory, &source, width, height, &dst_guid)
+    }
+}
+
+/// Proportionally downscales `image` so `max(width, height) <= max_dim` (without upscaling)
+/// and encodes it as PNG. Returns `(png_bytes, out_width, out_height)`.
+pub fn downscale_encode_png(
+    image: &Bgra8Image,
+    max_dim: u32,
+    is_premul_alpha: bool,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let (out_w, out_h) = scale_dimensions(image.width(), image.height(), max_dim);
+    if out_w == image.width() && out_h == image.height() {
+        let bytes = if is_premul_alpha {
+            encode_png(image, true)?
+        } else {
+            encode_png_straight(image)?
+        };
+        return Ok((bytes, out_w, out_h));
+    }
+
+    let _com = ComGuard::init()?;
+    let keep_alpha = has_meaningful_alpha(image);
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("WIC factory unavailable: {e}"))?;
+        let (src_guid, dst_guid) = if keep_alpha {
+            let src = if is_premul_alpha {
+                GUID_WICPixelFormat32bppPBGRA
+            } else {
+                GUID_WICPixelFormat32bppBGRA
+            };
+            (src, GUID_WICPixelFormat32bppBGRA)
+        } else {
+            (GUID_WICPixelFormat32bppBGR, GUID_WICPixelFormat24bppBGR)
+        };
+        let bitmap = factory
+            .CreateBitmapFromMemory(
+                image.width(),
+                image.height(),
+                &src_guid,
+                image.stride(),
+                image.pixels(),
+            )
+            .map_err(|e| format!("WIC bitmap creation failed: {e}"))?;
+        let scale_input: IWICBitmapSource = if keep_alpha && !is_premul_alpha {
+            WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &bitmap)
+                .map_err(|e| format!("WIC premul conversion failed: {e}"))?
+        } else {
+            bitmap.into()
+        };
+        let scaler = factory
+            .CreateBitmapScaler()
+            .map_err(|e| format!("WIC scaler creation failed: {e}"))?;
+        scaler
+            .Initialize(&scale_input, out_w, out_h, WICBitmapInterpolationModeFant)
+            .map_err(|e| format!("WIC scaler init failed: {e}"))?;
+        let source = WICConvertBitmapSource(&dst_guid, &scaler)
+            .map_err(|e| format!("WIC pixel conversion failed: {e}"))?;
+        let bytes = write_wic_png(&factory, &source, out_w, out_h, &dst_guid)?;
+        Ok((bytes, out_w, out_h))
+    }
+}
+
+pub fn decode_png_bgra(bytes: &[u8]) -> Result<Bgra8Image, String> {
     let _com = ComGuard::init()?;
     unsafe {
         let factory: IWICImagingFactory =
@@ -155,6 +272,9 @@ pub(crate) fn decode_png_bgra(bytes: &[u8]) -> Result<Bgra8Image, String> {
         frame
             .GetSize(&mut w, &mut h)
             .map_err(|e| format!("WIC GetSize failed: {e}"))?;
+        if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_DECODE_PIXELS {
+            return Err(format!("Image dimensions {w}x{h} exceed supported limits."));
+        }
         let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &frame)
             .map_err(|e| format!("WIC decode conversion failed: {e}"))?;
         let mut out = Bgra8Image::new_zeroed(w, h).map_err(|e| format!("alloc: {e}"))?;
@@ -163,6 +283,27 @@ pub(crate) fn decode_png_bgra(bytes: &[u8]) -> Result<Bgra8Image, String> {
             .map_err(|e| format!("WIC CopyPixels failed: {e}"))?;
         Ok(out)
     }
+}
+
+pub fn crop_bgra(src: &Bgra8Image, x: u32, y: u32, w: u32, h: u32) -> Result<Bgra8Image, String> {
+    if w == 0
+        || h == 0
+        || x.checked_add(w).is_none_or(|r| r > src.width())
+        || y.checked_add(h).is_none_or(|b| b > src.height())
+    {
+        return Err("Crop rectangle is outside the image bounds.".into());
+    }
+    let mut dst =
+        Bgra8Image::new_zeroed(w, h).map_err(|e| format!("Cannot allocate cropped image: {e}"))?;
+    let dst_stride = dst.stride() as usize;
+    let row_bytes = (w as usize) * 4;
+    let x_bytes = (x as usize) * 4;
+    for row in 0..h {
+        let s = &src.row(y + row)[x_bytes..x_bytes + row_bytes];
+        let dst_off = (row as usize) * dst_stride;
+        dst.pixels_mut()[dst_off..dst_off + row_bytes].copy_from_slice(s);
+    }
+    Ok(dst)
 }
 
 #[cfg(test)]
@@ -210,5 +351,23 @@ mod tests {
         assert_eq!(rgb_png[25], 2);
         let decoded_legacy = decode_png_bgra(&rgb_png).unwrap();
         assert_eq!(&decoded_legacy.row(0)[0..4], &[50, 100, 150, 255]);
+    }
+
+    #[test]
+    fn scale_dimensions_and_downscale_preserve_aspect_without_upscaling() {
+        assert_eq!(scale_dimensions(1920, 1080, 960), (960, 540));
+        assert_eq!(scale_dimensions(1000, 2000, 500), (250, 500));
+        assert_eq!(scale_dimensions(400, 300, 1000), (400, 300));
+        assert_eq!(scale_dimensions(4000, 2, 100), (100, 1));
+
+        let mut img = Bgra8Image::new_zeroed(400, 200).unwrap();
+        for p in img.pixels_mut().as_chunks_mut::<4>().0 {
+            *p = [20, 120, 220, 255];
+        }
+        let (bytes, w, h) = downscale_encode_png(&img, 100, false).unwrap();
+        assert_eq!((w, h), (100, 50));
+        let decoded = decode_png_bgra(&bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (100, 50));
+        assert_eq!(&decoded.row(25)[50 * 4..50 * 4 + 4], &[20, 120, 220, 255]);
     }
 }

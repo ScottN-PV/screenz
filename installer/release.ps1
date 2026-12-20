@@ -2,7 +2,10 @@
 param(
     [Parameter(Mandatory)][string]$KeyFile,
     [Parameter(Mandatory)][string]$Notes,
-    [switch]$TestIdentity
+    [switch]$TestIdentity,
+    [string]$AzureSigningMetadata,
+    [string]$SignToolPath,
+    [string]$AzureSigningDlib
 )
 $ErrorActionPreference = 'Stop'
 
@@ -10,6 +13,9 @@ Add-Type -AssemblyName System.Security.Cryptography.ProtectedData -ErrorAction S
 
 if ($Notes.Contains([char]0)) { throw 'Notes cannot contain NUL.' }
 if ([Text.Encoding]::UTF8.GetByteCount($Notes) -gt 1024) { throw 'Notes exceed 1024 bytes.' }
+if (!$AzureSigningMetadata -and ($SignToolPath -or $AzureSigningDlib)) {
+    throw '-SignToolPath and -AzureSigningDlib require -AzureSigningMetadata.'
+}
 
 $resolvedKey = (Resolve-Path -LiteralPath $KeyFile).Path
 $isDpapi = $resolvedKey.EndsWith('.dpapi', [StringComparison]::OrdinalIgnoreCase)
@@ -71,7 +77,13 @@ try {
         $expectedPub = $testPub
     }
 
-    & "$PSScriptRoot\build.ps1" -TestIdentity:$TestIdentity
+    $buildParams = @{ TestIdentity = $TestIdentity.IsPresent }
+    if ($AzureSigningMetadata) {
+        $buildParams.AzureSigningMetadata = $AzureSigningMetadata
+        if ($SignToolPath) { $buildParams.SignToolPath = $SignToolPath }
+        if ($AzureSigningDlib) { $buildParams.AzureSigningDlib = $AzureSigningDlib }
+    }
+    & "$PSScriptRoot\build.ps1" @buildParams
     $version = (Select-String -Path "$PSScriptRoot\..\Cargo.toml" -Pattern '^version = "(\d+\.\d+\.\d+)"$').Matches.Groups[1].Value
     $out = "$PSScriptRoot\..\dist"
     $file = "Screenz-Setup-$version.exe"

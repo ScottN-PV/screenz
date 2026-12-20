@@ -155,9 +155,23 @@ impl Codec {
             {
                 return Err("oversize history image".into());
             }
+            let src_fmt = frame.GetPixelFormat().ok();
             let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &frame)?;
             let mut image = Bgra8Image::new_zeroed(width, height)?;
             source.CopyPixels(std::ptr::null(), image.stride(), image.pixels_mut())?;
+            if matches!(
+                src_fmt,
+                Some(fmt)
+                    if fmt == GUID_WICPixelFormat24bppBGR
+                        || fmt == GUID_WICPixelFormat24bppRGB
+                        || fmt == GUID_WICPixelFormat32bppBGR
+                        || fmt == GUID_WICPixelFormat32bppRGB
+            ) {
+                image.mark_opaque();
+            } else {
+                // Pre-compute and cache alpha presence once at decode time so repeated paints never rescan.
+                let _ = image.has_meaningful_alpha();
+            }
             Ok(image)
         }
     }

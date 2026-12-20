@@ -28,6 +28,7 @@ use windows::core::BOOL;
 pub struct Captured {
     pub image: Bgra8Image,
     pub scale: f64,
+    pub origin: Option<[i32; 2]>,
     pub source: String,
     pub preserve_premul_alpha: bool,
 }
@@ -171,7 +172,7 @@ pub fn parse_hwnd(raw: &str) -> Result<HWND, String> {
     Ok(HWND(val as *mut core::ffi::c_void))
 }
 
-fn trim_dwm_shadow(hwnd: HWND, image: Bgra8Image) -> Bgra8Image {
+fn trim_dwm_shadow(hwnd: HWND, image: Bgra8Image) -> (Bgra8Image, Option<[i32; 2]>) {
     let mut win_rect = RECT::default();
     let mut ext_rect = RECT::default();
     let got_win = unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_ok();
@@ -184,31 +185,45 @@ fn trim_dwm_shadow(hwnd: HWND, image: Bgra8Image) -> Bgra8Image {
         )
     }
     .is_ok();
-    if !got_win || !got_ext {
-        return image;
+    let fallback_origin = if got_win {
+        Some([win_rect.left, win_rect.top])
+    } else if got_ext {
+        Some([ext_rect.left, ext_rect.top])
+    } else {
+        None
+    };
+    if !got_ext {
+        return (image, fallback_origin);
     }
-    let win_w = win_rect.right - win_rect.left;
-    let win_h = win_rect.bottom - win_rect.top;
     let ext_w = ext_rect.right - ext_rect.left;
     let ext_h = ext_rect.bottom - ext_rect.top;
-    if win_w <= 0 || win_h <= 0 || ext_w <= 0 || ext_h <= 0 {
-        return image;
+    if ext_w <= 0 || ext_h <= 0 {
+        return (image, fallback_origin);
     }
-    if image.width() != win_w as u32 || image.height() != win_h as u32 {
-        return image;
+    if got_win {
+        let win_w = win_rect.right - win_rect.left;
+        let win_h = win_rect.bottom - win_rect.top;
+        if win_w > 0 && win_h > 0 && image.width() == win_w as u32 && image.height() == win_h as u32
+        {
+            let left = ext_rect.left - win_rect.left;
+            let top = ext_rect.top - win_rect.top;
+            let right = ext_rect.right - win_rect.left;
+            let bottom = ext_rect.bottom - win_rect.top;
+            if left >= 0 && top >= 0 && right <= win_w && bottom <= win_h {
+                if left == 0 && top == 0 && right == win_w && bottom == win_h {
+                    return (image, Some([ext_rect.left, ext_rect.top]));
+                }
+                let crop = Rect::new(left, top, ext_w as u32, ext_h as u32);
+                if let Some(cropped) = crop_image(&image, crop) {
+                    return (cropped, Some([ext_rect.left, ext_rect.top]));
+                }
+            }
+        }
     }
-    let left = ext_rect.left - win_rect.left;
-    let top = ext_rect.top - win_rect.top;
-    let right = ext_rect.right - win_rect.left;
-    let bottom = ext_rect.bottom - win_rect.top;
-    if left < 0 || top < 0 || right > win_w || bottom > win_h {
-        return image;
+    if image.width() == ext_w as u32 && image.height() == ext_h as u32 {
+        return (image, Some([ext_rect.left, ext_rect.top]));
     }
-    if left == 0 && top == 0 && right == win_w && bottom == win_h {
-        return image;
-    }
-    let crop = Rect::new(left, top, ext_w as u32, ext_h as u32);
-    crop_image(&image, crop).unwrap_or(image)
+    (image, fallback_origin)
 }
 
 fn crop_image(src: &Bgra8Image, rect: Rect) -> Option<Bgra8Image> {
@@ -288,10 +303,11 @@ pub fn capture_window(hwnd: HWND) -> Result<Captured, String> {
         .map_err(|e| format!("Cannot read captured window pixels: {e}"))?;
     drop(frame);
     drop(session);
-    let image = trim_dwm_shadow(hwnd, raw);
+    let (image, origin) = trim_dwm_shadow(hwnd, raw);
     Ok(Captured {
         image,
         scale,
+        origin,
         source,
         preserve_premul_alpha: true,
     })
@@ -445,6 +461,7 @@ pub fn capture_monitor(index_1based: usize) -> Result<Captured, String> {
     Ok(Captured {
         image,
         scale: monitor_scale(hmon),
+        origin: Some([bounds.x, bounds.y]),
         source: format!("monitor {index_1based}"),
         preserve_premul_alpha: false,
     })
@@ -560,6 +577,7 @@ pub fn capture_region(region: Rect) -> Result<Captured, String> {
     Ok(Captured {
         image: canvas,
         scale: monitor_scale(hmon),
+        origin: Some([region.x, region.y]),
         source: format!(
             "region {},{},{},{}",
             region.x, region.y, region.width, region.height
@@ -760,6 +778,7 @@ mod tests {
         let captured = capture_window(hwnd).unwrap();
         assert_eq!(captured.image.width(), 160);
         assert_eq!(captured.image.height(), 100);
+        assert_eq!(captured.origin, Some([80, 80]));
         assert_eq!(captured.source, title);
         assert!(captured.preserve_premul_alpha);
         let mid = captured.image.row(50);

@@ -7,14 +7,14 @@ Screenz is a fast screenshot tool for Windows.
 - **Region capture**: freezes all monitors immediately so you can drag a box and copy the image to the clipboard.
 - **Scrolling capture**: captures long pages automatically or as you scroll, with a live preview.
 - **History and Editor**: keeps recent captures locally so you can crop, blur, draw arrows and boxes, add text, pick any pixel color from the screen with the eyedropper, and copy either the image (**Copy image**, `Ctrl+C`) or the saved file path (**Copy path**, `Ctrl+Shift+C`, or right-click).
-- **Command line (`screenz-cli.exe`)**: installed beside `screenz.exe` (find its full path in **Settings > Capture**). Supports `capture` (`--window`, `--hwnd`, `--active`, `--region`, `--monitor`), `last`, and `list` with plain text or `--json` output.
-- **File path on clipboard**: optional setting in **Settings > Capture** (**Also copy the file path as text**) that puts both the image and its saved History file path on the clipboard so picture-capable apps (such as PowerPoint and Outlook) paste the image while text editors and terminals paste the file path.
+- **Command line (`screenz-cli.exe`)**: installed beside `screenz.exe` (find its full path in **Settings > Capture**, or select **Add screenz-cli to PATH for this user** during setup). Supports `capture` (`--window`, `--hwnd`, `--active`, `--region`, `--monitor`, plus `--max-dim` for full-resolution backing with a downscaled overview), `crop` (full-resolution box crops with `unit`, `permille`, or `px` coordinates and `--pad`), `pages` (overlapping page slices for tall scrolling captures), `last`, and `list` with plain text or `--json` output (including desktop `origin`). CLI captures without `--out` save to a dedicated **Agent Store** (`%LOCALAPPDATA%\Screenz\agent\`, 200 items / 256 MiB / 24-hour TTL) so automated runs never evict your personal History; `last` and `list` read user History by default and accept `--agent` to inspect the Agent Store. See [docs/AGENTS.md](https://github.com/ScottN-PV/screenz/blob/main/docs/AGENTS.md) for copyable AI agent workflows.
+- **Smart clipboard (image + file path)**: optional setting in **Settings > Capture** (**Also copy the file path as text**) puts `PNG`, `CF_DIB`, `CF_HDROP`, and `CF_UNICODETEXT` on the clipboard so picture-capable apps (such as PowerPoint and Outlook) paste the image, File Explorer pastes the saved PNG file directly, and text editors and terminals paste the file path.
 
 ## Install
 
 1. Open the [Latest release](https://github.com/ScottN-PV/screenz-releases/releases/latest).
 2. Download the installer (`Screenz-Setup-*.exe`) from that release page.
-3. Run the installer. Screenz installs for your Windows account only and does not require administrator rights.
+3. Run the installer. Screenz installs for your Windows account only and does not require administrator rights. Setup also includes an optional **Add screenz-cli to PATH for this user** task (`HKCU\Environment\Path`).
 
 ### If Windows shows "Windows protected your PC"
 

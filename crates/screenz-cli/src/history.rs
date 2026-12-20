@@ -13,15 +13,18 @@ use windows::{
     Win32::{
         Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, FILETIME, SYSTEMTIME},
         Storage::FileSystem::*,
-        System::{SystemInformation::GetSystemTimeAsFileTime, Time::FileTimeToSystemTime},
+        System::{
+            SystemInformation::GetSystemTimeAsFileTime,
+            Time::{FileTimeToSystemTime, SystemTimeToFileTime},
+        },
     },
     core::HSTRING,
 };
 
 #[cfg(feature = "setup-test")]
-const IDENTITY_NAME: &str = "Screenz Test";
+pub const IDENTITY_NAME: &str = "Screenz Test";
 #[cfg(not(feature = "setup-test"))]
-const IDENTITY_NAME: &str = "Screenz";
+pub const IDENTITY_NAME: &str = "Screenz";
 
 const MAX_HEIGHT: u32 = 60_000;
 const MAX_BYTES: u64 = 256 << 20;
@@ -92,78 +95,47 @@ pub fn format_utc(ticks: u64) -> String {
     }
 }
 
+pub fn parse_utc(iso: &str) -> Option<u64> {
+    let b = iso.as_bytes();
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+    {
+        return None;
+    }
+    let st = SYSTEMTIME {
+        wYear: iso[0..4].parse().ok()?,
+        wMonth: iso[5..7].parse().ok()?,
+        wDay: iso[8..10].parse().ok()?,
+        wHour: iso[11..13].parse().ok()?,
+        wMinute: iso[14..16].parse().ok()?,
+        wSecond: iso[17..19].parse().ok()?,
+        ..Default::default()
+    };
+    let mut ft = FILETIME::default();
+    unsafe { SystemTimeToFileTime(&st, &mut ft) }.ok()?;
+    Some((u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime))
+}
+
 pub fn history_dir() -> Result<PathBuf, String> {
     let local = std::env::var_os("LOCALAPPDATA")
         .ok_or_else(|| "LOCALAPPDATA environment variable is missing.".to_string())?;
     Ok(PathBuf::from(local).join(IDENTITY_NAME).join("history"))
 }
 
-pub fn config_path() -> Result<PathBuf, String> {
-    let appdata = std::env::var_os("APPDATA")
-        .ok_or_else(|| "APPDATA environment variable is missing.".to_string())?;
-    Ok(PathBuf::from(appdata)
-        .join(IDENTITY_NAME)
-        .join("config.txt"))
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HistoryConfigState {
-    Enabled,
-    Disabled,
-    Invalid,
-}
-
-/// Reads Screenz's user configuration read-only to check whether History is enabled.
-/// Matches `crates/screenz/src/config.rs`: missing config defaults to History on,
-/// `history=off` disables History, and unreadable, empty, NUL-containing, or invalid
-/// `history=` lines report `Invalid`.
-pub fn history_config_state(path: &Path) -> HistoryConfigState {
-    match fs::read_to_string(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => HistoryConfigState::Enabled,
-        Err(_) => HistoryConfigState::Invalid,
-        Ok(text) => {
-            if text.trim().is_empty() || text.contains('\0') {
-                return HistoryConfigState::Invalid;
-            }
-            let mut history = true;
-            let mut history_error = false;
-            for line in text
-                .trim_start_matches('\u{feff}')
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            {
-                let (k, v) = line
-                    .split_once('=')
-                    .unwrap_or_else(|| (line.split_whitespace().next().unwrap_or(""), ""));
-                if k.trim() == "history" {
-                    match v.trim() {
-                        "on" => history = true,
-                        "off" => history = false,
-                        _ => history_error = true,
-                    }
-                }
-            }
-            if history_error {
-                HistoryConfigState::Invalid
-            } else if history {
-                HistoryConfigState::Enabled
-            } else {
-                HistoryConfigState::Disabled
-            }
-        }
-    }
-}
-
-fn is_plain(meta: &fs::Metadata) -> bool {
+pub fn is_plain(meta: &fs::Metadata) -> bool {
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
 }
 
-fn is_regular(meta: &fs::Metadata) -> bool {
+pub fn is_regular(meta: &fs::Metadata) -> bool {
     meta.is_file() && is_plain(meta)
 }
 
-fn ensure_safe_dir(path: &Path) -> Result<Vec<File>, String> {
+pub fn ensure_safe_dir(path: &Path) -> Result<Vec<File>, String> {
     if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("History folder path is invalid.".into());
     }
@@ -248,7 +220,14 @@ pub fn scan_history(dir: &Path) -> Result<Vec<HistoryEntry>, String> {
     Ok(entries)
 }
 
-fn atomic_write_file(temp: &Path, dest: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
+pub fn is_already_exists_os_error(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(x) if x == ERROR_ALREADY_EXISTS.0 as i32 || x == ERROR_FILE_EXISTS.0 as i32
+    )
+}
+
+pub fn atomic_write_file(temp: &Path, dest: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .access_mode(FILE_GENERIC_WRITE.0 | DELETE.0)
@@ -279,7 +258,7 @@ fn atomic_write_file(temp: &Path, dest: &Path, bytes: &[u8], replace: bool) -> i
     write_res
 }
 
-fn next_part_path(dir: &Path, base: &str) -> PathBuf {
+pub fn next_part_path(dir: &Path, base: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     dir.join(format!(
         "{}.{}.{}.part",
@@ -461,9 +440,54 @@ pub fn validate_out_path(dest: &Path) -> Result<PathBuf, (u8, String)> {
     Ok(abs)
 }
 
-/// Writes `png` atomically into the Screenz History folder using Screenz's exact file naming rules
-/// (`screenz-{ticks:018}-{w}x{h}.png`) and non-overwriting atomic move so it never conflicts with
-/// a running Screenz instance.
+/// Validates and creates (if needed) an output directory for multi-file commands (`crop`, `pages`).
+/// Returns `(exit_code, message)` on error: exit code 2 if the path is an existing file or ends
+/// with `.png`, and exit code 1 for filesystem errors.
+pub fn validate_out_dir(dest: &Path) -> Result<PathBuf, (u8, String)> {
+    if dest.as_os_str().is_empty() {
+        return Err((2, "Output directory path cannot be empty.".into()));
+    }
+    let abs = resolve_full_path(dest).map_err(|e| (1, e))?;
+    match fs::metadata(&abs) {
+        Ok(meta) if meta.is_dir() => Ok(abs),
+        Ok(_) => Err((
+            2,
+            format!(
+                "Output path '{}' is a file. Specify a directory.",
+                abs.display()
+            ),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if abs
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+            {
+                return Err((
+                    2,
+                    format!(
+                        "Output path '{}' looks like a .png file. Specify a directory.",
+                        abs.display()
+                    ),
+                ));
+            }
+            fs::create_dir_all(&abs).map_err(|err| {
+                (
+                    1,
+                    format!("Cannot create output directory '{}': {err}", abs.display()),
+                )
+            })?;
+            Ok(abs)
+        }
+        Err(e) => Err((
+            1,
+            format!("Cannot access output directory '{}': {e}", abs.display()),
+        )),
+    }
+}
+
+/// Writes `png` atomically into a History folder for tests using Screenz's exact file naming rules.
+#[cfg(test)]
 pub fn write_history_png(
     dir: &Path,
     width: u32,
@@ -491,12 +515,7 @@ pub fn write_history_png(
         let dest = dir.join(&name);
         match atomic_write_file(&temp, &dest, png, false) {
             Ok(()) => return Ok((dest, ticks)),
-            Err(e)
-                if matches!(
-                    e.raw_os_error(),
-                    Some(x) if x == ERROR_ALREADY_EXISTS.0 as i32 || x == ERROR_FILE_EXISTS.0 as i32
-                ) =>
-            {
+            Err(e) if is_already_exists_os_error(&e) => {
                 ticks = ticks.saturating_add(1);
             }
             Err(e) => {
@@ -569,34 +588,13 @@ mod tests {
     }
 
     #[test]
-    fn utc_formatting_is_iso8601() {
+    fn utc_formatting_and_parsing_round_trip() {
         // 2026-01-01T00:00:00Z = 134116992000000000 (100ns ticks since 1601-01-01)
-        let s = format_utc(134_116_992_000_000_000);
+        let ticks = 134_116_992_000_000_000u64;
+        let s = format_utc(ticks);
         assert_eq!(s, "2026-01-01T00:00:00Z");
-    }
-
-    #[test]
-    fn reads_history_setting_from_config_read_only() {
-        let tmp = TempDir::new();
-        let cfg = tmp.0.join("config.txt");
-        // Missing config defaults to on and must not create the file.
-        assert_eq!(history_config_state(&cfg), HistoryConfigState::Enabled);
-        assert!(!cfg.exists());
-
-        fs::write(&cfg, "# Screenz\nhistory=off\n").unwrap();
-        assert_eq!(history_config_state(&cfg), HistoryConfigState::Disabled);
-
-        fs::write(&cfg, "\u{feff}history = on\n").unwrap();
-        assert_eq!(history_config_state(&cfg), HistoryConfigState::Enabled);
-
-        fs::write(&cfg, "history=invalid\n").unwrap();
-        assert_eq!(history_config_state(&cfg), HistoryConfigState::Invalid);
-
-        fs::write(&cfg, "   \n").unwrap();
-        assert_eq!(history_config_state(&cfg), HistoryConfigState::Invalid);
-
-        fs::write(&cfg, "history=on\0").unwrap();
-        assert_eq!(history_config_state(&cfg), HistoryConfigState::Invalid);
+        assert_eq!(parse_utc(&s), Some(ticks));
+        assert_eq!(parse_utc("not-a-timestamp"), None);
     }
 
     #[test]

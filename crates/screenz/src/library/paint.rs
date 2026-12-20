@@ -28,6 +28,10 @@ pub const FOCUS_RING: u32 = 0x7fb8ff;
 const TEAL: u32 = 0x5cbcde;
 const MAT: u32 = 0x0a192a;
 
+pub(crate) fn has_meaningful_alpha(img: &Bgra8Image) -> bool {
+    img.has_meaningful_alpha()
+}
+
 fn rgb(c: u32) -> COLORREF {
     COLORREF(c.swap_bytes() >> 8)
 }
@@ -397,7 +401,11 @@ impl Surface {
         }
     }
     pub fn image(&self, r: Area, img: &Bgra8Image) {
-        if img.pixels().is_empty() {
+        if img.pixels().is_empty() || r.w <= 0 || r.h <= 0 {
+            return;
+        }
+        if has_meaningful_alpha(img) {
+            self.blend_straight_bgra(r, img);
             return;
         }
         let (w, h) = (img.width() as i32, img.height() as i32);
@@ -436,6 +444,118 @@ impl Surface {
             }
             self.gdi_dirty.set(true);
         }
+    }
+
+    fn blend_straight_bgra(&self, r: Area, img: &Bgra8Image) {
+        let clip = self.current_clip();
+        let Some(vis) = super::editor::intersect(r, clip.rect) else {
+            return;
+        };
+        let (src_w, src_h) = (img.width() as i32, img.height() as i32);
+        if src_w <= 0 || src_h <= 0 {
+            return;
+        }
+        let one_to_one = r.w == src_w && r.h == src_h;
+        let sample = |index: i32, src: i32, dst: i32| -> (usize, usize, u32) {
+            let pos = (((2 * i64::from(index) + 1) * i64::from(src) * 128 / i64::from(dst)) - 128)
+                .clamp(0, i64::from(src - 1) * 256);
+            let lo = (pos / 256) as usize;
+            (lo, (lo + 1).min(src as usize - 1), (pos as u32) & 255)
+        };
+        let xmap: Vec<(usize, usize, u32)> = if one_to_one {
+            Vec::new()
+        } else {
+            (vis.x..vis.right())
+                .map(|dx| sample(dx - r.x, src_w, r.w))
+                .collect()
+        };
+
+        self.with_pixels(|dst| {
+            for py in vis.y..vis.bottom() {
+                if py < 0 || py >= self.h {
+                    continue;
+                }
+                if one_to_one {
+                    let sy = (py - r.y) as u32;
+                    let srow = img.row(sy).as_chunks::<4>().0;
+                    for px in vis.x..vis.right() {
+                        if px < 0
+                            || px >= self.w
+                            || clip.exclude.is_some_and(|e| e.contains((px, py)))
+                        {
+                            continue;
+                        }
+                        let sx = (px - r.x) as usize;
+                        let sp = srow[sx];
+                        let a = u32::from(sp[3]);
+                        if a == 0 {
+                            continue;
+                        }
+                        let di = ((py * self.w + px) * 4) as usize;
+                        if a == 255 {
+                            dst[di] = sp[0];
+                            dst[di + 1] = sp[1];
+                            dst[di + 2] = sp[2];
+                            dst[di + 3] = 255;
+                        } else {
+                            let inv = 255 - a;
+                            for c in 0..3 {
+                                dst[di + c] =
+                                    ((u32::from(sp[c]) * a + u32::from(dst[di + c]) * inv + 127)
+                                        / 255) as u8;
+                            }
+                            dst[di + 3] = 255;
+                        }
+                    }
+                } else {
+                    let (y0, y1, fy) = sample(py - r.y, src_h, r.h);
+                    let row0 = img.row(y0 as u32).as_chunks::<4>().0;
+                    let row1 = img.row(y1 as u32).as_chunks::<4>().0;
+                    let wy0 = 256 - fy;
+                    for (i, px) in (vis.x..vis.right()).enumerate() {
+                        if px < 0
+                            || px >= self.w
+                            || clip.exclude.is_some_and(|e| e.contains((px, py)))
+                        {
+                            continue;
+                        }
+                        let (x0, x1, fx) = xmap[i];
+                        let wx0 = 256 - fx;
+                        let p00 = row0[x0];
+                        let p10 = row0[x1];
+                        let p01 = row1[x0];
+                        let p11 = row1[x1];
+                        let w00 = wx0 * wy0;
+                        let w10 = fx * wy0;
+                        let w01 = wx0 * fy;
+                        let w11 = fx * fy;
+                        let a00 = u32::from(p00[3]);
+                        let a10 = u32::from(p10[3]);
+                        let a01 = u32::from(p01[3]);
+                        let a11 = u32::from(p11[3]);
+                        // Premultiplied bilinear interpolation prevents dark halos around
+                        // transparent window corners.
+                        let alpha = (a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11 + 32768) >> 16;
+                        if alpha == 0 {
+                            continue;
+                        }
+                        let di = ((py * self.w + px) * 4) as usize;
+                        let inv = 255 - alpha;
+                        for c in 0..3 {
+                            let premul = ((u64::from(p00[c]) * u64::from(a00) * u64::from(w00)
+                                + u64::from(p10[c]) * u64::from(a10) * u64::from(w10)
+                                + u64::from(p01[c]) * u64::from(a01) * u64::from(w01)
+                                + u64::from(p11[c]) * u64::from(a11) * u64::from(w11)
+                                + 32768)
+                                >> 16) as u32;
+                            let blended = (premul + u32::from(dst[di + c]) * inv + 127) / 255;
+                            dst[di + c] = blended.min(255) as u8;
+                        }
+                        dst[di + 3] = 255;
+                    }
+                }
+            }
+        });
     }
     pub(crate) fn blit_from(&self, src: &Surface, r: Area, src_x: i32, src_y: i32) -> Result<()> {
         src.flush_gdi();
@@ -861,6 +981,7 @@ impl Surface {
             0x243d56,
             0,
         );
+        let mut compact_tooltip: Option<(Area, &'static str)> = None;
         if !g.items.is_empty() {
             let btns = g.buttons(single);
             let compact =
@@ -936,10 +1057,7 @@ impl Surface {
                 let tip_label = hovered.accessible_name();
                 let tw = d(116);
                 let tx = (r.x + r.w / 2 - tw / 2).clamp(d(8), self.w - tw - d(8));
-                let tooltip = a(tx, r.bottom() + d(6), tw, d(32));
-                self.fill(tooltip, 0x1b344d, d(6));
-                self.stroke_rect(tooltip, 0x46627b, d(6) as f32, 1.0);
-                self.text(tooltip, tip_label, d(13), WHITE, 500, DT_CENTER);
+                compact_tooltip = Some((a(tx, r.bottom() + d(6), tw, d(32)), tip_label));
             }
         }
         if single {
@@ -950,6 +1068,15 @@ impl Surface {
             } else if let Some(e) = &v.editor {
                 Bar::new(g).paint(self, g, e)
             }
+        }
+        let bar_overlay_open = single
+            && v.editor
+                .as_ref()
+                .is_some_and(|e| e.popup || e.color_panel.is_some());
+        if !bar_overlay_open && let Some((tooltip, tip_label)) = compact_tooltip {
+            self.fill(tooltip, 0x1b344d, d(6));
+            self.stroke_rect(tooltip, 0x46627b, d(6) as f32, 1.0);
+            self.text(tooltip, tip_label, d(13), WHITE, 500, DT_CENTER);
         }
         if let Some((msg, _)) = &v.notice {
             let width = d(if msg.len() > 28 { 340 } else { 220 });
@@ -1023,4 +1150,173 @@ fn natural_text_ink_preserves_contrast() {
         assert!(full > 0);
         assert_eq!(ink(w + 2, h), full, "{text} in {w} x {h}");
     }
+}
+
+#[test]
+fn compact_action_tooltip_paints_above_second_row_bar_and_yields_to_popups() {
+    use crate::history::files::Key;
+    use crate::library::canvas::Canvas;
+    use crate::library::editor::Editor;
+    use crate::library::picker::ColorPanel;
+    use std::sync::Arc;
+
+    for dpi in [96u32, 144u32] {
+        let w = crate::geometry::scaled(720, dpi);
+        let h = crate::geometry::scaled(520, dpi);
+        let key = Key {
+            ticks: 134_000_000_000_000_000,
+            width: 320,
+            height: 200,
+        };
+        let mut img = Bgra8Image::new_zeroed(320, 200).unwrap();
+        img.pixels_mut().fill(255);
+
+        let mut view = View::default();
+        view.grid.layout(w, h, dpi);
+        view.grid.update(vec![key]);
+        view.canvas = Some(Canvas::default());
+        view.large = Some((key, Some(Arc::new(img))));
+        view.editor = Some(Editor::new(key, Default::default()));
+        view.button = Some(Action::CopyPath);
+        assert!(view.grid.compact() && view.grid.second_row());
+
+        // Compute the expected tooltip box and confirm it overlaps the second-row editor bar.
+        let btns = view.grid.buttons(true);
+        let (_, btn_r) = btns
+            .iter()
+            .find(|&&(act, _)| act == Action::CopyPath)
+            .copied()
+            .unwrap();
+        let d = |n| view.grid.dp(n);
+        let tw = d(116);
+        let tx = (btn_r.x + btn_r.w / 2 - tw / 2).clamp(d(8), w - tw - d(8));
+        let tooltip = Area::new(tx, btn_r.bottom() + d(6), tw, d(32));
+        let bar = Bar::new(&view.grid);
+        assert!(
+            bar.tools
+                .iter()
+                .any(|t| super::editor::intersect(*t, tooltip).is_some()),
+            "narrow editor bar should overlap tooltip y-band at dpi={dpi}"
+        );
+
+        let mut with_tip = Surface::new(w, h).unwrap();
+        with_tip.draw(&view);
+        let snap_tip = with_tip.snapshot().unwrap();
+
+        // Render without hover for comparison: tooltip region must visibly differ (drawn on top
+        // of the second-row editor bar, not hidden behind it).
+        view.button = None;
+        let mut without_tip = Surface::new(w, h).unwrap();
+        without_tip.draw(&view);
+        let snap_plain = without_tip.snapshot().unwrap();
+
+        let diff_pixels = |a: &Bgra8Image, b: &Bgra8Image, area: Area| -> usize {
+            let mut n = 0usize;
+            for py in area.y..area.bottom() {
+                let ra = a.row(py as u32);
+                let rb = b.row(py as u32);
+                for px in area.x..area.right() {
+                    let i = (px as usize) * 4;
+                    if ra[i..i + 3] != rb[i..i + 3] {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+
+        // Check specifically in the intersection of the tooltip and the second-row editor bar!
+        let overlap_area = bar
+            .tools
+            .iter()
+            .find_map(|t| super::editor::intersect(*t, tooltip))
+            .unwrap();
+        assert!(
+            diff_pixels(&snap_tip, &snap_plain, overlap_area) > 0,
+            "compact tooltip must paint above second-row editor bar at dpi={dpi}"
+        );
+
+        // When editor color popup is open, compact tooltip must be suppressed.
+        view.button = Some(Action::CopyPath);
+        view.editor.as_mut().unwrap().popup = true;
+        let mut with_popup_hover = Surface::new(w, h).unwrap();
+        with_popup_hover.draw(&view);
+        let snap_popup_hover = with_popup_hover.snapshot().unwrap();
+
+        view.button = None;
+        let mut with_popup_plain = Surface::new(w, h).unwrap();
+        with_popup_plain.draw(&view);
+        let snap_popup_plain = with_popup_plain.snapshot().unwrap();
+        assert_eq!(
+            diff_pixels(&snap_popup_hover, &snap_popup_plain, tooltip),
+            0,
+            "compact tooltip must not paint over editor popup at dpi={dpi}"
+        );
+
+        // When color_panel is open, compact tooltip must also be suppressed.
+        view.editor.as_mut().unwrap().popup = false;
+        view.editor.as_mut().unwrap().color_panel = Some(ColorPanel::new([255, 0, 0], false));
+        view.button = Some(Action::CopyPath);
+        let mut with_panel_hover = Surface::new(w, h).unwrap();
+        with_panel_hover.draw(&view);
+        let snap_panel_hover = with_panel_hover.snapshot().unwrap();
+
+        view.button = None;
+        let mut with_panel_plain = Surface::new(w, h).unwrap();
+        with_panel_plain.draw(&view);
+        let snap_panel_plain = with_panel_plain.snapshot().unwrap();
+        assert_eq!(
+            diff_pixels(&snap_panel_hover, &snap_panel_plain, tooltip),
+            0,
+            "compact tooltip must not paint over color panel at dpi={dpi}"
+        );
+    }
+}
+
+#[test]
+fn transparent_window_corners_blend_cleanly_without_black_corners() {
+    let mut win = Bgra8Image::new_zeroed(40, 40).unwrap();
+    for p in win.pixels_mut().as_chunks_mut::<4>().0 {
+        *p = [210, 140, 30, 255];
+    }
+    // Transparent 6x6 top-left corner and semi-transparent edge pixel, as in a rounded window PNG.
+    let stride = win.stride();
+    for y in 0..6u32 {
+        let row = &mut win.pixels_mut()[(y * stride) as usize..];
+        for x in 0..6u32 {
+            let off = (x * 4) as usize;
+            row[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
+        }
+    }
+    win.pixels_mut()[(6 * stride + 6 * 4) as usize..][..4].copy_from_slice(&[210, 140, 30, 128]);
+
+    let bg_bgr = [
+        (BG & 0xff) as u8,
+        ((BG >> 8) & 0xff) as u8,
+        ((BG >> 16) & 0xff) as u8,
+    ];
+
+    // 1:1 draw onto BG surface: transparent corner stays BG (never black 0,0,0), interior opaque.
+    let s1 = Surface::new(40, 40).unwrap();
+    s1.fill(Area::new(0, 0, 40, 40), BG, 0);
+    s1.image(Area::new(0, 0, 40, 40), &win);
+    let snap1 = s1.snapshot().unwrap();
+    assert_eq!(&snap1.row(0)[0..3], &bg_bgr);
+    assert_eq!(&snap1.row(20)[20 * 4..20 * 4 + 3], &[210, 140, 30]);
+    let edge = &snap1.row(6)[6 * 4..6 * 4 + 3];
+    assert!(edge[0] > bg_bgr[0] && edge[0] < 210);
+
+    // Scaled draw onto BG surface: transparent corner stays BG, no black pixels.
+    let s2 = Surface::new(20, 20).unwrap();
+    s2.fill(Area::new(0, 0, 20, 20), BG, 0);
+    s2.image(Area::new(0, 0, 20, 20), &win);
+    let snap2 = s2.snapshot().unwrap();
+    assert_eq!(&snap2.row(0)[0..3], &bg_bgr);
+    assert_eq!(&snap2.row(12)[12 * 4..12 * 4 + 3], &[210, 140, 30]);
+
+    // Editor Render::project + thumbnail also preserve transparent corner alpha.
+    let render = super::editor::render::Render::new(&win, &super::editor::Doc::default()).unwrap();
+    let scaled = render.scaled(20, 20).unwrap();
+    assert_eq!(scaled.row(0)[3], 0);
+    assert_eq!(&scaled.row(12)[12 * 4..12 * 4 + 4], &[210, 140, 30, 255]);
 }

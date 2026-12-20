@@ -313,6 +313,7 @@ impl<'a> Render<'a> {
         let xmap: Vec<_> = (0..w)
             .map(|x| sample((x + x0) as usize, self.region.w, target.w))
             .collect();
+        let has_alpha = crate::library::paint::has_meaningful_alpha(self.image);
         for (y, row) in out
             .pixels_mut()
             .chunks_exact_mut(w as usize * 4)
@@ -332,13 +333,43 @@ impl<'a> Render<'a> {
             self.row(bottom as u32, &mut row1);
             let a = row0.as_chunks::<4>().0;
             let b = row1.as_chunks::<4>().0;
-            for (p, &(l, r, fx)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&xmap) {
-                for c in 0..3 {
-                    let u = a[l][c] as u32 * (256 - fx) + a[r][c] as u32 * fx;
-                    let v = b[l][c] as u32 * (256 - fx) + b[r][c] as u32 * fx;
-                    p[c] = ((u * (256 - fy) + v * fy + 32768) >> 16) as u8;
+            if has_alpha {
+                let wy0 = 256 - fy;
+                for (p, &(l, r, fx)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&xmap) {
+                    let wx0 = 256 - fx;
+                    let w00 = wx0 * wy0;
+                    let w10 = fx * wy0;
+                    let w01 = wx0 * fy;
+                    let w11 = fx * fy;
+                    let a00 = u32::from(a[l][3]);
+                    let a10 = u32::from(a[r][3]);
+                    let a01 = u32::from(b[l][3]);
+                    let a11 = u32::from(b[r][3]);
+                    let alpha = (a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11 + 32768) >> 16;
+                    let Some(nz_alpha) = std::num::NonZeroU32::new(alpha) else {
+                        *p = [0, 0, 0, 0];
+                        continue;
+                    };
+                    for c in 0..3 {
+                        let premul = ((u64::from(a[l][c]) * u64::from(a00) * u64::from(w00)
+                            + u64::from(a[r][c]) * u64::from(a10) * u64::from(w10)
+                            + u64::from(b[l][c]) * u64::from(a01) * u64::from(w01)
+                            + u64::from(b[r][c]) * u64::from(a11) * u64::from(w11)
+                            + 32768)
+                            >> 16) as u32;
+                        p[c] = ((premul + nz_alpha.get() / 2) / nz_alpha).min(255) as u8;
+                    }
+                    p[3] = nz_alpha.get().min(255) as u8;
                 }
-                p[3] = 255;
+            } else {
+                for (p, &(l, r, fx)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&xmap) {
+                    for c in 0..3 {
+                        let u = a[l][c] as u32 * (256 - fx) + a[r][c] as u32 * fx;
+                        let v = b[l][c] as u32 * (256 - fx) + b[r][c] as u32 * fx;
+                        p[c] = ((u * (256 - fy) + v * fy + 32768) >> 16) as u8;
+                    }
+                    p[3] = 255;
+                }
             }
         }
         Ok(out)

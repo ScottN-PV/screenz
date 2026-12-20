@@ -43,6 +43,10 @@ SolidCompression=no
 Compression=lzma2
 SolidCompression=yes
 #endif
+#ifdef ScreenzSign
+SignTool=screenz
+SignedUninstaller=yes
+#endif
 
 [Messages]
 FinishedLabel=Setup has installed [name].%n%nFind [name] in Start, right-click, then select Pin to taskbar.
@@ -51,6 +55,8 @@ FinishedLabel=Setup has installed [name].%n%nFind [name] in Start, right-click, 
 Name: desktop; Description: "Create a desktop icon"; Flags: unchecked
 Name: startup; Description: "Start with Windows"; Check: KnownRun
 Name: startup; Description: "Start with Windows"; Flags: unchecked; Check: not KnownRun
+Name: addpath; Description: "Add screenz-cli to PATH for this user"; Check: HasUserPath
+Name: addpath; Description: "Add screenz-cli to PATH for this user"; Flags: unchecked; Check: not HasUserPath
 
 [Files]
 Source: "..\target\release\screenz.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -69,12 +75,25 @@ Filename: "{app}\screenz.exe"; Parameters: "--after-setup"; Description: "Start 
 [UninstallRun]
 Filename: "{app}\screenz.exe"; Parameters: "--remove-shortcuts"; Flags: waituntilterminated; RunOnceId: "RemoveShellItems"
 
+[UninstallDelete]
+Type: files; Name: "{app}\screenz-cli.exe.old"
+Type: files; Name: "{app}\screenz-cli.exe.*.old"
+
 [Code]
 const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  EnvKey = 'Environment';
+  HKEY_CURRENT_USER_RAW = $80000001;
+  KEY_QUERY_VALUE = $0001;
+  REG_SZ_TYPE = 1;
+  REG_EXPAND_SZ_TYPE = 2;
+  WM_SETTINGCHANGE = $001A;
+  SMTO_ABORTIFHUNG = $0002;
+  MOVEFILE_REPLACE_EXISTING = $00000001;
 var
   StoppedPath, StoppedHash: String;
   ClosingPath, ClosingHash: String;
+  DisplacedCliPath: String;
   ClosingPid: DWORD;
   SetupComplete: Boolean;
 function Owner(h: HWND; var pid: DWORD): DWORD;
@@ -87,10 +106,220 @@ function WaitForSingleObject(process: THandle; timeout: DWORD): DWORD;
   external 'WaitForSingleObject@kernel32.dll stdcall';
 function CloseHandle(process: THandle): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
+function CreateFileW(name: String; access, share: DWORD; sec: UINT_PTR; disp, flags: DWORD; tmpl: THandle): THandle;
+  external 'CreateFileW@kernel32.dll stdcall';
+function MoveFileExW(src, dst: String; flags: DWORD): Boolean;
+  external 'MoveFileExW@kernel32.dll stdcall';
+function GetTickCount: DWORD;
+  external 'GetTickCount@kernel32.dll stdcall';
+function ExpandEnvironmentStringsW(src, dst: String; size: DWORD): DWORD;
+  external 'ExpandEnvironmentStringsW@kernel32.dll stdcall';
+function RegOpenKeyExW(key: UINT_PTR; subkey: String; opts, sam: DWORD; var resultKey: UINT_PTR): LongInt;
+  external 'RegOpenKeyExW@advapi32.dll stdcall';
+function RegQueryValueTypeW(key: UINT_PTR; name: String; reserved: UINT_PTR; var kind: DWORD; data, cbData: UINT_PTR): LongInt;
+  external 'RegQueryValueExW@advapi32.dll stdcall';
+function RegCloseKey(key: UINT_PTR): LongInt;
+  external 'RegCloseKey@advapi32.dll stdcall';
+function SendMessageTimeoutW(h: HWND; msg: UINT; wparam: UINT_PTR; lparam: String; flags, timeout: UINT; var res: UINT_PTR): NativeInt;
+  external 'SendMessageTimeoutW@user32.dll stdcall';
+
+function AppDir: String;
+begin
+  Result := ExpandConstant('{localappdata}\Programs\{#Name}');
+end;
 
 function AppPath: String;
 begin
-  Result := ExpandConstant('{localappdata}\Programs\{#Name}\screenz.exe');
+  Result := AppDir + '\screenz.exe';
+end;
+
+function ExpandEnvString(s: String): String;
+var
+  buf: String;
+  n: DWORD;
+begin
+  Result := s;
+  if Pos('%', s) = 0 then exit;
+  SetLength(buf, 32768);
+  n := ExpandEnvironmentStringsW(s, buf, 32768);
+  if (n > 0) and (n <= 32768) then begin
+    SetLength(buf, n - 1);
+    Result := buf;
+  end;
+end;
+
+function QueryUserPathType(var kind: DWORD): Boolean;
+var hkey: UINT_PTR;
+begin
+  Result := False;
+  kind := 0;
+  hkey := 0;
+  if RegOpenKeyExW(HKEY_CURRENT_USER_RAW, EnvKey, 0, KEY_QUERY_VALUE, hkey) <> 0 then exit;
+  try
+    Result := RegQueryValueTypeW(hkey, 'Path', 0, kind, 0, 0) = 0;
+  finally
+    RegCloseKey(hkey);
+  end;
+end;
+
+function NormalizePathEntry(s: String): String;
+begin
+  Result := Trim(s);
+  if (Length(Result) >= 2) and (Result[1] = '"') and (Result[Length(Result)] = '"') then
+    Result := Trim(Copy(Result, 2, Length(Result) - 2));
+  Result := ExpandEnvString(Result);
+  while (Length(Result) > 3) and (Result[Length(Result)] = '\') do
+    Delete(Result, Length(Result), 1);
+end;
+
+function PathContainsDir(pathVal, targetDir: String): Boolean;
+var
+  rest, part, normTarget: String;
+  sep: Integer;
+begin
+  Result := False;
+  normTarget := NormalizePathEntry(targetDir);
+  rest := pathVal;
+  while rest <> '' do begin
+    sep := Pos(';', rest);
+    if sep > 0 then begin
+      part := Copy(rest, 1, sep - 1);
+      Delete(rest, 1, sep);
+    end else begin
+      part := rest;
+      rest := '';
+    end;
+    if (part <> '') and (CompareText(NormalizePathEntry(part), normTarget) = 0) then begin
+      Result := True;
+      exit;
+    end;
+  end;
+end;
+
+function HasUserPath: Boolean;
+var cur: String;
+begin
+  Result := RegQueryStringValue(HKCU, EnvKey, 'Path', cur) and PathContainsDir(cur, AppDir);
+end;
+
+procedure BroadcastEnvChange;
+var res: UINT_PTR;
+begin
+  SendMessageTimeoutW(HWND($FFFF), WM_SETTINGCHANGE, 0, 'Environment', SMTO_ABORTIFHUNG, 5000, res);
+end;
+
+procedure UpdateUserPath(add: Boolean);
+var
+  hadValue, hasType, useExpand, wrote: Boolean;
+  origType: DWORD;
+  cur, rest, part, rebuilt, normTarget: String;
+  sep: Integer;
+begin
+  cur := '';
+  hadValue := RegQueryStringValue(HKCU, EnvKey, 'Path', cur);
+  if (not hadValue) and RegValueExists(HKCU, EnvKey, 'Path') then begin
+    Log('Skipping HKCU\Environment\Path update: existing Path value is non-string or unreadable.');
+    exit;
+  end;
+  hasType := hadValue and QueryUserPathType(origType);
+  if hasType and (origType <> REG_SZ_TYPE) and (origType <> REG_EXPAND_SZ_TYPE) then begin
+    Log('Skipping HKCU\Environment\Path update: unsupported registry value type.');
+    exit;
+  end;
+  if add and hadValue and PathContainsDir(cur, AppDir) then exit;
+  if (not add) and ((not hadValue) or (not PathContainsDir(cur, AppDir))) then exit;
+
+  normTarget := NormalizePathEntry(AppDir);
+  rebuilt := '';
+  rest := cur;
+  while rest <> '' do begin
+    sep := Pos(';', rest);
+    if sep > 0 then begin
+      part := Copy(rest, 1, sep - 1);
+      Delete(rest, 1, sep);
+    end else begin
+      part := rest;
+      rest := '';
+    end;
+    part := Trim(part);
+    if (part <> '') and (CompareText(NormalizePathEntry(part), normTarget) <> 0) then begin
+      if rebuilt <> '' then rebuilt := rebuilt + ';';
+      rebuilt := rebuilt + part;
+    end;
+  end;
+  if add then begin
+    if rebuilt <> '' then rebuilt := rebuilt + ';';
+    rebuilt := rebuilt + AppDir;
+  end;
+
+  if (not add) and (rebuilt = '') then begin
+    if hadValue then begin
+      if RegDeleteValue(HKCU, EnvKey, 'Path') then BroadcastEnvChange;
+    end;
+  end else begin
+    if hasType then
+      useExpand := origType = REG_EXPAND_SZ_TYPE
+    else
+      useExpand := Pos('%', rebuilt) > 0;
+    if useExpand then
+      wrote := RegWriteExpandStringValue(HKCU, EnvKey, 'Path', rebuilt)
+    else
+      wrote := RegWriteStringValue(HKCU, EnvKey, 'Path', rebuilt);
+    if wrote then BroadcastEnvChange;
+  end;
+end;
+
+function IsFileWriteLocked(path: String): Boolean;
+var h: THandle;
+begin
+  h := CreateFileW(path, $40000000, 0, 0, 3, $80, 0);
+  if h = THandle(-1) then
+    Result := True
+  else begin
+    CloseHandle(h);
+    Result := False;
+  end;
+end;
+
+procedure CleanupOldCli(dir: String);
+var findRec: TFindRec;
+begin
+  DeleteFile(dir + '\screenz-cli.exe.old');
+  if FindFirst(dir + '\screenz-cli.exe.*.old', findRec) then begin
+    try
+      repeat
+        DeleteFile(dir + '\' + findRec.Name);
+      until not FindNext(findRec);
+    finally
+      FindClose(findRec);
+    end;
+  end;
+end;
+
+procedure FreeCliBinary;
+var
+  dir, cli, old: String;
+  attempt: Integer;
+begin
+  DisplacedCliPath := '';
+  dir := ExpandConstant('{app}');
+  cli := dir + '\screenz-cli.exe';
+  CleanupOldCli(dir);
+  if not FileExists(cli) then exit;
+  for attempt := 1 to 15 do begin
+    if not IsFileWriteLocked(cli) then exit;
+    Sleep(100);
+  end;
+  if IsFileWriteLocked(cli) then begin
+    old := cli + '.old';
+    if MoveFileExW(cli, old, MOVEFILE_REPLACE_EXISTING) then
+      DisplacedCliPath := old
+    else begin
+      old := cli + '.' + IntToStr(GetTickCount) + '.old';
+      if MoveFileExW(cli, old, MOVEFILE_REPLACE_EXISTING) then
+        DisplacedCliPath := old;
+    end;
+  end;
 end;
 
 function PointsTo(path: String): Boolean;
@@ -187,8 +416,10 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   if CompareText(ExpandConstant('{app}\screenz.exe'),AppPath) <> 0 then
     Result := 'Install in the default folder for this account.'
-  else
+  else begin
     Result := StopApp(True);
+    if Result = '' then FreeCliBinary;
+  end;
 #ifdef TestIdentity
   if (Result='') and (ExpandConstant('{param:SimulateCancel|0}')='1') then Abort;
   if (Result='') and FileExists(ExpandConstant('{localappdata}\Screenz Test\test-setup-hang')) then
@@ -199,12 +430,19 @@ end;
 procedure CurStepChanged(step: TSetupStep);
 begin
   if step=ssDone then SetupComplete := True;
-  if (step=ssPostInstall) and (ExpandConstant('{param:SCREENZUPDATE|0}') <> '1') then begin
-    if WizardIsTaskSelected('startup') then begin
-      if (not RegValueExists(HKCU,RunKey,'{#Name}')) or KnownRun then
-        if not RegWriteStringValue(HKCU,RunKey,'{#Name}','"'+AppPath+'" --background') then
-          RaiseException('Cannot set Start with Windows.');
-    end else if KnownRun then RegDeleteValue(HKCU,RunKey,'{#Name}');
+  if step=ssPostInstall then begin
+    CleanupOldCli(ExpandConstant('{app}'));
+    if ExpandConstant('{param:SCREENZUPDATE|0}') <> '1' then begin
+      if WizardIsTaskSelected('startup') then begin
+        if (not RegValueExists(HKCU,RunKey,'{#Name}')) or KnownRun then
+          if not RegWriteStringValue(HKCU,RunKey,'{#Name}','"'+AppPath+'" --background') then
+            RaiseException('Cannot set Start with Windows.');
+      end else if KnownRun then RegDeleteValue(HKCU,RunKey,'{#Name}');
+      if WizardIsTaskSelected('addpath') then
+        UpdateUserPath(True)
+      else if HasUserPath then
+        UpdateUserPath(False);
+    end;
   end;
 end;
 
@@ -212,8 +450,15 @@ procedure DeinitializeSetup;
 var
   code: Integer;
   process: THandle;
-  path, hash, args: String;
+  path, hash, args, cliTarget: String;
 begin
+  if (not SetupComplete) and (DisplacedCliPath <> '') then begin
+    cliTarget := AppDir + '\screenz-cli.exe';
+    if (not FileExists(cliTarget)) and FileExists(DisplacedCliPath) then begin
+      Log('Restoring displaced screenz-cli.exe after incomplete setup.');
+      MoveFileExW(DisplacedCliPath, cliTarget, MOVEFILE_REPLACE_EXISTING);
+    end;
+  end;
   if SetupComplete or (ExpandConstant('{param:SCREENZUPDATE|0}')='1') then exit;
   path := StoppedPath;
   hash := StoppedHash;
@@ -259,6 +504,8 @@ begin
       MsgBox('Could not complete the data removal request. Check the Screenz folders.',mbError,MB_OK);
   end;
   if PointsTo(AppPath) then RegDeleteValue(HKCU,RunKey,'{#Name}');
+  if HasUserPath then UpdateUserPath(False);
+  CleanupOldCli(ExpandConstant('{app}'));
 end;
 
 #ifdef TestIdentity
