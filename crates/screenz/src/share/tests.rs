@@ -239,6 +239,63 @@ fn viewer_html_escapes_enforces_no_referrer_and_toggles_footer_without_share_id(
     assert!(!without_footer.contains("<footer>"));
     assert!(!without_footer.contains("Shared with Screenz"));
     assert!(without_footer.contains(r#"<meta name="referrer" content="no-referrer">"#));
+
+    // Verify viewer HTML UX polish: inline data favicon, 130px footer headroom,
+    // flex-start alignment on 1:1 zoom, and tall-capture initial fit class.
+    assert!(without_footer.contains(r#"<link rel="icon" href="data:,">"#));
+    assert!(without_footer.contains("max-height:calc(100vh - 130px)"));
+    assert!(
+        without_footer.contains("main.actual{justify-content:flex-start;align-items:flex-start;}")
+    );
+    assert!(without_footer.contains(
+        "main.fit.tall img{max-height:none;max-width:min(100%,1100px);width:auto;height:auto;}"
+    ));
+
+    let tall = render_viewer_html(&ViewerHtml {
+        image_filename: "tall.png",
+        og_image_url: "https://img.example.com/tall.png",
+        width: 1200,
+        height: 6000,
+        show_footer: true,
+    });
+    assert!(tall.contains(r#"<main id="stage" class="fit tall">"#));
+
+    let normal = render_viewer_html(&ViewerHtml {
+        image_filename: "normal.png",
+        og_image_url: "https://img.example.com/normal.png",
+        width: 1440,
+        height: 900,
+        show_footer: true,
+    });
+    assert!(normal.contains(r#"<main id="stage" class="fit">"#));
+
+    // Edge cases: zero-width and u32::MAX width never panic or overflow.
+    let zero_both = render_viewer_html(&ViewerHtml {
+        image_filename: "zero.png",
+        og_image_url: "https://img.example.com/zero.png",
+        width: 0,
+        height: 0,
+        show_footer: false,
+    });
+    assert!(zero_both.contains(r#"<main id="stage" class="fit">"#));
+
+    let zero_w = render_viewer_html(&ViewerHtml {
+        image_filename: "zerow.png",
+        og_image_url: "https://img.example.com/zerow.png",
+        width: 0,
+        height: 100,
+        show_footer: false,
+    });
+    assert!(zero_w.contains(r#"<main id="stage" class="fit tall">"#));
+
+    let max_w = render_viewer_html(&ViewerHtml {
+        image_filename: "maxw.png",
+        og_image_url: "https://img.example.com/maxw.png",
+        width: u32::MAX,
+        height: 100,
+        show_footer: false,
+    });
+    assert!(max_w.contains(r#"<main id="stage" class="fit">"#));
 }
 
 #[test]

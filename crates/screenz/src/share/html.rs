@@ -29,6 +29,8 @@ pub fn render_viewer_html(opts: &ViewerHtml<'_>) -> String {
     let og = escape_html(opts.og_image_url);
     let w = opts.width;
     let h = opts.height;
+    let is_tall = h > w.saturating_mul(7) / 5;
+    let initial_class = if is_tall { "fit tall" } else { "fit" };
     let footer = if opts.show_footer {
         format!(
             r#"<footer>Shared with Screenz &middot; <a href="{SCREENZ_DOWNLOAD_URL}" rel="noopener noreferrer">Get it free</a></footer>"#
@@ -44,6 +46,7 @@ pub fn render_viewer_html(opts: &ViewerHtml<'_>) -> String {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
+<link rel="icon" href="data:,">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Screenshot ({w} &times; {h})">
 <meta property="og:image" content="{og}">
@@ -63,7 +66,9 @@ button.primary{{background:var(--blue);}}
 button:hover,a.btn:hover{{filter:brightness(1.12);}}
 #status{{color:var(--dim);font-size:12px;}}
 main{{flex:1;overflow:auto;padding:16px;display:flex;justify-content:center;align-items:flex-start;}}
-main.fit img{{max-width:100%;max-height:calc(100vh - 110px);width:auto;height:auto;cursor:zoom-in;}}
+main.actual{{justify-content:flex-start;align-items:flex-start;}}
+main.fit img{{max-width:100%;max-height:calc(100vh - 130px);width:auto;height:auto;cursor:zoom-in;}}
+main.fit.tall img{{max-height:none;max-width:min(100%,1100px);width:auto;height:auto;}}
 main.actual img{{width:{w}px;height:{h}px;max-width:none;max-height:none;cursor:zoom-out;image-rendering:auto;}}
 img{{display:block;border-radius:6px;box-shadow:0 8px 28px rgba(0,0,0,.45);background:#000;}}
 footer{{padding:10px 16px;text-align:center;color:var(--dim);font-size:12px;border-top:1px solid #1f3b58;}}
@@ -79,7 +84,7 @@ footer a:hover{{text-decoration:underline;}}
 <button id="copy" class="primary" type="button">Copy image</button>
 <a class="btn" href="{file}" download="{file}">Download</a>
 </header>
-<main id="stage" class="fit"><img id="shot" src="{file}" width="{w}" height="{h}" alt="Shared screenshot"></main>
+<main id="stage" class="{initial_class}"><img id="shot" src="{file}" width="{w}" height="{h}" alt="Shared screenshot"></main>
 {footer}
 <script>
 (function(){{
