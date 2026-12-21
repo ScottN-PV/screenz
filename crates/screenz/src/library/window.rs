@@ -585,12 +585,16 @@ impl Window {
                 continue;
             }
             if let Command::Menu(key) = command {
-                let edited = self.with_session(|s| {
-                    Ok(s.view.docs.get(&key).is_some_and(|d| !d.doc.0.is_empty()))
+                let (edited, share_enabled, has_active_share) = self.with_session(|s| {
+                    let edited = s.view.docs.get(&key).is_some_and(|d| !d.doc.0.is_empty());
+                    let has_share =
+                        crate::share::ShareRecord::load(&s.folder, key).is_some_and(|r| !r.deleted);
+                    s.view.shared_keys.insert(key, has_share);
+                    Ok((edited, s.view.share_enabled(), has_share))
                 })?;
                 self.modal.set(true);
                 let _modal = ModalGuard(&self.modal);
-                let picked = actions::menu(self.hwnd, edited)?;
+                let picked = actions::menu(self.hwnd, edited, share_enabled, has_active_share)?;
                 drop(_modal);
                 if let Some(action) = picked {
                     self.with_session(|s| s.menu_action(key, action))?;
@@ -651,13 +655,127 @@ impl Window {
                     })?;
                 }
                 Command::Delete(key) => {
+                    let active_share =
+                        crate::share::ShareRecord::load(&folder, key).filter(|r| !r.deleted);
+                    let share_choice = if let Some(ref rec) = active_share {
+                        self.modal.set(true);
+                        let _modal = ModalGuard(&self.modal);
+                        let choice = crate::share::confirm_delete_shared_link(self.hwnd, rec);
+                        drop(_modal);
+                        if choice == crate::share::DeleteSharedChoice::Cancel {
+                            continue;
+                        }
+                        Some((choice, rec.clone()))
+                    } else {
+                        None
+                    };
+                    let share_cfg = crate::share::active_config();
                     let state = shared.clone();
                     shared.spawn("Screenz recycle", move || {
+                        if let Some((choice, rec)) = share_choice {
+                            match choice {
+                                crate::share::DeleteSharedChoice::DeleteRemoteAndLocal => {
+                                    if let Err(e) = actions::delete_share(&folder, key, &share_cfg)
+                                    {
+                                        log::record(format!("history delete remote share: {e}"));
+                                        state.complete(tx, "Delete link failed · item kept");
+                                        return;
+                                    }
+                                }
+                                crate::share::DeleteSharedChoice::KeepRemoteDeleteLocal => {
+                                    if let Err(e) = crate::share::record_ledger(&rec) {
+                                        log::record(format!(
+                                            "history preserve share handle before recycle: {e}"
+                                        ));
+                                        state
+                                            .complete(tx, "Could not save link handle · item kept");
+                                        return;
+                                    }
+                                }
+                                crate::share::DeleteSharedChoice::Cancel => return,
+                            }
+                        }
                         let message = Apartment::new(COINIT_APARTMENTTHREADED)
                             .and_then(|_com| actions::recycle(HWND(owner as _), &folder, key))
                             .unwrap_or_else(|e| {
                                 log::record(format!("history delete: {e}"));
                                 "Delete failed"
+                            });
+                        state.changed.store(true, Ordering::Release);
+                        let _ = state.post(&state.window, CHANGED);
+                        state.complete(tx, message);
+                    })?;
+                }
+                Command::Share(key) => {
+                    let cfg = crate::share::active_config();
+                    if !cfg.configured() {
+                        self.with_session(|s| {
+                            s.view.notify("Configure S3 / R2 in Settings > Sharing");
+                            Ok(())
+                        })?;
+                        continue;
+                    }
+                    if !cfg.is_confirmed() {
+                        self.modal.set(true);
+                        let _modal = ModalGuard(&self.modal);
+                        let ok = crate::share::confirm_first_use(self.hwnd, &cfg);
+                        drop(_modal);
+                        if !ok {
+                            continue;
+                        }
+                        let tab_hwnd = HWND(shared.tab.load(Ordering::Acquire) as _);
+                        crate::share::request_confirm_destination(
+                            tab_hwnd,
+                            &cfg.endpoint,
+                            &cfg.bucket,
+                        );
+                    }
+                    let source = self.with_session(|s| actions::Source::current(&s.view, key))?;
+                    let expected_seq = crate::clipboard::sequence_number();
+                    let state = shared.clone();
+                    self.with_session(|s| {
+                        s.view.shared_keys.remove(&key);
+                        s.view.notify("Sharing…");
+                        Ok(())
+                    })?;
+                    shared.spawn("Screenz share", move || {
+                        let message = match actions::share(
+                            HWND(owner as _),
+                            &folder,
+                            key,
+                            source,
+                            &cfg,
+                            expected_seq,
+                        ) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                let text = e.to_string();
+                                log::record(format!("history share: {text}"));
+                                if text.contains("25 MiB") {
+                                    "Too large (>25 MiB) · use Save as"
+                                } else {
+                                    "Share failed · check Settings"
+                                }
+                            }
+                        };
+                        state.changed.store(true, Ordering::Release);
+                        let _ = state.post(&state.window, CHANGED);
+                        state.complete(tx, message);
+                    })?;
+                }
+                Command::DeleteShare(key) => {
+                    let cfg = crate::share::active_config();
+                    let state = shared.clone();
+                    self.with_session(|s| {
+                        s.view.shared_keys.remove(&key);
+                        s.view.notify("Deleting shared link…");
+                        Ok(())
+                    })?;
+                    shared.spawn("Screenz share delete", move || {
+                        let message =
+                            actions::delete_share(&folder, key, &cfg).unwrap_or_else(|e| {
+                                log::record(format!("history delete share: {e}"));
+                                "Delete link failed"
                             });
                         state.changed.store(true, Ordering::Release);
                         let _ = state.post(&state.window, CHANGED);
@@ -847,6 +965,11 @@ impl Window {
                 s.view.grid.layout(w, h, dpi);
             }
             s.view.sync(&mut s.loader, &s.shared);
+            if let Some(key) = s.view.grid.key() {
+                s.view.shared_keys.entry(key).or_insert_with(|| {
+                    crate::share::ShareRecord::load(&s.folder, key).is_some_and(|r| !r.deleted)
+                });
+            }
             if let Some(frame) = slot.as_mut() {
                 frame.draw(&s.view);
             }

@@ -156,7 +156,7 @@ impl Page {
                 400,
                 DT_RIGHT,
             );
-        } else if self.index != 5 {
+        } else if self.index != PAGE_UPDATES {
             s.text(
                 rect(340, 17, 200, 23),
                 "Changes apply at once",
@@ -306,9 +306,34 @@ impl Page {
                         d(6) as f32,
                         d(1).max(1) as f32,
                     );
-                    let cursor = editing.map(|(_, t)| format!("{t}│"));
+                    let cursor = editing.map(|(act, t)| {
+                        if *act == ShareSecretKey {
+                            format!("{}│", "•".repeat(t.chars().count()))
+                        } else {
+                            format!("{t}│")
+                        }
+                    });
                     let text = cursor.as_ref().unwrap_or(&item.label);
-                    s.text(r, text, d(13), WHITE, 400, DT_CENTER);
+                    let field_align = if matches!(
+                        item.action,
+                        ShareEndpoint
+                            | ShareRegion
+                            | ShareBucket
+                            | SharePrefix
+                            | SharePublicUrl
+                            | ShareAccessKey
+                            | ShareSecretKey
+                    ) {
+                        DT_LEFT
+                    } else {
+                        DT_CENTER
+                    };
+                    let inset_r = if field_align == DT_LEFT {
+                        Area::new(r.x + d(8), r.y, (r.w - d(16)).max(1), r.h)
+                    } else {
+                        r
+                    };
+                    s.text(inset_r, text, d(13), WHITE, 400, field_align);
                     continue;
                 }
                 Style::Chip(on) => (

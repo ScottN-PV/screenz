@@ -326,6 +326,7 @@ impl App {
                     }
                     Event::Cancel | Event::Resize => return Ok(()),
                     Event::Trigger(time)
+                    | Event::TriggerShare(time)
                     | Event::Scroll(time)
                     | Event::Down(Zone::Region, time)
                     | Event::Down(Zone::Scroll, time) => {
@@ -337,6 +338,7 @@ impl App {
                             Instant::now(),
                             time,
                             matches!(event, Event::Scroll(_) | Event::Down(Zone::Scroll, _)),
+                            matches!(event, Event::TriggerShare(_)),
                         );
                         return Ok(());
                     }

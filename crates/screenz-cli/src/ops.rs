@@ -927,7 +927,7 @@ fn execute_pages_with_limits(
         let slice_img = png::crop_bgra(&full, 0, y, src_w, slice_h).map_err(|e| (1, e))?;
         let (bytes, out_w, out_h) = match max_dim {
             Some(limit) => {
-                png::downscale_encode_png(&slice_img, limit, false).map_err(|e| (1, e))?
+                png::downscale_encode_png_straight(&slice_img, limit).map_err(|e| (1, e))?
             }
             None => {
                 let b = png::encode_png_straight(&slice_img).map_err(|e| (1, e))?;

@@ -27,13 +27,24 @@ use windows::{
     core::{HSTRING, PCWSTR, PWSTR, w},
 };
 
-pub fn menu(hwnd: HWND, edited: bool) -> Result<Option<Action>> {
+pub fn menu(
+    hwnd: HWND,
+    edited: bool,
+    share_enabled: bool,
+    has_active_share: bool,
+) -> Result<Option<Action>> {
     unsafe {
         let menu = CreatePopupMenu()?;
         let result = (|| -> Result<_> {
             AppendMenuW(menu, MF_STRING, 1, w!("Copy image\tCtrl+C"))?;
             AppendMenuW(menu, MF_STRING, 5, w!("Copy file path\tCtrl+Shift+C"))?;
             AppendMenuW(menu, MF_STRING, 2, w!("Save as…\tCtrl+S"))?;
+            if share_enabled {
+                AppendMenuW(menu, MF_STRING, 6, w!("Share link\tCtrl+Shift+U"))?;
+            }
+            if has_active_share {
+                AppendMenuW(menu, MF_STRING, 7, w!("Delete shared link"))?;
+            }
             if edited {
                 AppendMenuW(menu, MF_STRING, 4, w!("Remove all edits"))?;
             }
@@ -58,6 +69,8 @@ pub fn menu(hwnd: HWND, edited: bool) -> Result<Option<Action>> {
                     3 => Some(Action::Delete),
                     4 => Some(Action::Reset),
                     5 => Some(Action::CopyPath),
+                    6 => Some(Action::Share),
+                    7 => Some(Action::DeleteShare),
                     _ => None,
                 },
             )
@@ -227,6 +240,151 @@ pub fn save(
         })?;
     }
     Ok("Saved")
+}
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub(crate) fn persist_share_record(
+    folder: &Folder,
+    key: Key,
+    record: &crate::share::ShareRecord,
+    ledger_path: Option<&Path>,
+) -> Result<()> {
+    let mut first_err: Result<()> = Ok(());
+    if let Err(e) = record.save(folder, key) {
+        crate::log::record(format!("save history share metadata: {e}"));
+        first_err = Err(e);
+    }
+    let ledger_res = match ledger_path {
+        Some(p) => crate::share::record_ledger_at(p, record),
+        None => crate::share::record_ledger(record),
+    };
+    if let Err(e) = ledger_res {
+        crate::log::record(format!("save share-state.json ledger: {e}"));
+        if first_err.is_ok() {
+            first_err = Err(e);
+        }
+    }
+    first_err
+}
+
+pub fn share(
+    hwnd: HWND,
+    folder: &Folder,
+    key: Key,
+    source: Source,
+    cfg: &crate::share::ShareConfig,
+    expected_seq: u32,
+) -> Result<&'static str> {
+    let doc = source.edits(folder, key)?;
+    let _temp_guard: Option<TempFileGuard>;
+    let (png_path, width, height) = if doc.0.is_empty()
+        && !folder.session.lock().unwrap().contains_key(&key)
+        && folder.path(key, false).is_file()
+    {
+        _temp_guard = None;
+        (folder.path(key, false), key.width, key.height)
+    } else {
+        let codec = Codec::with_mode(COINIT_APARTMENTTHREADED)?;
+        let image = source.original(&codec, folder, key)?;
+        let rand_stem = crate::share::crypto::random_id()?;
+        let tmp_path = std::env::temp_dir().join(format!("screenz-share-{rand_stem}.png"));
+        let guard = TempFileGuard(tmp_path.clone());
+        let (w, h) = if doc.0.is_empty() {
+            let bytes = codec.encode(&image, Format::Png, false)?;
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            (image.width(), image.height())
+        } else {
+            let render = Render::new(&image, &doc)?;
+            let r = render.region;
+            crate::history::files::atomic_stream(
+                &temp_name(&tmp_path),
+                &tmp_path,
+                false,
+                |file| codec.write_edit(file, Format::Png, &render),
+            )?;
+            (r.w as u32, r.h as u32)
+        };
+        _temp_guard = Some(guard);
+        (tmp_path, w, h)
+    };
+
+    let res = crate::share::worker::client_upload(cfg, &png_path, width, height)?;
+    drop(_temp_guard);
+
+    let record = crate::share::ShareRecord {
+        id: res.id,
+        url: res.url.clone(),
+        image_key: res.image_key,
+        html_key: res.html_key,
+        endpoint: cfg.endpoint.clone(),
+        bucket: cfg.bucket.clone(),
+        deleted: false,
+    };
+    let save_ok = persist_share_record(folder, key, &record, None).is_ok();
+    #[cfg(not(test))]
+    let copy_outcome = {
+        use crate::clipboard::{GuardedTextClipboard, WinClipboard};
+        let mut clip = WinClipboard { owner: hwnd };
+        clip.write_text_if_unchanged(&res.url, expected_seq)?
+    };
+    #[cfg(test)]
+    let copy_outcome = {
+        let _ = (hwnd, expected_seq);
+        crate::clipboard::ShareCopyOutcome::Copied
+    };
+    Ok(match (save_ok, copy_outcome) {
+        (false, _) => "Shared · failed to save link handle",
+        (true, crate::clipboard::ShareCopyOutcome::Copied) => "Link copied · Undo",
+        (true, crate::clipboard::ShareCopyOutcome::SkippedNewerContent) => {
+            "Shared · clipboard kept"
+        }
+    })
+}
+
+pub fn delete_share(
+    folder: &Folder,
+    key: Key,
+    cfg: &crate::share::ShareConfig,
+) -> Result<&'static str> {
+    let mut record = crate::share::ShareRecord::load(folder, key).ok_or("No active shared link")?;
+    if record.deleted {
+        return Ok("Shared link already deleted");
+    }
+    let mut del_cfg = cfg.clone();
+    if !record.endpoint.is_empty() {
+        del_cfg.endpoint = record.endpoint.clone();
+    }
+    if !record.bucket.is_empty() {
+        del_cfg.bucket = record.bucket.clone();
+    }
+    crate::share::worker::client_delete(&del_cfg, &record.image_key, record.html_key.as_deref())?;
+    record.deleted = true;
+    let mut meta_ok = true;
+    if let Err(e) = record.save(folder, key) {
+        crate::log::recovered(format!("update history share metadata on delete: {e}"));
+        meta_ok = false;
+    }
+    if let Err(e) = crate::share::mark_ledger_deleted(&record.id, &record.image_key) {
+        crate::log::recovered(format!("update share-state.json on delete: {e}"));
+        meta_ok = false;
+    }
+    Ok(if meta_ok {
+        "Shared link deleted"
+    } else {
+        "Shared link deleted · local record update failed"
+    })
 }
 fn same_folder(a: &Path, b: &Path) -> Result<bool> {
     let a = fs::canonicalize(a)?;

@@ -6,6 +6,7 @@ mod history;
 mod open_with;
 #[cfg(test)]
 mod samples;
+mod sharing;
 mod sound;
 mod updates;
 mod widget;
@@ -27,16 +28,23 @@ use windows::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
 
 pub static RECORD: AtomicIsize = AtomicIsize::new(0);
 pub const CAPTURE_KEY: u32 = WM_APP + 114;
-const PAGES: [&str; 8] = [
+const PAGES: [&str; 9] = [
     "Open with",
     "Capture",
     "Widget",
     "Sound",
     "History",
+    "Sharing",
     "Updates",
     "Help",
     "About",
 ];
+const PAGE_HISTORY: usize = 4;
+const PAGE_SHARING: usize = 5;
+const PAGE_UPDATES: usize = 6;
+const PAGE_HELP: usize = 7;
+#[cfg(test)]
+const PAGE_ABOUT: usize = 8;
 const W: i32 = 784;
 const H: i32 = 558;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +88,21 @@ enum Action {
     Repair,
     Review,
     KeepCurrent,
+    ShareEnable,
+    ShareTest,
+    ShareEndpoint,
+    ShareRegion,
+    ShareBucket,
+    SharePrefix,
+    SharePathStyle,
+    SharePublicUrl,
+    ShareAccessKey,
+    ShareSecretKey,
+    ShareSaveKeys,
+    ShareViewerHtml,
+    ShareFooter,
+    ShareCaptureAuto,
+    ShareRecordKey,
 }
 use Action::*;
 #[derive(Clone)]
@@ -97,6 +120,11 @@ struct Model {
     icons: [bool; 3],
     notice: String,
     editing: Option<(Action, String)>,
+    share_cred_hint: Option<String>,
+    share_cred_loaded: bool,
+    share_draft_ak: String,
+    share_draft_sk: crate::share::crypto::SecretString,
+    share_test_note: Arc<std::sync::Mutex<String>>,
 }
 impl Model {
     fn page(&self) -> Page {
@@ -107,9 +135,18 @@ impl Model {
             1 => capture::draw(&mut p, c),
             2 => widget::draw(&mut p, c, &self.data.displays),
             3 => sound::draw(&mut p, c),
-            4 => history::draw(&mut p, c, self.data.repair, self.data.shared.limit_review()),
-            5 => updates::draw(&mut p, c),
-            6 => help::draw(&mut p),
+            PAGE_HISTORY => {
+                history::draw(&mut p, c, self.data.repair, self.data.shared.limit_review())
+            }
+            PAGE_SHARING => sharing::draw(
+                &mut p,
+                c,
+                self.share_cred_hint.as_deref(),
+                &self.share_draft_ak,
+                !self.share_draft_sk.is_empty(),
+            ),
+            PAGE_UPDATES => updates::draw(&mut p, c),
+            PAGE_HELP => help::draw(&mut p),
             _ => about::draw(&mut p),
         }
         if self.page == 0
@@ -121,11 +158,24 @@ impl Model {
                 c.keys()[i]
             );
         }
+        if self.page == PAGE_SHARING {
+            let note = self
+                .share_test_note
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if !note.is_empty() {
+                p.note = note;
+            } else if c.share.r2_missing_public_url() {
+                p.note = "Warning: Cloudflare R2 API URLs return HTTP 403 publicly. Set a Public base URL."
+                    .into();
+            }
+        }
         let status = crate::update::status();
         if let Some(text) = status.button() {
             p.install(&text);
         }
-        if !status.notice.is_empty() && (self.page == 5 || status.is_global_notice()) {
+        if !status.notice.is_empty() && (self.page == PAGE_UPDATES || status.is_global_notice()) {
             p.note = status.notice;
         }
         p
@@ -268,6 +318,7 @@ impl App {
             if req.next != self.tab.config || req.restore || reviewed {
                 req.plan.validate(&self.history.shared)?;
                 self.tab.apply(req.next, req.restore)?;
+                crate::share::set_active_config(self.tab.config.share.clone());
                 if writer {
                     if reviewed || !self.tab.config.history {
                         self.history.shared.clear_review();

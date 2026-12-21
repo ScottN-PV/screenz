@@ -26,7 +26,7 @@ pub fn draw(p: &mut Page) {
     ]);
     p.row(
         "Privacy",
-        "Captures stay on this computer. Screenz sends no capture and no personal data.\nUpdate checks read GitHub and download a new setup when a newer version exists.\nScreenz installs the update only when you click Update.",
+        "Captures stay on your computer unless you share them. Screenz sends no telemetry.\nUpdate checks read GitHub and download a new setup when a newer version exists.\nScreenz installs the update only when you click Update.",
         84,
         None,
     );

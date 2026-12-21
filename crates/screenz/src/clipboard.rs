@@ -75,6 +75,120 @@ pub fn write_unicode_text(owner: HWND, text: &str) -> crate::Result<()> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShareCopyOutcome {
+    Copied,
+    SkippedNewerContent,
+}
+
+pub trait GuardedTextClipboard {
+    #[cfg(test)]
+    fn sequence_number(&self) -> u32;
+    fn write_text_if_unchanged(
+        &mut self,
+        text: &str,
+        expected_seq: u32,
+    ) -> crate::Result<ShareCopyOutcome>;
+}
+
+pub fn sequence_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// Write UTF-16 text (`CF_UNICODETEXT`) ONLY if the Windows clipboard sequence number
+/// still equals `expected_seq`. Never mixes image or file-drop formats.
+pub fn write_unicode_text_if_unchanged(
+    owner: HWND,
+    text: &str,
+    expected_seq: u32,
+) -> crate::Result<ShareCopyOutcome> {
+    if sequence_number() != expected_seq {
+        return Ok(ShareCopyOutcome::SkippedNewerContent);
+    }
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let bytes = wide.len() * 2;
+    let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes)? };
+    let mut owned = OwnedBlock(Some(handle));
+    unsafe {
+        let ptr = GlobalLock(handle).cast::<u16>();
+        if ptr.is_null() {
+            return Err(Error::from_thread().into());
+        }
+        ptr.copy_from_nonoverlapping(wide.as_ptr(), wide.len());
+        let _ = GlobalUnlock(handle);
+    }
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut delay = Duration::from_millis(2);
+    loop {
+        if sequence_number() != expected_seq {
+            return Ok(ShareCopyOutcome::SkippedNewerContent);
+        }
+        unsafe {
+            if OpenClipboard(Some(owner)).is_ok() {
+                if GetClipboardSequenceNumber() != expected_seq {
+                    let _ = CloseClipboard();
+                    return Ok(ShareCopyOutcome::SkippedNewerContent);
+                }
+                let res = EmptyClipboard()
+                    .and_then(|()| SetClipboardData(CF_UNICODETEXT, Some(HANDLE(handle.0))));
+                if res.is_ok() {
+                    owned.0 = None;
+                }
+                let closed = CloseClipboard();
+                res?;
+                closed?;
+                return Ok(ShareCopyOutcome::Copied);
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err("clipboard busy".into());
+        }
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_millis(25));
+    }
+}
+
+impl GuardedTextClipboard for WinClipboard {
+    #[cfg(test)]
+    fn sequence_number(&self) -> u32 {
+        sequence_number()
+    }
+    fn write_text_if_unchanged(
+        &mut self,
+        text: &str,
+        expected_seq: u32,
+    ) -> crate::Result<ShareCopyOutcome> {
+        write_unicode_text_if_unchanged(self.owner, text, expected_seq)
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub struct FakeGuardedClipboard {
+    pub seq: u32,
+    pub writes: Vec<String>,
+}
+
+#[cfg(test)]
+impl GuardedTextClipboard for FakeGuardedClipboard {
+    fn sequence_number(&self) -> u32 {
+        self.seq
+    }
+    fn write_text_if_unchanged(
+        &mut self,
+        text: &str,
+        expected_seq: u32,
+    ) -> crate::Result<ShareCopyOutcome> {
+        if self.seq != expected_seq {
+            return Ok(ShareCopyOutcome::SkippedNewerContent);
+        }
+        self.writes.push(text.to_owned());
+        self.seq = self.seq.wrapping_add(1);
+        Ok(ShareCopyOutcome::Copied)
+    }
+}
+
 #[cfg(test)]
 #[derive(Default)]
 pub struct FakeClipboard {

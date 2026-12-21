@@ -1,6 +1,6 @@
 # Screenz
 
-Screenz is a native Rust screenshot tool for Windows. It freezes displays immediately for region capture, stitches scrolling pages automatically or manually, and keeps a local history with a built-in editor. Captures stay on your computer, with no telemetry and no account required.
+Screenz is a native Rust screenshot tool for Windows. It freezes displays immediately for region capture, stitches scrolling pages automatically or manually, and keeps a local history with a built-in editor. Captures stay on your computer unless you share them, with no telemetry and no account required.
 
 ![Screenz editor](docs/screens/editor-top-bar.png)
 
@@ -19,6 +19,7 @@ Built-in quick reference in Settings > Help:
 - **Scrolling capture**: captures long pages automatically or as you scroll manually, with a live preview, undo support, and overlap verification.
 - **Local history and editor**: browse recent captures locally, crop, blur, draw arrows and boxes, add text, pick exact screen colors with an eyedropper magnifier, and copy either the image (**Copy image**, `Ctrl+C`) or the saved file path (**Copy path**, `Ctrl+Shift+C`, or right-click). You can also enable **Also copy the file path as text** in Settings > Capture so image-capable apps (such as PowerPoint and Outlook) paste the picture, text editors paste the saved file path, and File Explorer pastes the saved PNG file directly (`CF_HDROP`).
 - **Command line (`screenz-cli.exe`)**: capture a window (`--window`, `--hwnd`, `--active`), region (`--region`), or display (`--monitor`) with optional `--max-dim` overview, crop full-resolution captures (`crop`), slice tall scrolling captures (`pages`), or query Screenz History (`last`, `list`) and the dedicated Agent Store (`--agent`) with plain text or `--json` output, without needing a running Screenz instance. See [docs/AGENTS.md](docs/AGENTS.md) for AI agent workflows.
+- **Optional sharing (own S3 / Cloudflare R2 bucket)**: off by default, with zero network traffic from the resident app when off. Configure your own S3-compatible or Cloudflare R2 bucket in **Settings > Sharing** (credentials stay DPAPI-encrypted on disk and all uploads/deletes run inside an isolated `--share-worker` helper) to share captures on demand from History/Editor or right after capture, with optional static HTML viewer pages (`{id}.html`), pre-flight bucket security checks, durable delete handles (`share-state.json`), clipboard protection, and one-click Undo / Delete shared link.
 - **Signed updates**: background update checks (on by default; you can turn them off in Settings > Updates) read a signed manifest (`latest.json` and `latest.json.sig`) from GitHub over HTTPS with cookies and authentication disabled. Screenz downloads a verified newer installer in the background and installs it only when you choose to update.
 
 ## Install
@@ -27,7 +28,7 @@ Built-in quick reference in Settings > Help:
 2. Download `Screenz-Setup-<version>.exe`.
 3. Run the installer. Screenz installs for the current Windows user (`%LOCALAPPDATA%\Programs\Screenz`) and does not require administrator rights.
 
-Because Screenz does not use a commercial Authenticode certificate, Windows Defender SmartScreen may show a warning on first run. Select **More info** and then **Run anyway**, and optionally verify the installer SHA-256 hash against the `sha256` field in `latest.json` on the same release page.
+Official installers, `screenz.exe`, `screenz-cli.exe`, and the uninstaller are Authenticode-signed with Microsoft Artifact Signing (`Michael Norteman`) and RFC 3161 timestamped. You can also verify the installer SHA-256 hash against the `sha256` field in `latest.json` (signed with ECDSA P-256 in `latest.json.sig`) on the same release page.
 
 ## Build from source
 
@@ -62,8 +63,8 @@ cargo clippy --workspace --all-targets -j 1 -- -D warnings
 
 | Path | Role |
 | --- | --- |
-| `crates/screenz` | Main Windows GUI application: edge widget, tray icon, hotkeys, clipboard, sound, scrolling HUD, local history, editor, eyedropper, Settings, Welcome window, and signed updater. |
-| `crates/screenz-cli` | Standalone console tool (`screenz-cli.exe`): `capture`, `last`, and `list` commands using `screenz-win` and `screenz-core` directly. |
+| `crates/screenz` | Main Windows GUI application: edge widget, tray icon, hotkeys, clipboard, sound, scrolling HUD, local history, editor, eyedropper, optional own-bucket S3/R2 sharing (`--share-worker` + DPAPI credentials), Settings, Welcome window, and signed updater. |
+| `crates/screenz-cli` | Standalone console tool (`screenz-cli.exe`): `capture`, `crop`, `pages`, `last`, and `list` commands using `screenz-win` and `screenz-core` directly. |
 | `crates/screenz-core` | Platform-independent image buffers (`Bgra8Image`), pixel helpers, rectangles, and statistics. |
 | `crates/screenz-stitch` | Scrolling capture stitcher: overlap alignment, stationary/translucent overlay detection, patch masks, and undo history. |
 | `crates/screenz-win` | Windows capture and display layer: DXGI Desktop Duplication, Direct3D 11 / DirectComposition overlays, Windows Graphics Capture (used by `screenz-cli` for window capture), GDI capture, DPI, monitor layout, and system event handling. |

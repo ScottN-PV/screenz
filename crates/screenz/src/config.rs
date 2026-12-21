@@ -26,6 +26,7 @@ pub struct Config {
     pub anchor: Anchor,
     pub hotkey: String,
     pub size: TabSize,
+    pub share: crate::share::ShareConfig,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +63,13 @@ fn color(value: &str) -> Option<[u8; 3]> {
 
 fn hex([r, g, b]: [u8; 3]) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+fn sanitize_line(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -108,6 +116,7 @@ impl Default for Config {
             sound: Sound::default(),
             sound_volume: 60,
             hotkey: "Alt+Shift+1".into(),
+            share: crate::share::ShareConfig::default(),
         }
     }
 }
@@ -355,6 +364,30 @@ impl Config {
                     config.editor_key = v.into()
                 }
                 "hotkey" if v.is_empty() || shortcut(v).is_some() => config.hotkey = v.into(),
+                "share_enabled" => config.share.enabled = v == "on",
+                "share_endpoint" => config.share.endpoint = sanitize_line(v),
+                "share_region" => {
+                    let s = sanitize_line(v);
+                    config.share.region = if s.is_empty() { "auto".into() } else { s };
+                }
+                "share_bucket" => config.share.bucket = sanitize_line(v),
+                "share_prefix" => config.share.prefix = sanitize_line(v),
+                "share_path_style" => config.share.path_style = v != "off",
+                "share_public_url" => config.share.public_url = sanitize_line(v),
+                "share_viewer_html" => config.share.viewer_html = v != "off",
+                "share_footer" => config.share.footer = v != "off",
+                "share_capture_and_share" => config.share.capture_and_share = v == "on",
+                "share_capture_hotkey" if v.is_empty() || shortcut(v).is_some() => {
+                    config.share.capture_share_key = v.into()
+                }
+                "share_confirmed_endpoint" => config.share.confirmed_endpoint = sanitize_line(v),
+                "share_confirmed_bucket" => config.share.confirmed_bucket = sanitize_line(v),
+                "share_auto_confirmed_endpoint" => {
+                    config.share.auto_share_confirmed_endpoint = sanitize_line(v)
+                }
+                "share_auto_confirmed_bucket" => {
+                    config.share.auto_share_confirmed_bucket = sanitize_line(v)
+                }
                 _ => {}
             }
         }
@@ -452,6 +485,36 @@ impl Config {
             (
                 "history_max_mb",
                 self.limits.bytes.div_ceil(1 << 20).to_string(),
+            ),
+            ("share_enabled", flag(self.share.enabled)),
+            ("share_endpoint", sanitize_line(&self.share.endpoint)),
+            ("share_region", sanitize_line(&self.share.region)),
+            ("share_bucket", sanitize_line(&self.share.bucket)),
+            ("share_prefix", sanitize_line(&self.share.prefix)),
+            ("share_path_style", flag(self.share.path_style)),
+            ("share_public_url", sanitize_line(&self.share.public_url)),
+            ("share_viewer_html", flag(self.share.viewer_html)),
+            ("share_footer", flag(self.share.footer)),
+            (
+                "share_capture_and_share",
+                flag(self.share.capture_and_share),
+            ),
+            ("share_capture_hotkey", self.share.capture_share_key.clone()),
+            (
+                "share_confirmed_endpoint",
+                sanitize_line(&self.share.confirmed_endpoint),
+            ),
+            (
+                "share_confirmed_bucket",
+                sanitize_line(&self.share.confirmed_bucket),
+            ),
+            (
+                "share_auto_confirmed_endpoint",
+                sanitize_line(&self.share.auto_share_confirmed_endpoint),
+            ),
+            (
+                "share_auto_confirmed_bucket",
+                sanitize_line(&self.share.auto_share_confirmed_bucket),
             ),
         ]
     }

@@ -8,6 +8,7 @@ Screenz is a fast screenshot tool for Windows.
 - **Scrolling capture**: captures long pages automatically or as you scroll, with a live preview.
 - **History and Editor**: keeps recent captures locally so you can crop, blur, draw arrows and boxes, add text, pick any pixel color from the screen with the eyedropper, and copy either the image (**Copy image**, `Ctrl+C`) or the saved file path (**Copy path**, `Ctrl+Shift+C`, or right-click).
 - **Command line (`screenz-cli.exe`)**: installed beside `screenz.exe` (find its full path in **Settings > Capture**, or select **Add screenz-cli to PATH for this user** during setup). Supports `capture` (`--window`, `--hwnd`, `--active`, `--region`, `--monitor`, plus `--max-dim` for full-resolution backing with a downscaled overview), `crop` (full-resolution box crops with `unit`, `permille`, or `px` coordinates and `--pad`), `pages` (overlapping page slices for tall scrolling captures), `last`, and `list` with plain text or `--json` output (including desktop `origin`). CLI captures without `--out` save to a dedicated **Agent Store** (`%LOCALAPPDATA%\Screenz\agent\`, 200 items / 256 MiB / 24-hour TTL) so automated runs never evict your personal History; `last` and `list` read user History by default and accept `--agent` to inspect the Agent Store. See [docs/AGENTS.md](https://github.com/ScottN-PV/screenz/blob/main/docs/AGENTS.md) for copyable AI agent workflows.
+- **Optional sharing (own S3 / Cloudflare R2 bucket)**: off by default, with zero network activity from the resident app when off. Configure your own S3-compatible or Cloudflare R2 bucket in **Settings > Sharing** (credentials are stored encrypted via Windows DPAPI and all uploads/deletes run inside an isolated `--share-worker` process) to share captures on demand or right after capture, with optional static HTML viewer pages (`{id}.html`), durable delete handles, and one-click Undo / Delete shared link.
 - **Smart clipboard (image + file path)**: optional setting in **Settings > Capture** (**Also copy the file path as text**) puts `PNG`, `CF_DIB`, `CF_HDROP`, and `CF_UNICODETEXT` on the clipboard so picture-capable apps (such as PowerPoint and Outlook) paste the image, File Explorer pastes the saved PNG file directly, and text editors and terminals paste the file path.
 
 ## Install
@@ -16,14 +17,9 @@ Screenz is a fast screenshot tool for Windows.
 2. Download the installer (`Screenz-Setup-*.exe`) from that release page.
 3. Run the installer. Screenz installs for your Windows account only and does not require administrator rights. Setup also includes an optional **Add screenz-cli to PATH for this user** task (`HKCU\Environment\Path`).
 
-### If Windows shows "Windows protected your PC"
+### Verification and code signing
 
-Screenz is an independent release without a commercial Authenticode code-signing certificate, so Microsoft Defender SmartScreen may show a blue prompt the first time you run the installer:
-
-1. Click **More info**.
-2. Click **Run anyway**.
-
-You can verify the download SHA-256 digest against the `sha256` field in `latest.json` on the same release page.
+Official Screenz installers, `screenz.exe`, `screenz-cli.exe`, and the uninstaller are Authenticode-signed with Microsoft Artifact Signing (`Michael Norteman`) and RFC 3161 timestamped. You can also verify the download SHA-256 digest against the `sha256` field in `latest.json` (signed with ECDSA P-256 in `latest.json.sig`) on the same release page.
 
 ## First start
 
@@ -44,8 +40,8 @@ After the first install, Screenz opens a short Welcome window once to show where
 
 ## Privacy
 
-- Captures stay on your computer.
-- Screenz sends no captures, no telemetry, and no personal data.
+- Captures stay on your computer unless you explicitly configure and share them to your own S3 / R2 bucket (off by default; zero network traffic from the resident app).
+- Screenz sends no telemetry and no personal data.
 - The update check reads two small files (`latest.json` and `latest.json.sig`) from GitHub over HTTPS with cookies and authentication disabled, and sends nothing else. When a verified newer release is found, Screenz downloads the installer (verified by SHA-256) and installs it only when you choose to update.
 
 ## License and source

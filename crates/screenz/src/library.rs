@@ -1,4 +1,4 @@
-mod actions;
+pub(crate) mod actions;
 mod canvas;
 pub(crate) mod editor;
 pub(crate) mod layout;
@@ -111,6 +111,7 @@ struct View {
     thumbs: HashMap<Key, Option<Bgra8Image>>,
     large: Option<(Key, Option<Arc<Bgra8Image>>)>,
     docs: HashMap<Key, editor::Loaded>,
+    shared_keys: HashMap<Key, bool>,
     editor: Option<Editor>,
     loading_tool: Option<(Key, Tool)>,
     previous: HashMap<Key, editor::Changes>,
@@ -288,6 +289,15 @@ impl View {
             self.canvas = Some(Canvas::default())
         }
     }
+    pub(super) fn share_enabled(&self) -> bool {
+        crate::share::active_config().enabled
+    }
+    pub(super) fn selected_shared(&self) -> bool {
+        self.grid
+            .key()
+            .and_then(|k| self.shared_keys.get(&k).copied())
+            .unwrap_or(false)
+    }
     fn button_at(&self, p: (i32, i32)) -> Option<Action> {
         if self.canvas.is_none()
             && self
@@ -304,7 +314,11 @@ impl View {
             return None;
         }
         self.grid
-            .buttons(self.canvas.is_some())
+            .buttons_with_share(
+                self.canvas.is_some(),
+                self.share_enabled(),
+                self.selected_shared(),
+            )
             .into_iter()
             .find_map(|(action, r)| r.contains(p).then_some(action))
     }
@@ -316,6 +330,8 @@ enum Command {
     Delete(Key),
     Copy(Key, usize),
     CopyPath(Key),
+    Share(Key),
+    DeleteShare(Key),
     Pick,
 }
 #[derive(Default)]
@@ -371,6 +387,7 @@ impl Session {
     }
     fn refresh(&mut self) -> Result<()> {
         self.shared.changed.store(false, Ordering::Release);
+        self.view.shared_keys.clear();
         self.view.grid.update(self.folder.scan()?);
         self.view.clear_focus();
         self.open_pending();
@@ -446,11 +463,15 @@ impl Session {
                     ..Default::default()
                 })
             }
-            Copy | CopyPath | Save | Delete if self.actions.response.is_some() => {
+            Copy | CopyPath | Save | Delete | Share | DeleteShare
+                if self.actions.response.is_some() =>
+            {
                 v.notify("Action in progress")
             }
             Copy => self.actions.command = Some(Command::Copy(key, self.shared.capture_number())),
             CopyPath => self.actions.command = Some(Command::CopyPath(key)),
+            Share => self.actions.command = Some(Command::Share(key)),
+            DeleteShare => self.actions.command = Some(Command::DeleteShare(key)),
             Save => {
                 self.actions.command = Some(Command::Save(
                     key,
@@ -539,6 +560,7 @@ impl Session {
             }
             VK_OEM_COMMA if ctrl => self.action(Action::Settings)?,
             VK_C if ctrl && shift => self.action(Action::CopyPath)?,
+            VK_U if ctrl && shift && self.view.share_enabled() => self.action(Action::Share)?,
             VK_C if ctrl => self.action(Action::Copy)?,
             VK_S if ctrl => self.action(Action::Save)?,
             VK_DELETE => self.action(Action::Delete)?,

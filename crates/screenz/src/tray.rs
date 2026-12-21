@@ -237,6 +237,30 @@ fn publish(hwnd: HWND) -> Result<()> {
     }
 }
 
+pub fn notify(hwnd: HWND, text: &str) {
+    #[cfg(test)]
+    {
+        let _ = (hwnd, text);
+    }
+    #[cfg(not(test))]
+    unsafe {
+        if OWNER.load(Ordering::Acquire).is_null() {
+            return;
+        }
+        let mut data = identity(hwnd);
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_NONE | NIIF_NOSOUND;
+        let title: Vec<u16> = "Screenz"
+            .encode_utf16()
+            .take(data.szInfoTitle.len() - 1)
+            .collect();
+        data.szInfoTitle[..title.len()].copy_from_slice(&title);
+        let body: Vec<u16> = text.encode_utf16().take(data.szInfo.len() - 1).collect();
+        data.szInfo[..body.len()].copy_from_slice(&body);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
+}
+
 pub fn remove() {
     let hwnd = OWNER.swap(std::ptr::null_mut(), Ordering::AcqRel);
     if !hwnd.is_null() {

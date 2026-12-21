@@ -193,6 +193,7 @@ pub fn recycle(hwnd: HWND, folder: &Folder, key: Key) -> Result<&'static str> {
             folder.path(key, false),
             folder.path(key, true),
             folder.marks_path(key),
+            folder.share_path(key),
         ]
         .into_iter()
         .enumerate()
@@ -202,10 +203,10 @@ pub fn recycle(hwnd: HWND, folder: &Folder, key: Key) -> Result<&'static str> {
             {
                 continue;
             }
-            let file = if part == 2 {
-                folder.delete_marks(key)?
-            } else {
-                folder.deletable(key, part == 1)?
+            let file = match part {
+                2 => folder.delete_marks(key)?,
+                3 => folder.delete_share(key)?,
+                _ => folder.deletable(key, part == 1)?,
             };
             let item: IShellItem =
                 SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
@@ -226,7 +227,9 @@ pub fn recycle(hwnd: HWND, folder: &Folder, key: Key) -> Result<&'static str> {
         let performed = op.PerformOperations();
         if let Some(message) = *primary.lock().unwrap_or_else(|e| e.into_inner()) {
             if !folder.path(key, false).try_exists()?
-                && (folder.path(key, true).try_exists()? || folder.marks_path(key).try_exists()?)
+                && (folder.path(key, true).try_exists()?
+                    || folder.marks_path(key).try_exists()?
+                    || folder.share_path(key).try_exists()?)
             {
                 return Ok("Delete incomplete");
             }

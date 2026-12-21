@@ -983,7 +983,7 @@ impl Surface {
         );
         let mut compact_tooltip: Option<(Area, &'static str)> = None;
         if !g.items.is_empty() {
-            let btns = g.buttons(single);
+            let btns = g.buttons_with_share(single, v.share_enabled(), v.selected_shared());
             let compact =
                 single && g.compact() || !single && g.grid_compact(g.install_button().is_some());
             let icon_sz = d(20);
@@ -1019,12 +1019,20 @@ impl Surface {
                     Back => Some(Icon::Back),
                     Prev => Some(Icon::Prev),
                     Next => Some(Icon::Next),
-                    Fit | Actual => None,
+                    Fit | Actual | Share | DeleteShare => None,
                 };
-                let label = action.button_label();
+                let label = if action == DeleteShare
+                    && v.notice
+                        .as_ref()
+                        .is_some_and(|(m, _)| *m == "Link copied · Undo")
+                {
+                    "Undo share"
+                } else {
+                    action.button_label()
+                };
                 let color = if disabled {
                     DISABLED_INK
-                } else if action == Delete && hover {
+                } else if matches!(action, Delete | DeleteShare) && hover {
                     0xffb8bc
                 } else {
                     WHITE

@@ -261,7 +261,7 @@ fn uninstall_data_in(local_dir: &Path, roaming_dir: &Path, delete_all: bool) -> 
     if !delete_all {
         return Ok(());
     }
-    use crate::history::{Limits, files::Folder};
+    use crate::history::files::Folder;
     let mut first_err: Result<()> = Ok(());
     let mut record = |res: Result<()>| {
         if let Err(e) = res
@@ -275,7 +275,7 @@ fn uninstall_data_in(local_dir: &Path, roaming_dir: &Path, delete_all: bool) -> 
         match Folder::open(&history_dir) {
             Ok(folder) => {
                 record(folder.clean_parts());
-                record(folder.retain(Limits { items: 0, bytes: 0 }, &std::sync::Mutex::new(None)));
+                record(folder.purge_on_uninstall(&std::sync::Mutex::new(None)));
                 record(folder.clear_limits_on_uninstall());
                 drop(folder);
                 let _ = fs::remove_dir(history_dir);
@@ -294,6 +294,8 @@ fn uninstall_data_in(local_dir: &Path, roaming_dir: &Path, delete_all: bool) -> 
                 "scroll.csv",
                 "screenz.log",
                 "screenz.state",
+                "share-creds.dpapi",
+                "share-state.json",
             ][..],
         ),
     ] {
@@ -314,6 +316,25 @@ fn uninstall_data_in(local_dir: &Path, roaming_dir: &Path, delete_all: bool) -> 
                 && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
             {
                 record(fs::remove_file(name).map_err(Into::into));
+            }
+        }
+        if dir == local_dir
+            && let Ok(entries) = fs::read_dir(dir)
+        {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if let Some(s) = name.to_str()
+                    && ((s.starts_with("share-creds.dpapi.") && s.ends_with(".tmp"))
+                        || (s.starts_with("share-state.json.") && s.ends_with(".part")))
+                {
+                    let p = entry.path();
+                    if let Ok(meta) = p.symlink_metadata()
+                        && meta.is_file()
+                        && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+                    {
+                        record(fs::remove_file(p).map_err(Into::into));
+                    }
+                }
             }
         }
         drop(guard);
@@ -523,14 +544,24 @@ fn uninstall_data_continues_past_locked_history_png() -> Result<()> {
     let trace = local_dir.join("trace.csv");
     let log = local_dir.join("screenz.log");
     let state = local_dir.join("screenz.state");
+    let share_creds = local_dir.join("share-creds.dpapi");
+    let share_creds_tmp = local_dir.join("share-creds.dpapi.1234.tmp");
+    let share_state = local_dir.join("share-state.json");
+    let share_state_part = local_dir.join("share-state.json.1234.0.part");
+    let share_meta = history_dir.join("screenz-000000000000000002-100x80.png.share");
     fs::write(&locked_hist, b"locked-png")?;
     fs::write(&unlocked_hist, b"unlocked-png")?;
+    fs::write(&share_meta, br#"{"id":"abc"}"#)?;
     fs::write(&agent_png, b"agent-png")?;
     fs::write(&agent_json, b"{}")?;
     fs::write(&cfg, b"history=on\n")?;
     fs::write(&trace, b"trace\n")?;
     fs::write(&log, b"log\n")?;
     fs::write(&state, b"state\n")?;
+    fs::write(&share_creds, b"dpapi-blob")?;
+    fs::write(&share_creds_tmp, b"dpapi-tmp")?;
+    fs::write(&share_state, br#"{"shares":[]}"#)?;
+    fs::write(&share_state_part, br#"{"shares":[]}"#)?;
 
     let lock = fs::OpenOptions::new()
         .read(true)
@@ -544,6 +575,10 @@ fn uninstall_data_continues_past_locked_history_png() -> Result<()> {
         "unlocked history captures must still be removed"
     );
     assert!(
+        !share_meta.exists(),
+        "history share metadata must still be removed"
+    );
+    assert!(
         !agent_dir.exists(),
         "agent folder must still be removed despite history error"
     );
@@ -551,6 +586,22 @@ fn uninstall_data_continues_past_locked_history_png() -> Result<()> {
     assert!(!trace.exists(), "trace.csv must still be removed");
     assert!(!log.exists(), "screenz.log must still be removed");
     assert!(!state.exists(), "screenz.state must still be removed");
+    assert!(
+        !share_creds.exists(),
+        "share-creds.dpapi must still be removed"
+    );
+    assert!(
+        !share_creds_tmp.exists(),
+        "share-creds.dpapi temp file must still be removed"
+    );
+    assert!(
+        !share_state.exists(),
+        "share-state.json must still be removed"
+    );
+    assert!(
+        !share_state_part.exists(),
+        "share-state.json part file must still be removed"
+    );
     drop(lock);
     Ok(())
 }

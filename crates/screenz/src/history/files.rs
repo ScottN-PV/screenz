@@ -64,12 +64,21 @@ impl Key {
     pub fn marks(self) -> String {
         format!("{}.marks", self.name(false))
     }
+    pub fn share(self) -> String {
+        format!("{}.share", self.name(false))
+    }
     fn part(name: &str) -> Option<(Self, usize)> {
         if let Some(raw) = name.strip_suffix(".marks") {
             let (key, false) = Self::parse(raw)? else {
                 return None;
             };
             return Some((key, 2));
+        }
+        if let Some(raw) = name.strip_suffix(".share") {
+            let (key, false) = Self::parse(raw)? else {
+                return None;
+            };
+            return Some((key, 3));
         }
         Self::parse(name).map(|(key, thumb)| (key, usize::from(thumb)))
     }
@@ -162,6 +171,7 @@ pub struct SessionImage {
     pub png: std::sync::Arc<Vec<u8>>,
     marks: Option<Vec<u8>>,
     thumb: Option<Vec<u8>>,
+    share: Option<Vec<u8>>,
 }
 impl SessionImage {
     pub fn new(png: Vec<u8>) -> Self {
@@ -232,9 +242,9 @@ impl Folder {
         Ok(())
     }
 
-    fn index(&self) -> Result<BTreeMap<Key, [Option<u64>; 3]>> {
+    fn index(&self) -> Result<BTreeMap<Key, [Option<u64>; 4]>> {
         self.ensure_dir()?;
-        let mut files = BTreeMap::<Key, [Option<u64>; 3]>::new();
+        let mut files = BTreeMap::<Key, [Option<u64>; 4]>::new();
         for item in fs::read_dir(&self.path)? {
             let item = item?;
             if let Some((key, part)) = item.file_name().to_str().and_then(Key::part) {
@@ -306,6 +316,28 @@ impl Folder {
     }
     pub fn marks_path(&self, key: Key) -> PathBuf {
         self.path.join(key.marks())
+    }
+    pub fn share_path(&self, key: Key) -> PathBuf {
+        self.path.join(key.share())
+    }
+    pub fn read_share(&self, key: Key) -> Result<Vec<u8>> {
+        if let Some(entry) = self.session.lock().unwrap().get(&key) {
+            return entry
+                .share
+                .clone()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound).into());
+        }
+        self.read_file(&self.share_path(key), 64 << 10)
+    }
+    pub fn write_share(&self, key: Key, bytes: &[u8]) -> Result<()> {
+        if let Some(entry) = self.session.lock().unwrap().get_mut(&key) {
+            entry.share = Some(bytes.to_vec());
+            return Ok(());
+        }
+        self.ensure_dir()?;
+        let dest = self.share_path(key);
+        drop(atomic_write(&self.part(key.share()), &dest, bytes, true)?);
+        Ok(())
     }
     pub fn read_marks(&self, key: Key) -> Result<Option<Vec<u8>>> {
         if let Some(entry) = self.session.lock().unwrap().get(&key) {
@@ -577,6 +609,9 @@ impl Folder {
     pub fn delete_marks(&self, key: Key) -> Result<File> {
         self.checked_delete(self.marks_path(key), key)
     }
+    pub fn delete_share(&self, key: Key) -> Result<File> {
+        self.checked_delete(self.share_path(key), key)
+    }
     fn checked_delete(&self, path: PathBuf, key: Key) -> Result<File> {
         if Key::parse(&key.name(false)) != Some((key, false)) {
             return Err("invalid history key".into());
@@ -684,9 +719,9 @@ impl Folder {
     pub fn forecast(&self, limits: Limits) -> Result<(Limits, Vec<Key>)> {
         let mut total = Limits { items: 0, bytes: 0 };
         let mut remove = Vec::new();
-        for (key, [full, thumb, marks]) in self.index()?.into_iter().rev() {
+        for (key, [full, thumb, marks, share]) in self.index()?.into_iter().rev() {
             total.items += u64::from(full.is_some());
-            for n in [full, thumb, marks].into_iter().flatten() {
+            for n in [full, thumb, marks, share].into_iter().flatten() {
                 total.bytes = total.bytes.saturating_add(n)
             }
             if full.is_some() && (total.items > limits.items || total.bytes > limits.bytes) {
@@ -706,6 +741,16 @@ impl Folder {
     ) -> Result<()> {
         self.retain_approved(limits, pinned, saved, None)
     }
+    pub fn purge_on_uninstall(&self, pinned: &Mutex<Option<Key>>) -> Result<()> {
+        self.retain_approved_with_ledger(
+            Limits { items: 0, bytes: 0 },
+            pinned,
+            None,
+            None,
+            None,
+            false,
+        )
+    }
     pub(super) fn retain_approved(
         &self,
         limits: Limits,
@@ -713,16 +758,29 @@ impl Folder {
         saved: Option<Key>,
         approved: Option<&[Key]>,
     ) -> Result<()> {
+        let ledger = self.path.parent().map(|p| p.join(crate::share::STATE_FILE));
+        self.retain_approved_with_ledger(limits, pinned, saved, approved, ledger.as_deref(), true)
+    }
+    pub(crate) fn retain_approved_with_ledger(
+        &self,
+        limits: Limits,
+        pinned: &Mutex<Option<Key>>,
+        saved: Option<Key>,
+        approved: Option<&[Key]>,
+        ledger: Option<&Path>,
+        preserve_active_shares: bool,
+    ) -> Result<()> {
         let (mut count, mut size) = (0u64, 0u64);
         let mut failed = false;
-        for (key, [full, thumb, marks]) in self.index()?.into_iter().rev() {
+        for (key, [full, thumb, marks, share]) in self.index()?.into_iter().rev() {
             if full.is_some() {
                 count += 1;
             }
             size = size
                 .saturating_add(full.unwrap_or(0))
                 .saturating_add(thumb.unwrap_or(0))
-                .saturating_add(marks.unwrap_or(0));
+                .saturating_add(marks.unwrap_or(0))
+                .saturating_add(share.unwrap_or(0));
             if saved == Some(key)
                 || count <= limits.items && size <= limits.bytes
                 || approved.is_some_and(|keys| {
@@ -739,6 +797,28 @@ impl Folder {
                 let image = full.map(|_| self.deletable(key, false)).transpose()?;
                 let preview = thumb.map(|_| self.deletable(key, true)).transpose()?;
                 let edits = marks.map(|_| self.delete_marks(key)).transpose()?;
+                // Preserve any active share handle in durable share-state.json before
+                // removing the local .share companion during History retention.
+                let mut preserve_share_file = false;
+                if preserve_active_shares
+                    && share.is_some()
+                    && let Ok(bytes) = self.read_share(key)
+                    && let Ok(rec) = crate::share::ShareRecord::from_json_bytes(&bytes)
+                    && !rec.deleted
+                {
+                    let saved_to_ledger =
+                        ledger.is_some_and(|p| crate::share::record_ledger_at(p, &rec).is_ok());
+                    if !saved_to_ledger {
+                        crate::log::recovered(
+                            "retention could not preserve active share handle in share-state.json"
+                                .into(),
+                        );
+                        preserve_share_file = true;
+                    }
+                }
+                let share_meta = (share.is_some() && !preserve_share_file)
+                    .then(|| self.delete_share(key))
+                    .transpose()?;
                 let pin = pinned.lock().unwrap_or_else(|e| e.into_inner());
                 if *pin == Some(key) {
                     return Ok(());
@@ -751,6 +831,12 @@ impl Folder {
                 }
                 if let Some(edits) = &edits {
                     Self::remove(edits)?;
+                }
+                if let Some(share_meta) = &share_meta {
+                    Self::remove(share_meta)?;
+                }
+                if preserve_share_file {
+                    return Err("active share handle could not be preserved".into());
                 }
                 Ok(())
             };

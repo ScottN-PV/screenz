@@ -30,6 +30,11 @@ pub(super) fn model(page: usize) -> Model {
         icons: [false, false, true],
         notice: String::new(),
         editing: None,
+        share_cred_hint: None,
+        share_cred_loaded: true,
+        share_draft_ak: String::new(),
+        share_draft_sk: crate::share::crypto::SecretString::default(),
+        share_test_note: Arc::new(std::sync::Mutex::new(String::new())),
     }
 }
 #[test]
@@ -82,7 +87,7 @@ fn controls_fit_at_all_scales() -> Result<()> {
                     }
                     assert_eq!(
                         p.items.iter().any(|v| v.action == Repair),
-                        damaged && page == 4
+                        damaged && page == PAGE_HISTORY
                     );
                 }
             }
@@ -102,6 +107,7 @@ fn render_settings_pages() -> Result<()> {
             "widget",
             "sound",
             "history",
+            "sharing",
             "updates",
             "help",
             "about",
@@ -109,10 +115,10 @@ fn render_settings_pages() -> Result<()> {
         .iter()
         .enumerate()
         {
-            if dpi == 192 && !matches!(i, 6 | 7) {
+            if dpi == 192 && !matches!(i, PAGE_HELP | PAGE_ABOUT) {
                 continue;
             }
-            let _status = if i == 5 {
+            let _status = if i == PAGE_UPDATES {
                 crate::update::set_status_for_test(crate::update::Status {
                     version: "0.12.0".into(),
                     notes: "Welcome page and Help for new users. Screenz now works on rotated screens. Small corrections.".into(),

@@ -31,8 +31,8 @@ pub fn draw(p: &mut Page) {
         None,
     );
     p.row(
-        "Updates",
-        "Screenz checks GitHub for signed releases and shows a dot when one is ready.\nClick Update on the widget or in Settings > Updates to install.",
+        "Sharing & updates",
+        "Captures stay on your computer unless you share them (optional S3 / R2 in Settings > Sharing).\nSigned updates from GitHub show an amber dot; click Update to install.",
         62,
         None,
     );

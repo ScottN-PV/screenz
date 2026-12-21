@@ -2,7 +2,7 @@
 param([Parameter(Mandatory)][string]$Binary)
 $ErrorActionPreference='Stop'
 $allowed=@(
-    'advapi32.dll','bcrypt.dll','bcryptprimitives.dll','combase.dll','comdlg32.dll',
+    'advapi32.dll','bcrypt.dll','bcryptprimitives.dll','combase.dll','comdlg32.dll','crypt32.dll',
     'd3d11.dll','d3dcompiler_47.dll','dcomp.dll','dwmapi.dll','dxgi.dll',
     'gdi32.dll','kernel32.dll','msimg32.dll','ntdll.dll','ole32.dll',
     'oleaut32.dll','propsys.dll','shell32.dll','user32.dll','windowscodecs.dll',

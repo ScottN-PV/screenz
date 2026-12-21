@@ -91,7 +91,10 @@ fn request(title: PCWSTR, code: usize) -> Result<()> {
 pub const SETTINGS: u32 = WM_APP + 101;
 pub const APPLY: u32 = WM_APP + 102;
 pub const WELCOME: u32 = WM_APP + 103;
+pub const SHARE_NOTICE: u32 = WM_APP + 104;
+pub const SHARE_CONFIRM: u32 = WM_APP + 105;
 const COMMANDS: [Command; 3] = [Command::Region, Command::Scroll, Command::History];
+const SHARE_HOTKEY_ID: i32 = 38;
 const ESC: i32 = 2;
 const MOD_MASK: u32 = MOD_ALT.0 | MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_WIN.0;
 
@@ -401,6 +404,7 @@ enum Face {
     StartupNotice(Startup),
     FileFailed,
     UpdateNotice,
+    ShareNotice,
     ReviewLimits,
     HistoryFailed,
     Interrupted(crate::history::SaveState),
@@ -705,6 +709,8 @@ pub enum Event {
     Settings,
     Welcome,
     Apply,
+    ShareNotice,
+    ShareConfirm,
     SignOutCancelled,
     TrayMenu(Point),
     Locate,
@@ -724,6 +730,7 @@ pub enum Event {
     Drag(Point),
     EndDrag(Option<Point>),
     Trigger(i64),
+    TriggerShare(i64),
     Scroll(i64),
     Cancel,
     Quit,
@@ -1079,6 +1086,7 @@ impl OpenCache {
 
 struct State {
     ids: Cell<[i32; 3]>,
+    share_id: Cell<i32>,
     click: Cell<usize>,
     taskbar: Cell<u32>,
     tray_dirty: Cell<bool>,
@@ -1407,6 +1415,7 @@ impl Tab {
             }
         }
         self.state.ids.set(next);
+        self.sync_share_hotkey(&c);
         self.state.click.set(c.tray_click);
         self.escape_mods = escapes(&c);
         if c.tray != self.config.tray {
@@ -1443,6 +1452,7 @@ impl Tab {
         let animations = animations_enabled();
         let state = Box::new(State {
             ids: Cell::default(),
+            share_id: Cell::new(0),
             click: Cell::new(config.tray_click),
             taskbar: Default::default(),
             tray_dirty: Default::default(),
@@ -1526,8 +1536,31 @@ impl Tab {
                         ));
                     }
                 }
+                tab.sync_share_hotkey(&tab.config);
             }
             Ok(tab)
+        }
+    }
+    fn sync_share_hotkey(&self, c: &Config) {
+        let old = self.state.share_id.replace(0);
+        if old != 0 {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.hwnd), old);
+            }
+        }
+        if c.hotkeys
+            && c.share.enabled
+            && !c.share.capture_share_key.is_empty()
+            && let Some((mods, vk)) = shortcut(&c.share.capture_share_key)
+        {
+            let ok = unsafe { RegisterHotKey(Some(self.hwnd), SHARE_HOTKEY_ID, mods, vk).is_ok() };
+            if ok {
+                self.state.share_id.set(SHARE_HOTKEY_ID);
+            }
+            crate::log::record(format!(
+                "share_hotkey={} registered={ok}",
+                c.share.capture_share_key
+            ));
         }
     }
     pub fn register_escape(&self) -> EscapeGuard {
@@ -1748,6 +1781,15 @@ impl Tab {
         }
         Ok(())
     }
+    pub fn share_notice(&mut self, text: &str) -> Result<()> {
+        if self.config.widget && !self.dragging() && !self.screens.is_empty() {
+            self.expires = Some(Instant::now() + Duration::from_secs(4));
+            self.render(Face::ShareNotice, None)?;
+        } else if self.config.tray {
+            tray::notify(self.hwnd, text);
+        }
+        Ok(())
+    }
     pub fn review_limits(&mut self) -> Result<()> {
         self.expires = Some(Instant::now() + Duration::from_secs(7));
         self.render(Face::ReviewLimits, None)
@@ -1806,6 +1848,7 @@ impl Tab {
                 face,
                 Face::Locate
                     | Face::UpdateNotice
+                    | Face::ShareNotice
                     | Face::ReviewLimits
                     | Face::FileFailed
                     | Face::HistoryFailed
@@ -2289,6 +2332,10 @@ impl Drop for Tab {
                     let _ = UnregisterHotKey(Some(self.hwnd), id);
                 }
             }
+            let share_id = self.state.share_id.get();
+            if share_id != 0 {
+                let _ = UnregisterHotKey(Some(self.hwnd), share_id);
+            }
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
         }
@@ -2310,6 +2357,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             SETTINGS => Some(Command::Settings.event(0)),
             APPLY => Some(Event::Apply),
             WELCOME => Some(Event::Welcome),
+            SHARE_NOTICE => Some(Event::ShareNotice),
+            SHARE_CONFIRM => Some(Event::ShareConfirm),
             WM_TIMER if wp.0 == crate::update::TIMER => {
                 s.update_timer.set(true);
                 return LRESULT(0);
@@ -2528,7 +2577,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     s.grip.route(hwnd, Event::EndDrag(None))
                 }
             }
-            WM_HOTKEY if (32..38).contains(&wp.0) => {
+            WM_HOTKEY if (32..=38).contains(&wp.0) => {
                 let recorder = crate::settings::RECORD.load(std::sync::atomic::Ordering::Acquire);
                 if recorder != 0 && unsafe { GetForegroundWindow() }.0 as isize == recorder {
                     unsafe {
@@ -2541,11 +2590,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     }
                     return LRESULT(0);
                 }
-                s.ids
-                    .get()
-                    .iter()
-                    .position(|&id| id == wp.0 as i32)
-                    .map(|i| COMMANDS[i].event(s.clock.now()))
+                if wp.0 == SHARE_HOTKEY_ID as usize && s.share_id.get() == SHARE_HOTKEY_ID {
+                    Some(Event::TriggerShare(s.clock.now()))
+                } else {
+                    s.ids
+                        .get()
+                        .iter()
+                        .position(|&id| id == wp.0 as i32)
+                        .map(|i| COMMANDS[i].event(s.clock.now()))
+                }
             }
             WM_HOTKEY if (ESC as usize..=ESC as usize + MOD_MASK as usize).contains(&wp.0) => {
                 Some(Event::Cancel)
@@ -2611,7 +2664,9 @@ fn label_width(face: Face, dpi: u32) -> i32 {
             Face::Menu(_) => 196,
             Face::StartupNotice(_) => 288,
             Face::FileFailed | Face::HistoryFailed => 192,
-            Face::UpdateNotice | Face::ReviewLimits | Face::Interrupted(_) => 315,
+            Face::UpdateNotice | Face::ShareNotice | Face::ReviewLimits | Face::Interrupted(_) => {
+                315
+            }
             _ => 156,
         },
         dpi,
@@ -2738,8 +2793,10 @@ fn paint_bitmap(view: View, present: impl FnOnce(HDC, SIZE, &[u8]) -> Result<()>
                 };
                 use crate::history::SaveState;
                 let status = crate::update::status();
+                let share_msg = crate::share::notice_text();
                 let text = match view.face {
                     Face::UpdateNotice => status.notice.as_str(),
+                    Face::ShareNotice => share_msg.as_str(),
                     Face::Locate => "Screenz is here",
                     Face::StartupNotice(Startup::Disabled) => "Enable Screenz in Task Manager",
                     Face::StartupNotice(_) => "Cannot change Windows startup",

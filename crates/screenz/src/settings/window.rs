@@ -613,6 +613,131 @@ impl Host {
                 }
                 Ok(())
             }
+            ShareTest => {
+                let (cfg, note_slot, hwnd_raw) = {
+                    let mut win = self.state.borrow_mut();
+                    win.cancel();
+                    if let Ok(mut n) = win.model.share_test_note.lock() {
+                        *n = "Testing connection…".to_owned();
+                    }
+                    (
+                        win.model.data.c.share.clone(),
+                        win.model.share_test_note.clone(),
+                        self.h.0 as isize,
+                    )
+                };
+                #[cfg(not(test))]
+                {
+                    let _ = std::thread::Builder::new()
+                        .name("Screenz share test".into())
+                        .spawn(move || {
+                            let msg = match crate::share::worker::client_test_connection(&cfg) {
+                                Ok(res) => match res.warning {
+                                    Some(w) => format!("{} {w}", res.message),
+                                    None => res.message,
+                                },
+                                Err(e) => format!("Test failed: {e}"),
+                            };
+                            if let Ok(mut n) = note_slot.lock() {
+                                *n = msg;
+                            }
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(hwnd_raw as _)),
+                                    crate::update::REDRAW,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        });
+                }
+                #[cfg(test)]
+                {
+                    let _ = (cfg, note_slot, hwnd_raw);
+                }
+                Ok(())
+            }
+            ShareSaveKeys => {
+                let (ak, sk, has_saved) = {
+                    let mut win = self.state.borrow_mut();
+                    win.cancel();
+                    let ak = std::mem::take(&mut win.model.share_draft_ak);
+                    let sk = std::mem::take(&mut win.model.share_draft_sk);
+                    let has_saved = win.model.share_cred_hint.is_some();
+                    (ak, sk, has_saved)
+                };
+                if ak.trim().is_empty() && sk.is_empty() && has_saved {
+                    let confirmed = {
+                        let _guard = DialogGuard::enter(&self.in_dialog);
+                        confirm_clear_keys(self.h)
+                    };
+                    if !confirmed {
+                        return Ok(());
+                    }
+                    #[cfg(not(test))]
+                    crate::share::worker::client_clear_creds()?;
+                    let mut win = self.state.borrow_mut();
+                    win.model.share_cred_hint = None;
+                    win.model.notice = "Saved access keys cleared.".into();
+                } else {
+                    if ak.trim().is_empty() || sk.is_empty() {
+                        let mut win = self.state.borrow_mut();
+                        win.model.share_draft_ak = ak;
+                        win.model.share_draft_sk = sk;
+                        return Err("Enter both Access Key ID and Secret Key first.".into());
+                    }
+                    #[cfg(not(test))]
+                    let hint = crate::share::worker::client_save_creds(ak.trim(), sk.as_str())?;
+                    #[cfg(test)]
+                    let hint = crate::share::s3::Credentials {
+                        access_key_id: ak.trim().to_owned(),
+                        secret_access_key: sk.clone(),
+                    }
+                    .hint();
+                    drop(sk);
+                    let mut win = self.state.borrow_mut();
+                    win.model.share_cred_hint = Some(hint);
+                    win.model.share_cred_loaded = true;
+                    win.model.notice = "Access keys encrypted and saved via Windows DPAPI.".into();
+                }
+                Ok(())
+            }
+            ShareCaptureAuto => {
+                let mut c = {
+                    let mut win = self.state.borrow_mut();
+                    win.cancel();
+                    win.model.data.c.clone()
+                };
+                if c.share.capture_and_share {
+                    c.share.capture_and_share = false;
+                    return self.apply(c, false, false);
+                }
+                if c.share.endpoint.trim().is_empty() || c.share.bucket.trim().is_empty() {
+                    return Err(
+                        "Set Endpoint URL and Bucket before enabling Capture and share.".into(),
+                    );
+                }
+                if !c.share.is_auto_share_confirmed() {
+                    let ok = {
+                        let _guard = DialogGuard::enter(&self.in_dialog);
+                        crate::share::confirm_auto_share(self.h, &c.share)
+                    };
+                    if !ok {
+                        return Ok(());
+                    }
+                    c.share.mark_auto_share_confirmed();
+                }
+                c.share.capture_and_share = true;
+                self.apply(c, false, false)
+            }
+            ShareRecordKey => {
+                let mut win = self.state.borrow_mut();
+                win.cancel();
+                win.model.editing = Some((id, "Press keys…".into()));
+                win.model.notice = "Esc cancels. Backspace clears.".into();
+                super::RECORD.store(win.h.0 as isize, Ordering::Release);
+                Ok(())
+            }
             Record(i) => {
                 let (has_conflict, c) = {
                     let mut win = self.state.borrow_mut();
@@ -645,6 +770,23 @@ impl Host {
                 Ok(())
             }
         }
+    }
+
+    fn handle_char(&self, ch: char) -> bool {
+        let mut win = self.state.borrow_mut();
+        let Some((act, text)) = &mut win.model.editing else {
+            return false;
+        };
+        if !is_text_edit_action(*act) {
+            return false;
+        }
+        if ch.is_control() {
+            return false;
+        }
+        if text.len() < 256 {
+            text.push(ch);
+        }
+        true
     }
 
     fn handle_key(&self, code: u16, mods: [bool; 4]) -> Result<bool> {
@@ -1208,7 +1350,9 @@ impl Window {
             .copied())
     }
     fn cancel(&mut self) {
-        self.model.editing = None;
+        if let Some((_, mut text)) = self.model.editing.take() {
+            crate::share::crypto::zeroize_string(&mut text);
+        }
         self.model.notice.clear();
         super::RECORD.store(0, Ordering::Release);
     }
@@ -1228,6 +1372,14 @@ impl Window {
             Nav(i) => {
                 self.model.page = i;
                 self.model.status = startup::current();
+                if i == PAGE_SHARING && !self.model.share_cred_loaded {
+                    self.model.share_cred_loaded = true;
+                    #[cfg(not(test))]
+                    {
+                        self.model.share_cred_hint =
+                            crate::share::worker::client_has_creds().ok().flatten();
+                    }
+                }
                 return sub(c, false, false, None);
             }
             Widget => c.widget = !c.widget,
@@ -1284,6 +1436,36 @@ impl Window {
                 c.limits = history::current(&c, self.model.data.shared.limit_review());
                 c.history = !c.history
             }
+            ShareEnable => c.share.enabled = !c.share.enabled,
+            SharePathStyle => c.share.path_style = !c.share.path_style,
+            ShareViewerHtml => c.share.viewer_html = !c.share.viewer_html,
+            ShareFooter => c.share.footer = !c.share.footer,
+            ShareEndpoint | ShareRegion | ShareBucket | SharePrefix | SharePublicUrl
+            | ShareAccessKey | ShareSecretKey => {
+                let current = match id {
+                    ShareEndpoint => c.share.endpoint.clone(),
+                    ShareRegion => c.share.region.clone(),
+                    ShareBucket => c.share.bucket.clone(),
+                    SharePrefix => c.share.prefix.clone(),
+                    SharePublicUrl => c.share.public_url.clone(),
+                    ShareAccessKey => self.model.share_draft_ak.clone(),
+                    ShareSecretKey => String::new(),
+                    _ => String::new(),
+                };
+                self.model.editing = Some((id, current));
+                self.model.notice = match id {
+                    ShareEndpoint => "Enter HTTPS endpoint URL. Ctrl+V pastes. Enter applies.",
+                    ShareRegion => "Enter region (e.g. auto or us-east-1). Enter applies.",
+                    ShareBucket => "Enter bucket name. Enter applies. Esc cancels.",
+                    SharePrefix => "Enter optional key prefix. Enter applies. Esc cancels.",
+                    SharePublicUrl => "Enter optional HTTPS public base URL. Enter applies.",
+                    ShareAccessKey => "Enter Access Key ID, then click Save keys.",
+                    ShareSecretKey => "Enter Secret Access Key (hidden), then click Save keys.",
+                    _ => "Enter applies. Esc cancels.",
+                }
+                .into();
+                return Ok(None);
+            }
             Restore => return sub(Config::default(), true, false, None),
             Repair => {
                 c.history = true;
@@ -1293,7 +1475,8 @@ impl Window {
                 return sub(c, true, false, None);
             }
             Folder | Color(_) | Check | Install | OpenFolder | Logs | OpenLicense | SourceCode
-            | Licenses | CopyCliPath | ShowWelcome | Record(_) => {
+            | Licenses | CopyCliPath | ShowWelcome | Record(_) | ShareTest | ShareSaveKeys
+            | ShareCaptureAuto | ShareRecordKey => {
                 return Ok(None);
             }
         }
@@ -1310,7 +1493,7 @@ impl Window {
         }
         let mut c = self.model.data.c.clone();
         let mut preview = false;
-        if let Record(i) = *a {
+        if matches!(*a, Record(_) | ShareRecordKey) {
             let key = if k == VK_BACK {
                 String::new()
             } else {
@@ -1323,7 +1506,74 @@ impl Window {
                 }
                 s
             };
-            *[&mut c.hotkey, &mut c.scroll_key, &mut c.editor_key][i] = key;
+            match *a {
+                Record(i) => *[&mut c.hotkey, &mut c.scroll_key, &mut c.editor_key][i] = key,
+                ShareRecordKey => c.share.capture_share_key = key,
+                _ => {}
+            }
+        } else if is_text_edit_action(*a) {
+            if k == VK_RETURN {
+                let value = text.trim().to_owned();
+                let act = *a;
+                match act {
+                    ShareEndpoint => {
+                        if !value.is_empty() {
+                            crate::share::s3::ParsedUrl::parse(&value, "Endpoint URL")?;
+                        }
+                        c.share.endpoint = value;
+                    }
+                    ShareRegion => {
+                        c.share.region = crate::share::s3::validate_region(&value)?;
+                    }
+                    ShareBucket => {
+                        if !value.is_empty() {
+                            crate::share::s3::validate_bucket(&value)?;
+                        }
+                        c.share.bucket = value;
+                    }
+                    SharePrefix => {
+                        c.share.prefix = crate::share::s3::normalize_prefix(&value)?;
+                    }
+                    SharePublicUrl => {
+                        if !value.is_empty() {
+                            crate::share::s3::ParsedUrl::parse(&value, "Public base URL")?;
+                        }
+                        c.share.public_url = value;
+                    }
+                    ShareAccessKey => {
+                        self.model.share_draft_ak = value;
+                        self.cancel();
+                        self.model.notice =
+                            "Access Key ID staged. Enter Secret Key and click Save keys.".into();
+                        return Ok(KeyOutcome::Handled);
+                    }
+                    ShareSecretKey => {
+                        self.model.share_draft_sk = crate::share::crypto::SecretString::new(value);
+                        self.cancel();
+                        self.model.notice = "Secret Key staged. Click Save keys to encrypt.".into();
+                        return Ok(KeyOutcome::Handled);
+                    }
+                    _ => {}
+                }
+            } else if k == VK_BACK {
+                text.pop();
+                return Ok(KeyOutcome::Handled);
+            } else if mods[0] && k == VK_V {
+                #[cfg(not(test))]
+                if let Some(mut pasted) = read_clipboard_text(self.h) {
+                    let mut clean: String = pasted
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(256usize.saturating_sub(text.len()))
+                        .collect();
+                    text.push_str(&clean);
+                    crate::share::crypto::zeroize_string(&mut clean);
+                    crate::share::crypto::zeroize_string(&mut pasted);
+                }
+                return Ok(KeyOutcome::Handled);
+            } else {
+                return Ok(KeyOutcome::Unhandled);
+            }
         } else if k == VK_RETURN {
             if matches!(a, Limit(_)) {
                 c.limits = history::current(&c, self.model.data.shared.limit_review());
@@ -1412,6 +1662,11 @@ fn create(data: Snapshot, tab: isize, tx: Latest, status: Status) -> Result<Box<
                 },
                 notice: String::new(),
                 editing: None,
+                share_cred_hint: None,
+                share_cred_loaded: cfg!(test),
+                share_draft_ak: String::new(),
+                share_draft_sk: crate::share::crypto::SecretString::default(),
+                share_test_note: Arc::new(std::sync::Mutex::new(String::new())),
             },
         };
         let host = Box::new(Host {
@@ -1440,6 +1695,70 @@ fn create(data: Snapshot, tab: isize, tx: Latest, status: Status) -> Result<Box<
         let initial_dpi = GetDpiForWindow(h).max(96);
         host.apply_fit_and_draw(initial_dpi, None, true);
         Ok(host)
+    }
+}
+
+fn confirm_clear_keys(owner: HWND) -> bool {
+    #[cfg(test)]
+    {
+        let _ = owner;
+        true
+    }
+    #[cfg(not(test))]
+    {
+        let res = unsafe {
+            MessageBoxW(
+                Some(owner),
+                w!("Remove your saved S3 / R2 access keys from this computer?"),
+                crate::identity::TITLE,
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+            )
+        };
+        res == IDYES
+    }
+}
+
+fn is_text_edit_action(a: Action) -> bool {
+    matches!(
+        a,
+        ShareEndpoint
+            | ShareRegion
+            | ShareBucket
+            | SharePrefix
+            | SharePublicUrl
+            | ShareAccessKey
+            | ShareSecretKey
+    )
+}
+
+#[cfg(not(test))]
+fn read_clipboard_text(owner: HWND) -> Option<String> {
+    use windows::Win32::System::{
+        DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},
+        Memory::{GlobalLock, GlobalUnlock},
+    };
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(Some(owner)).is_err() {
+            return None;
+        }
+        let result = (|| {
+            let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let ptr = GlobalLock(HGLOBAL(handle.0)).cast::<u16>();
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < 1024 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let s = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(HGLOBAL(handle.0));
+            Some(s)
+        })();
+        let _ = CloseClipboard();
+        result
     }
 }
 
@@ -1505,9 +1824,23 @@ fn run_inner(
                     .position(|&c| c == GetFocus())
                     .unwrap_or(0)
             };
-            let recording = matches!(host.state.borrow().model.editing, Some((Record(_), _)));
+            let recording = matches!(
+                host.state.borrow().model.editing,
+                Some((Record(_) | ShareRecordKey, _))
+            );
             let mut redraw = true;
             let result = match msg.message {
+                WM_CHAR => {
+                    if let Some(ch) = char::from_u32(msg.wParam.0 as u32)
+                        && host.handle_char(ch)
+                    {
+                        Ok(())
+                    } else {
+                        redraw = false;
+                        let _ = DispatchMessageW(&msg);
+                        Ok(())
+                    }
+                }
                 WM_KEYUP if msg.wParam.0 == VK_SNAPSHOT.0 as usize && recording => host
                     .handle_key(
                         VK_SNAPSHOT.0,
@@ -1565,7 +1898,7 @@ fn run_inner(
                     let key_res = host.handle_key(code, mods);
                     match key_res {
                         Ok(false) if code == VK_ESCAPE.0 => break,
-                        Ok(false) if is_button_activation_key(&msg, code, mods) => {
+                        Ok(false) if !editing && is_button_activation_key(&msg, code, mods) => {
                             if msg.lParam.0 & (1 << 30) != 0 {
                                 continue;
                             }
@@ -1944,7 +2277,30 @@ fn settings_dpi_change_in_modal_loop_keeps_client_surface_and_buttons_aligned() 
 
 #[test]
 fn about_licenses_control_and_file_check() -> Result<()> {
-    let about = super::samples::model(7).page();
+    let about = super::samples::model(PAGE_ABOUT).page();
+    let sharing = super::samples::model(PAGE_SHARING).page();
+    for expected in [
+        ShareEnable,
+        ShareTest,
+        ShareEndpoint,
+        ShareRegion,
+        ShareBucket,
+        SharePrefix,
+        SharePathStyle,
+        SharePublicUrl,
+        ShareAccessKey,
+        ShareSecretKey,
+        ShareSaveKeys,
+        ShareViewerHtml,
+        ShareFooter,
+        ShareCaptureAuto,
+        ShareRecordKey,
+    ] {
+        assert!(
+            sharing.items.iter().any(|i| i.action == expected),
+            "Sharing page missing control {expected:?}"
+        );
+    }
     let welcome = about
         .items
         .iter()

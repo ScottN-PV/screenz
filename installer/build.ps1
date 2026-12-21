@@ -57,6 +57,9 @@ function Invoke-AzureSign([string]$filePath, [string]$signTool, [string]$dlib, [
     if ($sig.Status -ne 'Valid') {
         throw "Authenticode signature verification failed for $filePath (status: $($sig.Status))"
     }
+    if ($null -eq $sig.TimeStamperCertificate) {
+        throw "Authenticode RFC 3161 timestamp missing for $filePath"
+    }
 }
 
 $resolvedSigningMetadata = $null
@@ -181,6 +184,9 @@ try {
         $sig = Get-AuthenticodeSignature -LiteralPath $setup.FullName
         if ($sig.Status -ne 'Valid') {
             throw "Authenticode signature verification failed for $($setup.FullName) (status: $($sig.Status))"
+        }
+        if ($null -eq $sig.TimeStamperCertificate) {
+            throw "Authenticode RFC 3161 timestamp missing for $($setup.FullName)"
         }
     }
 

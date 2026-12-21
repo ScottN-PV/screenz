@@ -103,6 +103,8 @@ pub enum Action {
     Actual,
     Prev,
     Next,
+    Share,
+    DeleteShare,
 }
 impl Action {
     pub fn button_label(self) -> &'static str {
@@ -113,6 +115,8 @@ impl Action {
             Self::Delete => "Delete",
             Self::Fit => "Fit",
             Self::Actual => "100%",
+            Self::Share => "Share",
+            Self::DeleteShare => "Delete link",
             Self::Install | Self::Settings | Self::Reset | Self::Back | Self::Prev | Self::Next => {
                 ""
             }
@@ -133,6 +137,8 @@ impl Action {
             Self::Settings => "Settings",
             Self::Install => "Install update",
             Self::Reset => "Remove all edits",
+            Self::Share => "Share",
+            Self::DeleteShare => "Delete shared link",
         }
     }
 }
@@ -253,7 +259,16 @@ impl Grid {
     pub fn gear(&self) -> Area {
         Area::new(self.dp(226), self.dp(18), self.dp(36), self.dp(36))
     }
+    #[cfg(test)]
     pub fn buttons(&self, single: bool) -> Vec<(Action, Area)> {
+        self.buttons_with_share(single, false, false)
+    }
+    pub fn buttons_with_share(
+        &self,
+        single: bool,
+        share_enabled: bool,
+        has_active_share: bool,
+    ) -> Vec<(Action, Area)> {
         use Action::*;
         let d = |n| self.dp(n);
         let end = self.viewport.w - d(24);
@@ -288,6 +303,15 @@ impl Grid {
                 (Actual, Area::new(x + d(4), y, d(64), d(36))),
                 (Next, Area::new(x + d(92), y, d(40), d(36))),
             ]);
+            let right_limit = x + d(140);
+            if has_active_share && end - d(108) >= right_limit {
+                buttons.push((DeleteShare, Area::new(end - d(108), y, d(108), d(36))));
+                if share_enabled && end - d(196) >= right_limit {
+                    buttons.push((Share, Area::new(end - d(196), y, d(80), d(36))));
+                }
+            } else if share_enabled && end - d(88) >= right_limit {
+                buttons.push((Share, Area::new(end - d(88), y, d(88), d(36))));
+            }
         }
         buttons
     }

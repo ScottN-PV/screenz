@@ -20,6 +20,7 @@ mod safety;
 mod scroll;
 mod settings;
 mod shapes;
+mod share;
 mod shell;
 mod sound;
 mod startup;
@@ -88,6 +89,9 @@ fn main() -> Result<()> {
     let mode = args.next();
     if mode.as_deref() == Some("--update-check") && args.next().is_none() {
         return update::check();
+    }
+    if mode.as_deref() == Some("--share-worker") && args.next().is_none() {
+        return share::run_worker();
     }
     if mode.as_deref() == Some("--update-apply") {
         let version = args.next().ok_or("missing version")?;
@@ -349,7 +353,7 @@ fn capture_shortcut_expires_without_polling() {
 struct Rearm {
     done: Option<(i64, u32)>,
     until: Option<Instant>,
-    trigger: Option<(i64, bool)>,
+    trigger: Option<(i64, bool, bool)>,
 }
 impl Rearm {
     fn done(&mut self, clock: QpcClock) {
@@ -365,15 +369,15 @@ impl Rearm {
         self.until = Some(Instant::now() + CAPTURE_WAIT);
         self.trigger = None;
     }
-    fn request(&mut self, now: Instant, time: i64, scroll: bool) -> bool {
+    fn request(&mut self, now: Instant, time: i64, scroll: bool, share: bool) -> bool {
         if self.until.is_some_and(|t| now < t) {
-            self.trigger = Some((time, scroll));
+            self.trigger = Some((time, scroll, share));
             true
         } else {
             false
         }
     }
-    fn take(&mut self, now: Instant) -> Option<(i64, bool)> {
+    fn take(&mut self, now: Instant) -> Option<(i64, bool, bool)> {
         self.until
             .take()
             .filter(|&end| now < end)
@@ -401,13 +405,16 @@ fn done_filters_queued_double_click_even_after_rebuild() {
 #[test]
 fn rearm_delivers_one_recent_trigger_only() {
     let mut r = Rearm::default();
-    assert!(!r.request(Instant::now(), 0, false));
+    assert!(!r.request(Instant::now(), 0, false, false));
     r.begin();
-    assert!(r.request(Instant::now(), 1, true));
-    assert_eq!(r.take(Instant::now()), Some((1, true)));
+    assert!(r.request(Instant::now(), 1, true, false));
+    assert_eq!(r.take(Instant::now()), Some((1, true, false)));
     assert!(r.take(Instant::now()).is_none());
     r.begin();
-    r.request(Instant::now(), 2, false);
+    assert!(r.request(Instant::now(), 2, false, true));
+    assert_eq!(r.take(Instant::now()), Some((2, false, true)));
+    r.begin();
+    r.request(Instant::now(), 3, false, false);
     assert!(r.take(Instant::now() + Duration::from_secs(3)).is_none());
 }
 struct App {
@@ -427,6 +434,7 @@ struct App {
     watchdog: Watchdog,
     sound: sound::Player,
     history: history::History,
+    share_next_capture: bool,
     quit: bool,
     epoch: u64,
     cross: HCURSOR,
@@ -526,10 +534,14 @@ impl App {
                 log::end(format_args!("WM_QUIT"));
             }),
             history: history::History::start(&config, smoke, maintenance),
-            tab: Tab::new(clock, config, smoke)?,
+            tab: {
+                share::set_active_config(config.share.clone());
+                Tab::new(clock, config, smoke)?
+            },
             overlays: Vec::new(),
             clock,
             watchdog: Watchdog::new()?,
+            share_next_capture: false,
             quit: false,
             epoch: 0,
             cross: unsafe { LoadCursorW(None, IDC_CROSS)? },
@@ -812,6 +824,26 @@ impl App {
                     self.apply_settings();
                     continue;
                 }
+                Event::ShareNotice => {
+                    let msg = share::notice_text();
+                    if !msg.is_empty() {
+                        self.tab.share_notice(&msg)?;
+                    }
+                    continue;
+                }
+                Event::ShareConfirm => {
+                    if let Some((ep, bucket)) = share::take_pending_confirm() {
+                        let mut next = self.tab.config.clone();
+                        if share::apply_confirmed_destination(&mut next.share, &ep, &bucket) {
+                            if let Err(e) = self.tab.apply(next, false) {
+                                log::recovered(format!("persist share confirmation: {e}"));
+                            } else {
+                                share::set_active_config(self.tab.config.share.clone());
+                            }
+                        }
+                    }
+                    continue;
+                }
                 Event::Locate if self.tab.inaccessible() => {
                     self.open_settings()?;
                     continue;
@@ -844,23 +876,32 @@ impl App {
                         self.engine.prewarm(&screen.name)?;
                     }
                 }
-                Some(Event::Trigger(time) | Event::Scroll(time))
+                Some(Event::Trigger(time) | Event::TriggerShare(time) | Event::Scroll(time))
                     if self.rearm.duplicate(self.clock, time) =>
                 {
                     continue;
                 }
                 Some(Event::Trigger(time)) if !self.overlays.is_empty() => {
+                    self.share_next_capture = false;
+                    return self.capture(time, false);
+                }
+                Some(Event::TriggerShare(time)) if !self.overlays.is_empty() => {
+                    self.share_next_capture = true;
                     return self.capture(time, false);
                 }
                 Some(Event::Scroll(time)) if !self.overlays.is_empty() => {
+                    self.share_next_capture = false;
                     return self.capture(time, true);
                 }
-                Some(event @ (Event::Scroll(time) | Event::Trigger(time)))
-                    if !self.rearm.request(
-                        Instant::now(),
-                        time,
-                        matches!(event, Event::Scroll(_)),
-                    ) =>
+                Some(
+                    event
+                    @ (Event::Scroll(time) | Event::Trigger(time) | Event::TriggerShare(time)),
+                ) if !self.rearm.request(
+                    Instant::now(),
+                    time,
+                    matches!(event, Event::Scroll(_)),
+                    matches!(event, Event::TriggerShare(_)),
+                ) =>
                 {
                     log::recovered("trigger while capture unavailable".into())
                 }
@@ -914,7 +955,8 @@ impl App {
         }
         if retry && self.overlays.is_empty() && self.engine.all_displays_ready() {
             self.prepare(true)?;
-            if let Some((time, scroll)) = self.rearm.take(Instant::now()) {
+            if let Some((time, scroll, share)) = self.rearm.take(Instant::now()) {
+                self.share_next_capture = share;
                 return self.capture(time, scroll);
             }
         }
@@ -970,8 +1012,11 @@ impl App {
             ..Trace::default()
         });
         let mut escape_guard = None;
-        let copy_path_after = !scrolling
-            && self.tab.config.after.copy_path
+        let wants_share = !scrolling
+            && self.tab.config.share.configured()
+            && (self.share_next_capture || self.tab.config.share.capture_and_share);
+        let defer_publish = !scrolling
+            && (self.tab.config.after.copy_path || wants_share)
             && self.tab.config.history
             && !self.tab.config.history_error;
         let outcome = self
@@ -984,7 +1029,7 @@ impl App {
                     trace.as_mut().unwrap(),
                     &mut escape_guard,
                     scrolling,
-                    copy_path_after,
+                    defer_publish,
                 )
             });
 
@@ -1000,7 +1045,7 @@ impl App {
         }
         self.watchdog.disarm();
         if !scrolling
-            && !copy_path_after
+            && !defer_publish
             && matches!(outcome, Ok(Some(_)))
             && let Some(t) = trace.take()
         {
@@ -1061,11 +1106,17 @@ impl App {
     ) -> Result<()> {
         let mut success = !scrolling && matches!(outcome, Ok(Some(_)));
         let mut publish_error = None;
+        let force_share = std::mem::take(&mut self.share_next_capture);
+        let auto_share = !scrolling
+            && self.tab.config.share.configured()
+            && (force_share || self.tab.config.share.capture_and_share);
+        let mut share_target: Option<(std::path::PathBuf, u32, u32)> = None;
         let outcome_err = match outcome {
             Ok(Some((overlay, rect, deferred))) => {
                 if !scrolling {
                     self.history.shared.cancel_copy();
                     if let Some((mut item, image)) = deferred {
+                        let (w, h) = (image.width(), image.height());
                         let path_rx = self.history.enqueue_with_path(image);
                         let res = self.watchdog.renew().and_then(|()| {
                             let saved = self.wait_history_path(path_rx, Duration::from_secs(2));
@@ -1073,7 +1124,12 @@ impl App {
                             if let Some(ref p) = saved
                                 && p.is_file()
                             {
-                                item = item.with_saved_path(p);
+                                if auto_share {
+                                    share_target = Some((p.clone(), w, h));
+                                }
+                                if self.tab.config.after.copy_path {
+                                    item = item.with_saved_path(p);
+                                }
                             }
                             publish(self, item)
                         });
@@ -1127,7 +1183,134 @@ impl App {
         if let Some(err) = publish_error {
             return Err(err);
         }
+        if auto_share && success {
+            if let Some((png_path, width, height)) = share_target {
+                self.start_auto_share(png_path, width, height, !force_share);
+            } else {
+                log::recovered(
+                    "capture-and-share skipped: history unavailable or save timed out".into(),
+                );
+                share::post_notice(self.tab.hwnd, "Capture saved locally · share skipped");
+            }
+        }
         Ok(())
+    }
+
+    fn start_auto_share(
+        &mut self,
+        png_path: std::path::PathBuf,
+        width: u32,
+        height: u32,
+        from_auto_mode: bool,
+    ) {
+        let mut cfg = self.tab.config.share.clone();
+        if !cfg.configured() {
+            return;
+        }
+        if from_auto_mode {
+            if !cfg.is_auto_share_confirmed() {
+                if !share::confirm_auto_share(self.tab.hwnd, &cfg) {
+                    let mut next = self.tab.config.clone();
+                    next.share.capture_and_share = false;
+                    let _ = self.tab.apply(next, false);
+                    share::set_active_config(self.tab.config.share.clone());
+                    share::post_notice(self.tab.hwnd, "Automatic capture sharing turned off");
+                    return;
+                }
+                cfg.mark_auto_share_confirmed();
+                let mut next = self.tab.config.clone();
+                next.share.mark_auto_share_confirmed();
+                let _ = self.tab.apply(next, false);
+                share::set_active_config(self.tab.config.share.clone());
+            }
+        } else if !cfg.is_confirmed() {
+            if !share::confirm_first_use(self.tab.hwnd, &cfg) {
+                return;
+            }
+            cfg.mark_confirmed();
+            let mut next = self.tab.config.clone();
+            next.share.mark_confirmed();
+            let _ = self.tab.apply(next, false);
+            share::set_active_config(self.tab.config.share.clone());
+        }
+        let expected_seq = clipboard::sequence_number();
+        let owner = self.tab.hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("Screenz capture share".into())
+            .spawn(move || {
+                let tab_hwnd = HWND(owner as _);
+                match share::worker::client_upload(&cfg, &png_path, width, height) {
+                    Ok(res) => {
+                        let record = share::ShareRecord {
+                            id: res.id,
+                            url: res.url.clone(),
+                            image_key: res.image_key,
+                            html_key: res.html_key,
+                            endpoint: cfg.endpoint.clone(),
+                            bucket: cfg.bucket.clone(),
+                            deleted: false,
+                        };
+                        let meta_name = format!(
+                            "{}.share",
+                            png_path.file_name().unwrap_or_default().to_string_lossy()
+                        );
+                        let meta_path = png_path.with_file_name(&meta_name);
+                        let tmp = png_path
+                            .with_file_name(format!("{meta_name}.{}.0.part", std::process::id()));
+                        let meta_res = history::files::atomic_write(
+                            &tmp,
+                            &meta_path,
+                            &record.to_json_bytes(),
+                            true,
+                        );
+                        let ledger_res = share::record_ledger(&record);
+                        let handle_saved = meta_res.is_ok() && ledger_res.is_ok();
+                        if let Err(e) = meta_res {
+                            log::record(format!("save auto-share .share metadata: {e}"));
+                        }
+                        if let Err(e) = ledger_res {
+                            log::record(format!("save auto-share share-state.json: {e}"));
+                        }
+                        #[cfg(not(test))]
+                        let copy_res = {
+                            use crate::clipboard::{GuardedTextClipboard, WinClipboard};
+                            let mut clip = WinClipboard { owner: tab_hwnd };
+                            clip.write_text_if_unchanged(&res.url, expected_seq)
+                        };
+                        #[cfg(test)]
+                        let copy_res: Result<clipboard::ShareCopyOutcome> = {
+                            let _ = expected_seq;
+                            Ok(clipboard::ShareCopyOutcome::Copied)
+                        };
+                        let notice = match (handle_saved, copy_res) {
+                            (false, _) => "Shared · failed to save link handle",
+                            (true, Ok(clipboard::ShareCopyOutcome::Copied)) => {
+                                log::record("capture shared; link copied to clipboard");
+                                "Link copied to clipboard"
+                            }
+                            (true, Ok(clipboard::ShareCopyOutcome::SkippedNewerContent)) => {
+                                log::record("capture shared; clipboard kept newer content");
+                                "Shared · clipboard kept"
+                            }
+                            (true, Err(e)) => {
+                                log::recovered(format!("share link clipboard copy: {e}"));
+                                "Shared · copy link failed"
+                            }
+                        };
+                        share::post_notice(tab_hwnd, notice);
+                    }
+                    Err(e) => {
+                        let text = e.to_string();
+                        log::recovered(format!("capture auto-share failed: {text}"));
+                        let notice = if text.contains("25 MiB") {
+                            "Too large (>25 MiB) · use Save as"
+                        } else {
+                            "Share failed · check Settings"
+                        };
+                        share::post_notice(tab_hwnd, notice);
+                    }
+                }
+            });
     }
 
     pub(crate) fn wait_history_path(

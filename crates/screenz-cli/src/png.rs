@@ -34,27 +34,27 @@ impl Drop for ComGuard {
 }
 
 /// Returns true when the image contains both opaque/visible alpha (> 0) and transparent/translucent
-/// alpha (< 255), such as a Windows 11 window with rounded corners captured through WGC.
-/// Images where every pixel has alpha 255 or every pixel has alpha 0 (legacy surfaces with
-/// undefined alpha) return false so they are encoded as opaque 24-bit RGB PNG.
+/// alpha (< 255), and no `a == 0` pixels carrying non-zero RGB (opaque GDI/DXGI surfaces).
+/// Images where every pixel has alpha 255, every pixel has alpha 0, or any `a == 0` pixel carries
+/// non-zero RGB return false so they are encoded as opaque 24-bit RGB PNG.
 pub fn has_meaningful_alpha(image: &Bgra8Image) -> bool {
     let mut has_nonzero = false;
     let mut has_transparent = false;
     for y in 0..image.height() {
         for px in image.row(y).as_chunks::<4>().0 {
             let a = px[3];
+            if a == 0 && (px[0] != 0 || px[1] != 0 || px[2] != 0) {
+                return false;
+            }
             if a > 0 {
                 has_nonzero = true;
             }
             if a < 255 {
                 has_transparent = true;
             }
-            if has_nonzero && has_transparent {
-                return true;
-            }
         }
     }
-    false
+    has_nonzero && has_transparent
 }
 
 /// Computes proportional dimensions so that `max(width, height) <= max_dim` without upscaling.
@@ -189,34 +189,39 @@ pub fn encode_png_straight(image: &Bgra8Image) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Proportionally downscales `image` so `max(width, height) <= max_dim` (without upscaling)
-/// and encodes it as PNG. Returns `(png_bytes, out_width, out_height)`.
-pub fn downscale_encode_png(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DownscaleAlpha {
+    Opaque,
+    Premultiplied,
+    Straight,
+}
+
+fn downscale_encode_png_with_mode(
     image: &Bgra8Image,
     max_dim: u32,
-    is_premul_alpha: bool,
+    mode: DownscaleAlpha,
 ) -> Result<(Vec<u8>, u32, u32), String> {
     let (out_w, out_h) = scale_dimensions(image.width(), image.height(), max_dim);
     if out_w == image.width() && out_h == image.height() {
-        let bytes = if is_premul_alpha {
-            encode_png(image, true)?
-        } else {
-            encode_png_straight(image)?
+        let bytes = match mode {
+            DownscaleAlpha::Opaque => encode_png(image, false)?,
+            DownscaleAlpha::Premultiplied => encode_png(image, true)?,
+            DownscaleAlpha::Straight => encode_png_straight(image)?,
         };
         return Ok((bytes, out_w, out_h));
     }
 
     let _com = ComGuard::init()?;
-    let keep_alpha = has_meaningful_alpha(image);
+    let keep_alpha = mode != DownscaleAlpha::Opaque && has_meaningful_alpha(image);
     unsafe {
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| format!("WIC factory unavailable: {e}"))?;
         let (src_guid, dst_guid) = if keep_alpha {
-            let src = if is_premul_alpha {
-                GUID_WICPixelFormat32bppPBGRA
-            } else {
-                GUID_WICPixelFormat32bppBGRA
+            let src = match mode {
+                DownscaleAlpha::Premultiplied => GUID_WICPixelFormat32bppPBGRA,
+                DownscaleAlpha::Straight => GUID_WICPixelFormat32bppBGRA,
+                DownscaleAlpha::Opaque => unreachable!(),
             };
             (src, GUID_WICPixelFormat32bppBGRA)
         } else {
@@ -231,7 +236,7 @@ pub fn downscale_encode_png(
                 image.pixels(),
             )
             .map_err(|e| format!("WIC bitmap creation failed: {e}"))?;
-        let scale_input: IWICBitmapSource = if keep_alpha && !is_premul_alpha {
+        let scale_input: IWICBitmapSource = if keep_alpha && mode == DownscaleAlpha::Straight {
             WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &bitmap)
                 .map_err(|e| format!("WIC premul conversion failed: {e}"))?
         } else {
@@ -248,6 +253,31 @@ pub fn downscale_encode_png(
         let bytes = write_wic_png(&factory, &source, out_w, out_h, &dst_guid)?;
         Ok((bytes, out_w, out_h))
     }
+}
+
+/// Proportionally downscales `image` so `max(width, height) <= max_dim` (without upscaling)
+/// and encodes it as PNG. When `preserve_premul_alpha` is false, always writes opaque 24-bit RGB
+/// (matching `encode_png(image, false)`). Returns `(png_bytes, out_width, out_height)`.
+pub fn downscale_encode_png(
+    image: &Bgra8Image,
+    max_dim: u32,
+    preserve_premul_alpha: bool,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let mode = if preserve_premul_alpha {
+        DownscaleAlpha::Premultiplied
+    } else {
+        DownscaleAlpha::Opaque
+    };
+    downscale_encode_png_with_mode(image, max_dim, mode)
+}
+
+/// Proportionally downscales a straight-alpha BGRA image (such as a decoded PNG slice) so
+/// `max(width, height) <= max_dim` and encodes it as PNG, preserving meaningful alpha when present.
+pub fn downscale_encode_png_straight(
+    image: &Bgra8Image,
+    max_dim: u32,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    downscale_encode_png_with_mode(image, max_dim, DownscaleAlpha::Straight)
 }
 
 pub fn decode_png_bgra(bytes: &[u8]) -> Result<Bgra8Image, String> {
@@ -369,5 +399,49 @@ mod tests {
         let decoded = decode_png_bgra(&bytes).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (100, 50));
         assert_eq!(&decoded.row(25)[50 * 4..50 * 4 + 4], &[20, 120, 220, 255]);
+    }
+
+    #[test]
+    fn downscale_opaque_ignores_overhang_alpha_and_rejects_nonzero_rgb_with_zero_alpha() {
+        // Overhanging region capture: black zero-alpha border + opaque interior.
+        // With preserve_premul_alpha = false, downscale_encode_png must emit opaque 24-bit RGB
+        // (matching encode_png(image, false)) both when scaling and when already within max_dim.
+        let mut region = Bgra8Image::new_zeroed(40, 20).unwrap();
+        for y in 4..16 {
+            for x in 4..36 {
+                let off = (y as usize) * (region.stride() as usize) + (x as usize) * 4;
+                region.pixels_mut()[off..off + 4].copy_from_slice(&[200, 100, 50, 255]);
+            }
+        }
+        assert!(has_meaningful_alpha(&region));
+        let (scaled_png, sw, sh) = downscale_encode_png(&region, 20, false).unwrap();
+        assert_eq!((sw, sh), (20, 10));
+        assert_eq!(scaled_png[25], 2, "opaque downscale must write 24-bit RGB");
+        let (same_png, uw, uh) = downscale_encode_png(&region, 100, false).unwrap();
+        assert_eq!((uw, uh), (40, 20));
+        assert_eq!(
+            same_png[25], 2,
+            "opaque non-scaled pass-through must write 24-bit RGB"
+        );
+
+        // Straight-alpha downscale (e.g. pages from a transparent PNG) preserves alpha.
+        let (straight_png, _, _) = downscale_encode_png_straight(&region, 20).unwrap();
+        assert_eq!(straight_png[25], 6);
+
+        // Mixed surface where a == 0 pixel carries non-zero RGB (opaque GDI/DXGI surface)
+        // must be treated as opaque even when preserve_premul_alpha = true.
+        let mut gdi_like = Bgra8Image::new_zeroed(8, 8).unwrap();
+        for p in gdi_like.pixels_mut().as_chunks_mut::<4>().0 {
+            *p = [40, 80, 120, 255];
+        }
+        // Place a valid transparent pixel first, then an a == 0 pixel with non-zero RGB later.
+        gdi_like.pixels_mut()[0..4].copy_from_slice(&[0, 0, 0, 0]);
+        let last = gdi_like.pixels_mut().len() - 4;
+        gdi_like.pixels_mut()[last..last + 4].copy_from_slice(&[10, 20, 30, 0]);
+        assert!(!has_meaningful_alpha(&gdi_like));
+        let encoded = encode_png(&gdi_like, true).unwrap();
+        assert_eq!(encoded[25], 2);
+        let (down_gdi, _, _) = downscale_encode_png(&gdi_like, 4, true).unwrap();
+        assert_eq!(down_gdi[25], 2);
     }
 }
