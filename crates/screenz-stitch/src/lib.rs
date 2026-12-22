@@ -150,11 +150,17 @@ impl Sample {
         self.scrollbar_at(frame, frame.width() as usize)
     }
     fn scrollbar_at(self, frame: &Bgra8Image, right: usize) -> usize {
+        self.scrollbar_in(frame, right, 0..frame.height())
+    }
+    fn scrollbar_in(self, frame: &Bgra8Image, right: usize, rows: Range<u32>) -> usize {
+        if rows.end.saturating_sub(rows.start) < 24 || right == 0 {
+            return 0;
+        }
         let mut width = self.0;
         let mut spans = [0usize; 3];
         let mut colors = [[0; 4]; 3];
         let mut n = 0;
-        for y in 0..frame.height() {
+        for y in rows {
             let row = &frame.row(y).as_chunks::<4>().0[..right];
             let color = row[row.len() - 1];
             if n == 0 || colors[n - 1] != color {
@@ -484,10 +490,29 @@ impl Stitcher {
         } else {
             bottom
         };
-        if (top + bottom) * 2 > self.height {
+        if !bands_fit(self.height, top, bottom) {
             self.fixed.unwrap_or_default()
         } else {
             (top, bottom)
+        }
+    }
+
+    fn update_body_scrollbar(&mut self, frame: &Bgra8Image, head: i32, foot: i32) -> bool {
+        if self.strip != 0 || self.columns.end != self.rows.stride || (head == 0 && foot == 0) {
+            return false;
+        }
+        let body_end = self.height - foot;
+        if body_end <= head {
+            return false;
+        }
+        let strip =
+            self.sample
+                .scrollbar_in(frame, self.rows.stride / 4, head as u32..body_end as u32);
+        if strip > 0 {
+            self.set_strip(strip);
+            true
+        } else {
+            false
         }
     }
 
@@ -842,6 +867,7 @@ impl Stitcher {
         self.inspected = false;
         self.hashed = None;
         let pointer = row.filter(|y| (0..self.height).contains(y));
+        let old_strip = self.strip;
         let mut state = self.join(frame, pointer, None, direction, &mark, request);
         let open = !(request.is_some() && self.rejection == Rejection::Ambiguous)
             && !self.movements.seeking
@@ -849,14 +875,18 @@ impl Stitcher {
             && frame.width() as usize * 4 == self.rows.stride
             && frame.height() == self.height as u32;
         let refused = |state: State| matches!(state, State::Lost | State::Waiting);
+        if refused(state) && self.strip != old_strip {
+            self.set_strip(old_strip);
+        }
         if open && refused(state) && !self.vetoed {
             let reason = self.rejection;
-            let old = (self.fixed, self.scoped);
+            let old = (self.fixed, self.scoped, self.strip);
             if self.reveal(frame) {
                 self.replay(&mark);
                 state = self.join(frame, pointer, None, direction, &mark, request);
                 if refused(state) && self.patches.unplaced {
-                    (self.fixed, self.scoped) = old;
+                    (self.fixed, self.scoped) = (old.0, old.1);
+                    self.set_strip(old.2);
                 }
             } else {
                 self.rejection = reason;
@@ -899,11 +929,12 @@ impl Stitcher {
         mark: &undo::Mark,
     ) -> Option<State> {
         let (layout, expected) = self.detect(frame)?;
-        let old = (self.columns.clone(), self.fixed, self.scoped);
+        let old = (self.columns.clone(), self.fixed, self.scoped, self.strip);
         let narrowed = layout.columns != old.0;
         self.reindex(layout.columns);
         self.fixed = Some(layout.bands);
         self.scoped = true;
+        self.update_body_scrollbar(frame, layout.bands.0, layout.bands.1);
         let mut retry = self.join(frame, pointer, Some(expected), direction, mark, None);
         if narrowed && matches!(retry, State::Lost | State::Waiting) && !self.vetoed {
             let reason = self.rejection;
@@ -918,6 +949,7 @@ impl Stitcher {
             return Some(retry);
         }
         self.reindex(old.0);
+        self.set_strip(old.3);
         self.fixed = old.1;
         self.scoped = old.2;
         self.vetoed.then_some(State::Lost)
@@ -1005,7 +1037,7 @@ impl Stitcher {
             return State::Lost;
         }
         self.overlays.locate(frame);
-        let distinct_hashes = self.index_views(frame, pointer);
+        let mut distinct_hashes = self.index_views(frame, pointer);
         let current = self.fixed.unwrap_or_default();
         let exact = request
             .filter(|_| pointer.is_none() && expected.is_none())
@@ -1024,6 +1056,9 @@ impl Stitcher {
         } else {
             self.bands(frame)
         };
+        if exact.is_none() && self.update_body_scrollbar(frame, head, foot) {
+            distinct_hashes = self.index_views(frame, pointer);
+        }
         let pos = if let Some(step) = exact {
             self.offset + step
         } else {
@@ -1324,6 +1359,23 @@ impl Stitcher {
             pixels,
         )
         .unwrap()
+    }
+}
+
+/// Checks whether fixed top/bottom bands leave enough contiguous scrolling body.
+/// Small viewports (`h < 480`) keep the strict `<= h / 2` cap; larger viewports
+/// allow stacked headers or two-pane layouts when at least 25% of the viewport
+/// and 180px of scrolling body remain.
+fn bands_fit(h: i32, top: i32, bottom: i32) -> bool {
+    if top < 0 || bottom < 0 {
+        return false;
+    }
+    let fixed = top + bottom;
+    if h < 480 {
+        fixed * 2 <= h
+    } else {
+        let body = h - fixed;
+        body >= 180 && body * 4 >= h
     }
 }
 

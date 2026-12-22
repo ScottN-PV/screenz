@@ -19,6 +19,7 @@ pub(super) struct Mark {
     fixed: Option<(i32, i32)>,
     columns: Range<usize>,
     scoped: bool,
+    strip: usize,
 }
 
 struct Cut {
@@ -43,6 +44,7 @@ impl Stitcher {
             columns: self.columns.clone(),
             fixed: self.fixed,
             scoped: self.scoped,
+            strip: self.strip,
         }
     }
 
@@ -76,6 +78,7 @@ impl Stitcher {
                 saved.fixed = Some((head, foot));
                 saved.columns = self.columns.clone();
                 saved.scoped = self.scoped;
+                saved.strip = self.strip;
             }
             self.movements.cuts.push_back(Cut {
                 mark: saved,
@@ -164,6 +167,7 @@ impl Stitcher {
             *pos ^= y;
         }
         self.reindex(cut.columns);
+        self.set_strip(cut.strip);
         self.previous.clear();
         self.previous.extend(
             self.hashes

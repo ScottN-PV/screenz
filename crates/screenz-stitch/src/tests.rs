@@ -1238,4 +1238,352 @@ fn learn_both_wheel_signs_in_both_directions() {
         }
     }
 }
+
+/// Paints a textured stationary header band with a clear horizontal boundary so `fixed_tiles`
+/// recognizes it as UI rather than a flat margin.
+fn paint_header_band(frame: &mut Bgra8Image, rows: Range<u32>, seed: u32) {
+    let w = frame.width() as usize;
+    let stride = w * 4;
+    for y in rows.clone() {
+        let row = &mut frame.pixels_mut()[y as usize * stride..(y as usize + 1) * stride];
+        let is_border = y == rows.start || y + 1 == rows.end;
+        for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if is_border {
+                *px = [60, 70, 80, 255];
+            } else if (40..220).contains(&x) && (y - rows.start >= 8) && (rows.end - y > 8) {
+                // Distinct textured button/title badge inside the header bar.
+                let v = seed
+                    .wrapping_add(y * 17)
+                    .wrapping_mul(0x45d9f3b)
+                    .rotate_left((x as u32) % 16)
+                    ^ (x as u32 * 73);
+                px.copy_from_slice(&(v | 0xff00_0000).to_le_bytes());
+            } else {
+                let shade = ((seed * 19 + (y - rows.start) / 4) % 40 + 210) as u8;
+                *px = [
+                    shade,
+                    shade.saturating_sub(6),
+                    shade.saturating_sub(12),
+                    255,
+                ];
+            }
+        }
+    }
+}
+
+#[test]
+fn tall_stacked_top_headers_above_one_third_stitch_cleanly() {
+    // Variant A: 900x900 viewport with 3 stacked top bars totaling 360px (40% of h, foot = 0)
+    // and a 4px shadow line appearing right below the third bar once scrolled.
+    let make_shadowed = |pos: u32| {
+        let mut f = doc(900, 900, pos, 360, 0);
+        paint_header_band(&mut f, 0..120, 1);
+        paint_header_band(&mut f, 120..240, 2);
+        paint_header_band(&mut f, 240..360, 3);
+        if pos > 0 {
+            let stride = 900 * 4;
+            for y in 360..364 {
+                let row = &mut f.pixels_mut()[y * stride..(y + 1) * stride];
+                for px in row.as_chunks_mut::<4>().0.iter_mut() {
+                    px[0] = px[0].saturating_sub(24);
+                    px[1] = px[1].saturating_sub(24);
+                    px[2] = px[2].saturating_sub(24);
+                }
+            }
+        }
+        f
+    };
+    let mut s = Stitcher::new(&make_shadowed(0)).unwrap();
+    for pos in [100, 200, 300, 400] {
+        assert_eq!(
+            s.push(&make_shadowed(pos)),
+            State::Good,
+            "shadowed 360px stacked header failed at pos={pos} rej={:?} fixed={:?}",
+            s.rejection(),
+            s.fixed
+        );
+        assert_eq!(s.position(), pos as i32);
+    }
+    let assembled = s.finish();
+    assert_eq!(assembled.height(), 1300);
+    let truth = doc(900, 1300, 0, 360, 0);
+    for y in 364..1300 {
+        assert_eq!(
+            assembled.row(y),
+            truth.row(y),
+            "body row mismatch at y={y} (shadowed stacked headers)"
+        );
+    }
+
+    // Variant B: 900x900 viewport with 3 stationary stacked top bars totaling 460px (> h/2,
+    // 440px contiguous scrolling body remaining, foot = 0).
+    let make_tall = |pos: u32| {
+        let mut f = doc(900, 900, pos, 460, 0);
+        paint_header_band(&mut f, 0..160, 11);
+        paint_header_band(&mut f, 160..310, 12);
+        paint_header_band(&mut f, 310..460, 13);
+        f
+    };
+    let mut s2 = Stitcher::new(&make_tall(0)).unwrap();
+    for pos in [100, 200, 300, 400] {
+        assert_eq!(
+            s2.push(&make_tall(pos)),
+            State::Good,
+            "460px stationary stacked header failed at pos={pos} rej={:?} fixed={:?}",
+            s2.rejection(),
+            s2.fixed
+        );
+        assert_eq!(s2.position(), pos as i32);
+    }
+    let assembled2 = s2.finish();
+    assert_eq!(assembled2.height(), 1300);
+    let truth2 = doc(900, 1300, 0, 460, 0);
+    for y in 460..1300 {
+        assert_eq!(
+            assembled2.row(y),
+            truth2.row(y),
+            "body row mismatch at y={y} (460px stacked headers)"
+        );
+    }
+}
+
+#[test]
+fn top_only_sticky_header_with_shadow_or_shrink_stitches_cleanly() {
+    // Variant A: 900x800 viewport, 160px top header adding an 8px shaded drop-shadow on pos > 0, foot = 0.
+    let make_shadow = |pos: u32| {
+        let mut f = doc(900, 800, pos, 160, 0);
+        paint_header_band(&mut f, 0..160, 21);
+        if pos > 0 {
+            let stride = 900 * 4;
+            for y in 160..168 {
+                let row = &mut f.pixels_mut()[y * stride..(y + 1) * stride];
+                for px in row.as_chunks_mut::<4>().0.iter_mut() {
+                    px[0] = px[0].saturating_sub(28);
+                    px[1] = px[1].saturating_sub(28);
+                    px[2] = px[2].saturating_sub(28);
+                }
+            }
+        }
+        f
+    };
+    let mut s = Stitcher::new(&make_shadow(0)).unwrap();
+    for pos in [100, 200, 300, 400] {
+        assert_eq!(
+            s.push(&make_shadow(pos)),
+            State::Good,
+            "shadowed top header failed at pos={pos} rej={:?} fixed={:?}",
+            s.rejection(),
+            s.fixed
+        );
+        assert_eq!(s.position(), pos as i32);
+    }
+    let assembled = s.finish();
+    assert_eq!(assembled.height(), 1200);
+    let truth = doc(900, 1200, 0, 160, 0);
+    for y in 168..1200 {
+        assert_eq!(
+            assembled.row(y),
+            truth.row(y),
+            "shadow variant mismatch y={y}"
+        );
+    }
+
+    // Variant B: 900x800 viewport, foot = 0. Frame 0 has a 200px header (80px nav + 120px hero);
+    // on scroll (pos > 0), the hero collapses to a 40px compact bar (total 120px header, where
+    // 0..80 stays stationary and 80..120 is the new compact bar while 120..800 scrolls).
+    let make_shrink = |pos: u32| {
+        let head = if pos == 0 { 200 } else { 120 };
+        let mut f = doc(900, 800, pos, head, 0);
+        paint_header_band(&mut f, 0..80, 31);
+        if pos == 0 {
+            paint_header_band(&mut f, 80..200, 32);
+        } else {
+            paint_header_band(&mut f, 80..120, 33);
+        }
+        f
+    };
+    let mut s2 = Stitcher::new(&make_shrink(0)).unwrap();
+    for pos in [100, 200, 300, 400] {
+        assert_eq!(
+            s2.push(&make_shrink(pos)),
+            State::Good,
+            "shrinking top header failed at pos={pos} rej={:?} fixed={:?}",
+            s2.rejection(),
+            s2.fixed
+        );
+        assert_eq!(s2.position(), pos as i32);
+    }
+    let assembled2 = s2.finish();
+    assert_eq!(assembled2.height(), 1200);
+    let truth2 = doc(900, 1200, 0, 200, 0);
+    for y in 200..1200 {
+        assert_eq!(
+            assembled2.row(y),
+            truth2.row(y),
+            "shrink variant mismatch y={y}"
+        );
+    }
+}
+
+#[test]
+fn mid_scroll_sticky_subheader_pins_and_continues_stitching() {
+    // 900x800 viewport starting with fixed = (0, 0). Joins cleanly at +100, +200, +300;
+    // then at +400 a 64px sticky "Results" sub-header pins at y=0..64 while scrolling continues
+    // through +500, +600, +700.
+    let make = |pos: u32| {
+        let mut f = doc(900, 800, pos, 0, 0);
+        if pos >= 400 {
+            paint_header_band(&mut f, 0..64, 41);
+        }
+        f
+    };
+    let mut s = Stitcher::new(&make(0)).unwrap();
+    for pos in [100, 200, 300] {
+        assert_eq!(s.push(&make(pos)), State::Good);
+        assert_eq!(s.fixed, Some((0, 0)));
+    }
+    // At most 1 frame to learn the newly pinned bar at pos=400, then State::Good on 500, 600, 700.
+    let st400 = s.push(&make(400));
+    assert!(
+        matches!(st400, State::Good | State::Lost),
+        "unexpected state at pos=400: {st400:?}"
+    );
+    for pos in [500, 600, 700] {
+        assert_eq!(
+            s.push(&make(pos)),
+            State::Good,
+            "mid-scroll sticky sub-header failed at pos={pos} rej={:?} fixed={:?}",
+            s.rejection(),
+            s.fixed
+        );
+        assert_eq!(s.position(), pos as i32);
+    }
+    let assembled = s.finish();
+    assert_eq!(assembled.height(), 1500);
+    let truth = doc(900, 1500, 0, 0, 0);
+    for y in 0..1500 {
+        assert_eq!(
+            assembled.row(y),
+            truth.row(y),
+            "mid-scroll sticky sub-header row mismatch at y={y}"
+        );
+    }
+}
+
+#[test]
+fn two_pane_stacked_layout_over_half_height_stitches_middle_body() {
+    // 900x1000 viewport: 100px top header + 450px scrolling middle body + 450px stationary
+    // bottom box (top + bottom = 550 > h/2, remaining body = 450px).
+    let make = |pos: u32| {
+        let mut f = doc(900, 1000, pos, 100, 450);
+        paint_header_band(&mut f, 0..100, 51);
+        paint_header_band(&mut f, 550..1000, 52);
+        f
+    };
+    let mut s = Stitcher::new(&make(0)).unwrap();
+    for pos in [100, 200, 300] {
+        assert_eq!(
+            s.push(&make(pos)),
+            State::Good,
+            "two-pane stacked layout failed at pos={pos} rej={:?} fixed={:?}",
+            s.rejection(),
+            s.fixed
+        );
+        assert_eq!(s.position(), pos as i32);
+    }
+    let assembled = s.finish();
+    assert_eq!(assembled.height(), 1300);
+    let truth = doc(900, 1300, 0, 100, 450);
+    for y in 100..850 {
+        assert_eq!(
+            assembled.row(y),
+            truth.row(y),
+            "two-pane middle body mismatch at y={y}"
+        );
+    }
+}
+
+#[test]
+fn top_header_above_right_edge_scrollbar_stitches_cleanly() {
+    // 900x800 viewport: 160px textured top header (no scrollbar in header) + 640px scrolling
+    // body with a 16px right-edge scrollbar (track + moving thumb + track).
+    let make = |pos: u32| {
+        let mut f = doc(900, 800, pos, 160, 0);
+        paint_header_band(&mut f, 0..160, 61);
+        let stride = 900 * 4;
+        let thumb_start = 180 + (pos as usize) / 2;
+        let thumb_end = (thumb_start + 180).min(790);
+        for y in 160..800 {
+            let row = &mut f.pixels_mut()[y * stride..(y + 1) * stride];
+            let c = if (thumb_start..thumb_end).contains(&y) {
+                [90, 90, 90, 255]
+            } else {
+                [225, 225, 225, 255]
+            };
+            for px in row[(900 - 16) * 4..].as_chunks_mut::<4>().0.iter_mut() {
+                *px = c;
+            }
+        }
+        f
+    };
+    let mut s = Stitcher::new(&make(0)).unwrap();
+    for pos in [100, 200, 300, 400] {
+        assert_eq!(
+            s.push(&make(pos)),
+            State::Good,
+            "top header above scrollbar failed at pos={pos} rej={:?} fixed={:?} strip={}",
+            s.rejection(),
+            s.fixed,
+            s.strip
+        );
+        assert_eq!(s.position(), pos as i32);
+    }
+    assert!(
+        s.strip >= 16 * 4,
+        "expected body scrollbar strip >= 64 bytes, got {}",
+        s.strip
+    );
+    let assembled = s.finish();
+    assert_eq!(assembled.height(), 1200);
+    let truth = doc(900, 1200, 0, 160, 0);
+    for y in 160..1200 {
+        assert_eq!(
+            &assembled.row(y)[..(900 - 16) * 4],
+            &truth.row(y)[..(900 - 16) * 4],
+            "body row mismatch at y={y} (header above scrollbar)"
+        );
+    }
+
+    // Also verify a tall thumb sweeping across nearly the entire overlap, where without body
+    // scrollbar masking fewer than MIN_ANCHORS rows share the same right-edge color and join fails.
+    let make_tall_thumb = |pos: u32, thumb_start: usize| {
+        let mut f = doc(900, 800, pos, 160, 0);
+        paint_header_band(&mut f, 0..160, 62);
+        let stride = 900 * 4;
+        let thumb_end = thumb_start + 320;
+        for y in 160..800 {
+            let row = &mut f.pixels_mut()[y * stride..(y + 1) * stride];
+            let c = if (thumb_start..thumb_end).contains(&y) {
+                [90, 90, 90, 255]
+            } else {
+                [225, 225, 225, 255]
+            };
+            for px in row[(900 - 16) * 4..].as_chunks_mut::<4>().0.iter_mut() {
+                *px = c;
+            }
+        }
+        f
+    };
+    let mut s2 = Stitcher::new(&make_tall_thumb(0, 160)).unwrap();
+    assert_eq!(
+        s2.push(&make_tall_thumb(320, 164)),
+        State::Good,
+        "tall-thumb scrollbar below header failed rej={:?} fixed={:?} strip={}",
+        s2.rejection(),
+        s2.fixed,
+        s2.strip
+    );
+    assert_eq!(s2.position(), 320);
+    assert!(s2.strip >= 16 * 4);
+}
 mod overlay;

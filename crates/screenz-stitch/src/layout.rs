@@ -70,11 +70,20 @@ impl Stitcher {
     // button or an unchanged margin does not qualify.
     fn columns(&self, f: &Bgra8Image, d: i32) -> Option<Range<usize>> {
         let h = self.height;
-        let start = (-d).max(0) + h / 10;
-        let end = h - d.max(0) - h / 4;
-        if end - start < 32 {
+        let full_end = self.rows.stride - self.strip;
+        // Skip rows that are stationary across the full width (top/bottom fixed
+        // bands) so tall stacked headers or bottom boxes do not drown out the
+        // moving body lanes.
+        let active_rows: Vec<i32> = ((-d).max(0)..h - d.max(0))
+            .step_by(2)
+            .filter(|&y| self.rows.get(self.offset + y)[..full_end] != f.row(y as u32)[..full_end])
+            .collect();
+        if active_rows.len() < 16 {
             return None;
         }
+        let span_start = active_rows[0];
+        let span_end = *active_rows.last().unwrap();
+        let span_len = (span_end - span_start + 1).max(1);
         let w = self.rows.stride / 4;
         let mut still = Vec::new();
         let mut moving = Vec::new();
@@ -82,7 +91,7 @@ impl Stitcher {
             let mut same = 0;
             let mut moved = 0;
             let mut coverage = 0u8;
-            for y in (start..end).step_by(2) {
+            for &y in &active_rows {
                 let next = &f.row(y as u32)[x..x + LANE];
                 let a = &self.rows.get(self.offset + y)[x..x + LANE];
                 let b = &self.rows.get(self.offset + y + d)[x..x + LANE];
@@ -91,7 +100,7 @@ impl Stitcher {
                 }
                 if a == next {
                     same += 1;
-                    coverage |= 1 << ((y - start) * 4 / (end - start));
+                    coverage |= 1 << ((y - span_start) * 4 / span_len);
                 }
                 if b == next {
                     moved += 1;
@@ -117,7 +126,7 @@ impl Stitcher {
         {
             cols.start = x + 32;
             for i in cols.start..first {
-                if (start..end).any(|y| {
+                if active_rows.iter().any(|&y| {
                     self.rows.get(self.offset + y + d)[i * 4..i * 4 + 4]
                         != f.row(y as u32)[i * 4..i * 4 + 4]
                 }) {
@@ -130,7 +139,7 @@ impl Stitcher {
         {
             cols.end = x;
             for i in (last + 32..x).rev() {
-                if (start..end).any(|y| {
+                if active_rows.iter().any(|&y| {
                     self.rows.get(self.offset + y + d)[i * 4..i * 4 + 4]
                         != f.row(y as u32)[i * 4..i * 4 + 4]
                 }) {
@@ -139,7 +148,10 @@ impl Stitcher {
             }
         }
         if cols.end < w {
-            let track = self.sample.scrollbar_at(f, cols.end) / 4;
+            let track =
+                self.sample
+                    .scrollbar_in(f, cols.end, span_start as u32..(span_end + 1) as u32)
+                    / 4;
             cols.end -= track;
         }
         (cols.len() >= w / 3).then_some(cols.start * 4..cols.end * 4)
@@ -149,12 +161,22 @@ impl Stitcher {
     // A control needs a stationary 16 x 16 patch with a distinct horizontal
     // boundary. The pixels immediately outside the control can move.
     fn fixed_tiles(&self, f: &Bgra8Image, cols: Range<usize>, ys: Range<i32>) -> bool {
+        self.fixed_tiles_against(f, cols, ys, |y| self.aligned_row(y))
+    }
+
+    fn fixed_tiles_against<'a>(
+        &'a self,
+        f: &Bgra8Image,
+        cols: Range<usize>,
+        ys: Range<i32>,
+        prior: impl Fn(i32) -> &'a [u8],
+    ) -> bool {
         if ys.len() < 32 {
             return false;
         }
         for x in (cols.start..=cols.end - 64).step_by(32) {
             let tile = |y: i32| &f.row(y as u32)[x..x + 64];
-            let old = |y: i32| &self.aligned_row(y)[x..x + 64];
+            let old = |y: i32| &prior(y)[x..x + 64];
             let contrast = |y: i32| {
                 tile(y)
                     .as_chunks::<4>()
@@ -174,7 +196,7 @@ impl Stitcher {
             };
             let mut run = 0;
             for y in ys.clone() {
-                if self.aligned_row(y)[x..x + 64] != *tile(y) {
+                if old(y) != tile(y) {
                     run = 0;
                     continue;
                 }
@@ -213,8 +235,12 @@ impl Stitcher {
     pub(super) fn detect(&self, f: &Bgra8Image) -> Option<(Layout, i32)> {
         let h = self.height;
         // After a turn inside the document, stored edge rows can belong
-        // to the body. Never promote them to fixed UI on that evidence.
-        if (!self.scoped && self.height() != h as usize && self.fixed.unwrap_or_default() == (0, 0))
+        // to the body. Allow mid-scroll sticky header detection only when
+        // advancing forward from the bottom edge.
+        let mid_scroll_unfixed =
+            !self.scoped && self.height() != h as usize && self.fixed.unwrap_or_default() == (0, 0);
+        let at_bottom_edge = self.offset + h == self.rows.end;
+        if (mid_scroll_unfixed && !at_bottom_edge)
             || h < 240
             || self.rows.stride < 4 * 256
             || self.offset < self.rows.start
@@ -224,6 +250,9 @@ impl Stitcher {
             return None;
         }
         let d = self.tile_shift(f)?;
+        if mid_scroll_unfixed && d <= 0 {
+            return None;
+        }
         let cols = if self.scoped {
             self.columns.clone()
         } else {
@@ -248,7 +277,8 @@ impl Stitcher {
             let last = width - chunks.rev().position(|(a, b)| a != b).unwrap_or(width);
             last.saturating_sub(first) * 4 >= width
         };
-        let mut bands = self.fixed.unwrap_or_default();
+        let old_bands = self.fixed.unwrap_or_default();
+        let mut bands = old_bands;
         // A contiguous matching interior bounds the entire occlusion, including
         // fading pixels where the two sides of the panel still scroll.
         let mut best = 0..0;
@@ -263,7 +293,12 @@ impl Stitcher {
         }
         let top = best.start;
         let bottom = len - best.end;
-        if best.len() < 64 || top > h / 3 || bottom > h / 3 {
+        let edge_budget_ok = if h < 480 {
+            top <= h / 3 && bottom <= h / 3
+        } else {
+            bands_fit(h, top, bottom)
+        };
+        if best.len() < 64 || !edge_budget_ok {
             return None;
         }
         // Only a view at a known document position can prove a fixed edge.
@@ -272,6 +307,27 @@ impl Stitcher {
             &self.aligned_row(y)[proof.clone()] == new
                 && (!self.recovery || &self.rows.get(self.offset + y)[proof.clone()] == new)
         });
+        // A newly pinned sticky top bar (e.g. mid-scroll section header) was
+        // absent at `self.offset`, caused one refused frame, and then stayed
+        // stationary across a forward scroll while the body moved underneath.
+        let pinned_from_refused = at_bottom_edge
+            && d > 0
+            && self.recovery
+            && self.patches.unplaced
+            && self.patches.raw
+            && self.patches.received.len() == self.rows.stride * h as usize
+            && top > bands.0
+            && bottom == 0
+            && best.len() >= 128
+            && (bands.0..top)
+                .filter(|&y| self.received_row(y)[proof.clone()] == f.row(y as u32)[proof.clone()])
+                .count() as i32
+                * 4
+                >= (top - bands.0) * 3
+            && self.fixed_tiles_against(f, cols.clone(), bands.0..top, |y| self.received_row(y))
+            && best
+                .clone()
+                .any(|y| self.received_row(y)[proof.clone()] != f.row(y as u32)[proof.clone()]);
         // A lost session must corroborate both axes. Never explain a remote
         // repeated section by masking two previously unknown, moving edges.
         if self.recovery && !self.scoped && !stationary_top && bottom > bands.1 {
@@ -308,10 +364,10 @@ impl Stitcher {
                 false
             })
         };
-        if top > bands.0
-            && (stationary_top
-                || ((bands.0..top).any(broad) && self.fixed_tiles(f, cols.clone(), bands.0..top)))
-        {
+        let top_tiles = top > bands.0
+            && (bands.0..top).any(broad)
+            && self.fixed_tiles(f, cols.clone(), bands.0..top);
+        if top > bands.0 && (stationary_top || pinned_from_refused || top_tiles) {
             bands.0 = top
         }
         if bottom > bands.1
@@ -321,12 +377,16 @@ impl Stitcher {
         {
             bands.1 = bottom
         }
-        // Isolated repeated text can mimic a stationary tile. A header alone
-        // needs continuous evidence from the screen edge. Partial headers
-        // need independent evidence from another panel.
-        if (cols == self.columns && bands.1 == self.fixed.unwrap_or_default().1 && !stationary_top)
-            || bands.0 + bands.1 > h / 2
-            || (cols == self.columns && bands == self.fixed.unwrap_or_default())
+        // Isolated repeated text can mimic a stationary tile. A top header
+        // alone needs continuous edge proof, a newly pinned sticky bar proven
+        // across a forward move, or a stationary textured header tile above a
+        // strong contiguous scrolling body.
+        let top_proven = stationary_top
+            || pinned_from_refused
+            || (bands.0 > old_bands.0 && best.len() >= 128 && top_tiles);
+        if (cols == self.columns && bands.1 == old_bands.1 && !top_proven)
+            || !bands_fit(h, bands.0, bands.1)
+            || (cols == self.columns && bands == old_bands)
         {
             return None;
         }
@@ -339,11 +399,7 @@ impl Stitcher {
         ))
     }
 
-    pub(super) fn reindex(&mut self, cols: Range<usize>) {
-        if cols == self.columns {
-            return;
-        }
-        self.columns = cols;
+    pub(super) fn reindex_hashes(&mut self) {
         self.index.clear();
         self.hashes.clear();
         for y in self.rows.start..self.rows.end {
@@ -356,5 +412,22 @@ impl Stitcher {
         for y in 0..self.height {
             self.previous[y as usize] = self.hashes[(self.offset + y - self.rows.start) as usize];
         }
+        self.hashed = None;
+    }
+
+    pub(super) fn reindex(&mut self, cols: Range<usize>) {
+        if cols == self.columns {
+            return;
+        }
+        self.columns = cols;
+        self.reindex_hashes();
+    }
+
+    pub(super) fn set_strip(&mut self, strip: usize) {
+        if strip == self.strip {
+            return;
+        }
+        self.strip = strip;
+        self.reindex_hashes();
     }
 }
