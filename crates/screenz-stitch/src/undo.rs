@@ -18,8 +18,11 @@ pub(super) struct Mark {
     offset: i32,
     fixed: Option<(i32, i32)>,
     columns: Range<usize>,
+    outer: [usize; 2],
     scoped: bool,
     strip: usize,
+    veiled: bool,
+    plain: bool,
 }
 
 struct Cut {
@@ -27,6 +30,10 @@ struct Cut {
     hover: Range<i32>,
     highlights: Vec<(i32, Range<i32>)>,
     changes: HashMap<i32, Change>,
+    // The screen at the mark, when the stored rows do not show it.
+    screen: Option<(i32, Vec<u8>)>,
+    // The rows that had taken the pixels of a newer view at the mark.
+    renewed: Vec<i32>,
     bytes: usize,
 }
 struct Change {
@@ -42,9 +49,12 @@ impl Stitcher {
             end: self.rows.end,
             offset: self.offset,
             columns: self.columns.clone(),
+            outer: self.outer,
             fixed: self.fixed,
             scoped: self.scoped,
             strip: self.strip,
+            veiled: self.veiled,
+            plain: self.plain,
         }
     }
 
@@ -80,13 +90,19 @@ impl Stitcher {
                 saved.scoped = self.scoped;
                 saved.strip = self.strip;
             }
+            let screen = self.screen.clone().filter(|(at, _)| *at == saved.offset);
+            let bytes = screen.as_ref().map_or(0, |(_, pixels)| pixels.len());
             self.movements.cuts.push_back(Cut {
                 mark: saved,
                 hover: self.previous_hover.clone(),
                 highlights: self.highlights.clone(),
                 changes: HashMap::new(),
-                bytes: 0,
+                screen,
+                renewed: self.renewed.clone(),
+                bytes,
             });
+            self.movements.bytes += bytes;
+            self.trim_undo();
         }
         self.movements.last = Some(mark.time);
     }
@@ -166,6 +182,7 @@ impl Stitcher {
             *n += 1;
             *pos ^= y;
         }
+        self.outer = cut.outer;
         self.reindex(cut.columns);
         self.set_strip(cut.strip);
         self.previous.clear();
@@ -175,6 +192,14 @@ impl Stitcher {
                 .skip((cut.offset - cut.start) as usize)
                 .take(self.height as usize),
         );
+        self.screen = saved.screen;
+        self.veiled = cut.veiled;
+        self.plain = cut.plain;
+        self.renewed = saved.renewed;
+        // The screen is still where it was, away from the restored place.
+        self.astray = true;
+        self.returned = false;
+        self.veils = 0;
         self.highlights = saved.highlights;
         self.previous_hover = saved.hover;
         self.next_hover = 0..0;

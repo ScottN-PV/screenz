@@ -399,7 +399,7 @@ impl Stitcher {
         if damaged.is_empty() || damaged.len() * 2 > overlap.len() {
             return none;
         }
-        let end = self.columns.end.min(self.rows.stride - self.strip);
+        let end = self.columns.end.min(self.inner().end - self.strip);
         let columns = self.columns.start..end;
         let differs = |y: i32, x: Range<usize>| {
             let new = &frame.row(y as u32)[x.clone()];

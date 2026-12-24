@@ -5,6 +5,16 @@ pub(super) struct Forward {
     estimate: Option<i32>,
 }
 
+impl Forward {
+    // A forward request moves the page down, by about its measured step.
+    pub(super) fn allows(self, shift: i32) -> bool {
+        shift > 0
+            && self
+                .estimate
+                .is_none_or(|step| step <= 0 || shift <= step + step / 2)
+    }
+}
+
 impl Stitcher {
     /// Call only for a settled forward wheel request. The first notch has no estimate.
     pub fn push_forward(

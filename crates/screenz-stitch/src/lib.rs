@@ -4,11 +4,13 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 mod hover;
 mod layout;
+mod outer;
 mod overlay;
 mod patch;
 mod prediction;
 use patch::{Evidence, Patches};
 mod undo;
+mod veil;
 use std::time::Duration;
 
 pub const MAX_HEIGHT: usize = 60_000;
@@ -75,6 +77,17 @@ impl WheelSign {
             _ => {}
         }
         false
+    }
+
+    // What the moves that joined say about this move: it is against an
+    // established polarity, or it is as they were.
+    fn against(&self, raw: Option<Direction>, shift: i32) -> Option<bool> {
+        let aligned = (raw? == Direction::Up) == (shift < 0);
+        match *self {
+            Self::Known(a) => Some(a != aligned),
+            Self::Learning(a) if a == aligned => Some(false),
+            _ => None,
+        }
     }
 }
 
@@ -264,10 +277,45 @@ pub struct Stitcher {
     hashed: Option<Range<usize>>,
     sample: Sample,
     strip: usize,
+    // The last joined view as the screen showed it, and its position, when
+    // the remembered view has the pixels of older views in it.
+    screen: Option<(i32, Vec<u8>)>,
     columns: Range<usize>,
+    // The bytes at the left and at the right of the box that are outside the page.
+    outer: [usize; 2],
+    // The bytes at each side that were equal in all views, and those of the last view.
+    still: [usize; 2],
+    rim: Vec<u8>,
     scoped: bool,
     rejection: Rejection,
     recovery: bool,
+    // A fixed backdrop was replaced in a view that joined without a loss.
+    veiled: bool,
+    // The document rows that took the pixels of a newer view when their
+    // first small difference showed no backdrop.
+    renewed: Vec<i32>,
+    // A view was lost, and no view since then has joined.
+    astray: bool,
+    // The last view ended a loss at the last joined place. The next view
+    // must be near it.
+    returned: bool,
+    // The edges of this view fit at the last joined place, after a loss.
+    back: bool,
+    // The edges of the page repeat, or a view fitted two places: the session
+    // joins exact views only.
+    plain: bool,
+    // The edges of stored rows, kept from view to view.
+    edges: Option<veil::Stored>,
+    // The pixels of the last view without its backdrop, for the next one.
+    spare: Vec<u8>,
+    // The views in a row that joined only without their backdrop, after the
+    // retries.
+    veils: u8,
+    // The bands that the layout of this view shows, when its join failed.
+    detected: Option<(i32, i32)>,
+    // What the raw view says about the view without its backdrop, during
+    // the attempt to join that view.
+    unveiled: Option<veil::Unveiled>,
     wheel: WheelSign,
     vetoed: bool,
     highlights: Vec<(i32, Range<i32>)>,
@@ -326,10 +374,25 @@ impl Stitcher {
             hashed: None,
             sample,
             strip,
+            screen: None,
             columns: 0..stride,
+            outer: [0; 2],
+            still: [outer::RIM * usize::from(stride >= 16 * outer::RIM); 2],
+            rim: Vec::new(),
             scoped: false,
             rejection: Rejection::Bounds,
             recovery: false,
+            veiled: false,
+            renewed: Vec::new(),
+            astray: false,
+            returned: false,
+            back: false,
+            plain: false,
+            edges: None,
+            spare: Vec::new(),
+            veils: 0,
+            detected: None,
+            unveiled: None,
             wheel: WheelSign::default(),
             vetoed: false,
             highlights: Vec::new(),
@@ -382,14 +445,14 @@ impl Stitcher {
         &row[self.columns.clone()]
     }
     fn body<'a>(&self, row: &'a [u8]) -> &'a [u8] {
-        let end = self.columns.end.min(self.rows.stride - self.strip);
+        let end = self.columns.end.min(self.inner().end - self.strip);
         &row[self.columns.start..end]
     }
     fn key(&self, row: &[u8]) -> u64 {
         self.sample.signature(self.body(row))
     }
     fn compare(&self) -> Sample {
-        if self.columns.end == self.rows.stride {
+        if self.columns.end == self.inner().end {
             self.sample
         } else {
             Sample(0)
@@ -498,16 +561,17 @@ impl Stitcher {
     }
 
     fn update_body_scrollbar(&mut self, frame: &Bgra8Image, head: i32, foot: i32) -> bool {
-        if self.strip != 0 || self.columns.end != self.rows.stride || (head == 0 && foot == 0) {
+        let right = self.inner().end;
+        if self.strip != 0 || self.columns.end != right || (head == 0 && foot == 0) {
             return false;
         }
         let body_end = self.height - foot;
         if body_end <= head {
             return false;
         }
-        let strip =
-            self.sample
-                .scrollbar_in(frame, self.rows.stride / 4, head as u32..body_end as u32);
+        let strip = self
+            .sample
+            .scrollbar_in(frame, right / 4, head as u32..body_end as u32);
         if strip > 0 {
             self.set_strip(strip);
             true
@@ -764,6 +828,9 @@ impl Stitcher {
         {
             return false;
         }
+        if self.as_shown(frame) {
+            return true;
+        }
         let (head, foot) = self.fixed.unwrap_or_default();
         let body = head..self.height - foot;
         let (old, new) = self.hover_spans(
@@ -854,6 +921,47 @@ impl Stitcher {
     ) -> State {
         self.push_frame(frame, row, direction, time, None)
     }
+    // The exact join, the retries and the join without the backdrop.
+    fn pass(
+        &mut self,
+        frame: &Bgra8Image,
+        pointer: Option<i32>,
+        direction: Option<Direction>,
+        mark: &undo::Mark,
+        request: Option<prediction::Forward>,
+    ) -> (State, Option<(Option<Bgra8Image>, State)>) {
+        let refused = |state: State| matches!(state, State::Lost | State::Waiting);
+        let old_strip = self.strip;
+        let mut state = self.join(frame, pointer, None, direction, mark, request);
+        if refused(state) && self.strip != old_strip {
+            self.set_strip(old_strip);
+        }
+        // Pages that join exactly never reach this, so their result is unchanged.
+        let veil = |s: &Self, state: State| refused(state) && !s.vetoed && !s.full();
+        // The last views joined only without their backdrop: this comes
+        // before the retries, which cost more.
+        let early = self.veils >= 2 && veil(self, state);
+        let mut unveiled = if early {
+            self.join_unveiled(frame, pointer, direction, mark, request)
+        } else {
+            None
+        };
+        if unveiled.is_none() {
+            state = self.retry(frame, pointer, None, direction, mark, request, state);
+            // The layout can show a band that the first attempt did not have.
+            if veil(self, state) && (!early || self.detected.is_some()) {
+                unveiled = self.join_unveiled(frame, pointer, direction, mark, request);
+            }
+        }
+        self.veils = match (&unveiled, state) {
+            (Some(_), _) if early => self.veils,
+            (Some(_), _) => self.veils.saturating_add(1),
+            (None, State::Good | State::Blank(_)) => 0,
+            (None, _) => self.veils,
+        };
+        (state, unveiled)
+    }
+
     fn push_frame(
         &mut self,
         frame: &Bgra8Image,
@@ -863,27 +971,123 @@ impl Stitcher {
         request: Option<prediction::Forward>,
     ) -> State {
         let mark = self.checkpoint(time);
+        self.detected = None;
+        self.back = false;
         self.vetoed = false;
         self.inspected = false;
         self.hashed = None;
+        self.keep_rim(frame);
         let pointer = row.filter(|y| (0..self.height).contains(y));
+        let refused = |state: State, view: &Option<(Option<Bgra8Image>, State)>| {
+            let state = view.as_ref().map_or(state, |view| view.1);
+            matches!(state, State::Lost | State::Waiting)
+        };
+        let plain = self.plain;
+        let (mut state, mut unveiled) = self.pass(frame, pointer, direction, &mark, request);
+        // The view can join without the columns that are outside the page.
+        // What the first pass found with them says nothing about the page.
+        if refused(state, &unveiled) && !self.vetoed {
+            let old = (self.outer, self.rejection, self.plain, self.back);
+            let outer = self.outside(frame);
+            if outer != old.0 {
+                self.set_outer(outer);
+                (self.plain, self.back) = (plain, false);
+                let again = self.pass(frame, pointer, direction, &mark, request);
+                if refused(again.0, &again.1) {
+                    self.set_outer(old.0);
+                    (self.rejection, self.plain, self.back) = (old.1, old.2, old.3);
+                } else {
+                    (state, unveiled) = again;
+                }
+            }
+        }
+        if let Some((view, joined)) = &unveiled {
+            state = *joined;
+            if view.is_some() {
+                self.keep_screen(frame);
+            }
+        } else if state == State::Good {
+            self.screen = None;
+        } else if state == State::Lost && !self.vetoed && (self.back || self.as_shown(frame)) {
+            // The screen is as the last joined view left it.
+            state = State::Waiting;
+            self.rejection = Rejection::Still;
+        }
+        let view = unveiled.and_then(|(view, _)| view);
+        let frame = view.as_ref().unwrap_or(frame);
+        self.recovery = match state {
+            State::Good | State::Blank(_) => false,
+            State::Lost => true,
+            State::Waiting => !(self.back || self.at_reference_at(frame, pointer)),
+        };
+        // A view at the last joined place ends a loss. A view that waits
+        // away from that place starts none.
+        (self.astray, self.returned) = match state {
+            State::Good | State::Blank(_) => (false, false),
+            State::Lost => (true, false),
+            State::Waiting => (self.astray && self.recovery, self.astray && !self.recovery),
+        };
+        if self.plain {
+            self.screen = None;
+        }
+        self.remember_view(frame, state);
+        self.patches.refused = if self.recovery {
+            self.patches.refused + 1
+        } else {
+            0
+        };
+        if !self.recovery {
+            self.movements.seeking = false;
+        }
+        if let Some(view) = view {
+            self.spare = view.into_pixels();
+        }
+        state
+    }
+    // Join, then retry with a learned overlay, then with a detected layout.
+    fn attempt(
+        &mut self,
+        frame: &Bgra8Image,
+        pointer: Option<i32>,
+        expected: Option<i32>,
+        direction: Option<Direction>,
+        mark: &undo::Mark,
+        request: Option<prediction::Forward>,
+    ) -> State {
         let old_strip = self.strip;
-        let mut state = self.join(frame, pointer, None, direction, &mark, request);
+        let state = self.join(frame, pointer, expected, direction, mark, request);
+        let refused = |state: State| matches!(state, State::Lost | State::Waiting);
+        if refused(state) && self.strip != old_strip {
+            self.set_strip(old_strip);
+        }
+        self.retry(frame, pointer, expected, direction, mark, request, state)
+    }
+
+    // The retries of a refused view: with a learned overlay, then with a
+    // detected layout.
+    #[allow(clippy::too_many_arguments)]
+    fn retry(
+        &mut self,
+        frame: &Bgra8Image,
+        pointer: Option<i32>,
+        expected: Option<i32>,
+        direction: Option<Direction>,
+        mark: &undo::Mark,
+        request: Option<prediction::Forward>,
+        mut state: State,
+    ) -> State {
         let open = !(request.is_some() && self.rejection == Rejection::Ambiguous)
             && !self.movements.seeking
             && !self.full()
             && frame.width() as usize * 4 == self.rows.stride
             && frame.height() == self.height as u32;
         let refused = |state: State| matches!(state, State::Lost | State::Waiting);
-        if refused(state) && self.strip != old_strip {
-            self.set_strip(old_strip);
-        }
         if open && refused(state) && !self.vetoed {
             let reason = self.rejection;
             let old = (self.fixed, self.scoped, self.strip);
             if self.reveal(frame) {
-                self.replay(&mark);
-                state = self.join(frame, pointer, None, direction, &mark, request);
+                self.replay(mark);
+                state = self.join(frame, pointer, expected, direction, mark, request);
                 if refused(state) && self.patches.unplaced {
                     (self.fixed, self.scoped) = (old.0, old.1);
                     self.set_strip(old.2);
@@ -895,23 +1099,9 @@ impl Stitcher {
         if open
             && refused(state)
             && !self.vetoed
-            && let Some(retry) = self.join_layout(frame, pointer, direction, &mark)
+            && let Some(retry) = self.join_layout(frame, pointer, direction, mark)
         {
             state = retry;
-        }
-        self.recovery = match state {
-            State::Good | State::Blank(_) => false,
-            State::Lost => true,
-            State::Waiting => !self.at_reference_at(frame, pointer),
-        };
-        self.remember_view(frame, state);
-        self.patches.refused = if self.recovery {
-            self.patches.refused + 1
-        } else {
-            0
-        };
-        if !self.recovery {
-            self.movements.seeking = false;
         }
         state
     }
@@ -929,6 +1119,15 @@ impl Stitcher {
         mark: &undo::Mark,
     ) -> Option<State> {
         let (layout, expected) = self.detect(frame)?;
+        if self.unveiled.is_none() && layout.columns == self.columns {
+            self.detected = Some(layout.bands);
+        }
+        // Below a backdrop, only rows that stay as received can be a band.
+        if let Some(view) = &self.unveiled
+            && (layout.bands.0 > view.stays.0 || layout.bands.1 > view.stays.1)
+        {
+            return None;
+        }
         let old = (self.columns.clone(), self.fixed, self.scoped, self.strip);
         let narrowed = layout.columns != old.0;
         self.reindex(layout.columns);
@@ -955,8 +1154,7 @@ impl Stitcher {
         self.vetoed.then_some(State::Lost)
     }
 
-    // Hash the rows of the new view and count the distinct rows of the last one.
-    fn index_views(&mut self, frame: &Bgra8Image, pointer: Option<i32>) -> usize {
+    fn hash_view(&mut self, frame: &Bgra8Image) {
         if self.hashed.as_ref() != Some(&self.columns) {
             self.next.clear();
             for y in 0..frame.height() {
@@ -964,6 +1162,11 @@ impl Stitcher {
             }
             self.hashed = Some(self.columns.clone());
         }
+    }
+
+    // Hash the rows of the new view and count the distinct rows of the last one.
+    fn index_views(&mut self, frame: &Bgra8Image, pointer: Option<i32>) -> usize {
+        self.hash_view(frame);
         self.next_hover = pointer
             .and_then(|p| {
                 hover::background(p, self.height, |i| &self.active(frame.row(i as u32))[..4])
@@ -1051,7 +1254,9 @@ impl Stitcher {
                 return State::Lost;
             }
         };
-        let (head, foot) = if exact.is_some() || self.scoped || self.movements.seeking {
+        let (head, foot) = if let Some(view) = &self.unveiled {
+            view.bands
+        } else if exact.is_some() || self.scoped || self.movements.seeking {
             current
         } else {
             self.bands(frame)
@@ -1141,7 +1346,11 @@ impl Stitcher {
             } else {
                 self.locations.get(&key).is_some_and(|&p| p >= 0)
             };
-            if distinct && !self.excluded(y, pos + y) {
+            let plain = self
+                .unveiled
+                .as_ref()
+                .is_some_and(|view| view.plain[y as usize]);
+            if distinct && !plain && !self.excluded(y, pos + y) {
                 informative += 1;
                 exact_anchors += usize::from(differences == 0 && self.next[y as usize] == key);
                 first.get_or_insert(y);
@@ -1244,6 +1453,20 @@ impl Stitcher {
         if exact.is_none()
             && distinct_hashes * 5 < self.previous.len() * 4
             && self.repeated_form(frame, pos, head, foot)
+        {
+            self.rejection = Rejection::Ambiguous;
+            return State::Lost;
+        }
+        // Below a backdrop each row hash occurs once, so a view of a later
+        // copy of a form has all its votes at the place of an older copy.
+        // After a loss, or where the edges repeat, nothing tells the two
+        // apart.
+        if self.unveiled.is_none()
+            && exact.is_none()
+            && (self.veiled || !self.renewed.is_empty())
+            && (self.plain
+                || self.astray
+                || !self.placed(frame, pos, start..end, &old_tint, &new_tint, (head, foot)))
         {
             self.rejection = Rejection::Ambiguous;
             return State::Lost;

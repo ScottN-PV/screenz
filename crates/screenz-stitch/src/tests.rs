@@ -530,6 +530,62 @@ fn stationary_bars_inside_body_never_repeat() {
 }
 
 #[test]
+fn only_a_thumb_with_soft_ends_in_a_plain_track_is_a_thin_scrollbar() {
+    // 30 columns at the right edge are the zone at 120 dpi. They are a plain
+    // track unless a shape draws in them.
+    let make = |pos: u32, shape: &dyn Fn(usize, usize) -> Option<u8>| {
+        let mut f = doc(400, 600, pos, 0, 0);
+        let rows = f.pixels_mut().as_chunks_mut::<1600>().0;
+        for (y, row) in rows.iter_mut().enumerate() {
+            for (x, px) in row.as_chunks_mut::<4>().0[370..].iter_mut().enumerate() {
+                let tone = shape(x, y).unwrap_or(252);
+                *px = [tone, tone, tone, 255];
+            }
+        }
+        f
+    };
+    let found = |shape: &dyn Fn(usize, usize) -> Option<u8>| {
+        let f = make(0, shape);
+        crate::veil::thumb(30, 400, 0..600, |y| f.row(y))
+    };
+    let strip = |shape: &dyn Fn(usize, usize) -> Option<u8>| found(shape).map_or(0, |bar| bar.0);
+    let thumb = |top: usize| {
+        move |x: usize, y: usize| {
+            let soft = (y < top + 5 || y >= top + 195) && (x == 16 || x == 26);
+            ((16..27).contains(&x) && (top..top + 200).contains(&y)).then_some(if soft {
+                200
+            } else {
+                139
+            })
+        }
+    };
+    assert_eq!(found(&thumb(100)), Some((14 * 4, 100..300)));
+    assert_eq!(found(&thumb(170)), Some((14 * 4, 170..370)));
+    // A card of the same size has square corners, or a border.
+    let card =
+        |x: usize, y: usize| ((16..27).contains(&x) && (100..300).contains(&y)).then_some(139);
+    assert_eq!(strip(&card), 0);
+    let framed = |x: usize, y: usize| {
+        card(x, y).map(|tone| {
+            if x == 16 || y == 100 || y == 299 {
+                90
+            } else {
+                tone
+            }
+        })
+    };
+    assert_eq!(strip(&framed), 0);
+    // A border is one line. Text is many marks.
+    assert_eq!(strip(&|x, _| (20..22).contains(&x).then_some(90)), 0);
+    let text = |x: usize, y: usize| {
+        (x >= 4 && y % 18 < 12 && (x * 7 + y / 3 * 13).is_multiple_of(5)).then_some(40)
+    };
+    assert_eq!(strip(&text), 0);
+    // A plain margin is not a scrollbar.
+    assert_eq!(strip(&|_, _| None), 0);
+}
+
+#[test]
 fn only_a_solid_track_and_thumb_can_mask_right_edge() {
     let make = |pos: u32, thumb: u32| {
         let mut f = doc(180, 400, pos, 60, 0);
@@ -1586,4 +1642,7 @@ fn top_header_above_right_edge_scrollbar_stitches_cleanly() {
     assert_eq!(s2.position(), 320);
     assert!(s2.strip >= 16 * 4);
 }
+mod cards;
 mod overlay;
+mod review;
+mod veil;

@@ -18,7 +18,8 @@ impl Stitcher {
         let mut peak = 0;
         let mut shift = 0;
         // Sample vertical runs of eight rows at each integer displacement.
-        for x in (0..=self.rows.stride - LANE).step_by(LANE) {
+        let inner = self.inner();
+        for x in (inner.start..=inner.end - LANE).step_by(LANE) {
             let key = |row: &[u8]| self.sample.signature(&row[x..x + LANE]);
             map.clear();
             keys.clear();
@@ -70,13 +71,16 @@ impl Stitcher {
     // button or an unchanged margin does not qualify.
     fn columns(&self, f: &Bgra8Image, d: i32) -> Option<Range<usize>> {
         let h = self.height;
-        let full_end = self.rows.stride - self.strip;
+        let inner = self.inner();
+        let full = inner.start..inner.end - self.strip;
         // Skip rows that are stationary across the full width (top/bottom fixed
         // bands) so tall stacked headers or bottom boxes do not drown out the
         // moving body lanes.
         let active_rows: Vec<i32> = ((-d).max(0)..h - d.max(0))
             .step_by(2)
-            .filter(|&y| self.rows.get(self.offset + y)[..full_end] != f.row(y as u32)[..full_end])
+            .filter(|&y| {
+                self.rows.get(self.offset + y)[full.clone()] != f.row(y as u32)[full.clone()]
+            })
             .collect();
         if active_rows.len() < 16 {
             return None;
@@ -87,7 +91,7 @@ impl Stitcher {
         let w = self.rows.stride / 4;
         let mut still = Vec::new();
         let mut moving = Vec::new();
-        for x in (0..=self.rows.stride - LANE).step_by(LANE) {
+        for x in (inner.start..=inner.end - LANE).step_by(LANE) {
             let mut same = 0;
             let mut moved = 0;
             let mut coverage = 0u8;
@@ -120,7 +124,7 @@ impl Stitcher {
         if still.iter().any(|&x| x > first && x < last) {
             return None;
         }
-        let mut cols = 0..w;
+        let mut cols = inner.start / 4..inner.end / 4;
         if still.iter().filter(|&&x| x < first).count() >= 2
             && let Some(&x) = still.iter().rfind(|&&x| x < first)
         {
@@ -147,7 +151,7 @@ impl Stitcher {
                 }
             }
         }
-        if cols.end < w {
+        if cols.end < inner.end / 4 {
             let track =
                 self.sample
                     .scrollbar_in(f, cols.end, span_start as u32..(span_end + 1) as u32)
@@ -258,7 +262,7 @@ impl Stitcher {
         } else {
             self.columns(f, d)?
         };
-        let proof = cols.start..cols.end.min(self.rows.stride - self.strip);
+        let proof = cols.start..cols.end.min(self.inner().end - self.strip);
         let len = h - d.abs();
         let equal = |i: i32| {
             self.rows.get(self.offset + i + d.max(0))[proof.clone()]
