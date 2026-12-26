@@ -9,6 +9,8 @@ const TRIALS: usize = 4;
 // What an attempt to join changes when the view does not join.
 pub(super) struct Before {
     outer: [usize; 2],
+    bar: Option<Range<u32>>,
+    rate: Option<(i32, i32)>,
     columns: Range<usize>,
     strip: usize,
     fixed: Option<(i32, i32)>,
@@ -242,6 +244,23 @@ impl Stitcher {
         veil::thumb(self.sample.0 / 4, x, rows, |y| f.row(y)).map(|thumb| (thumb.1, track))
     }
 
+    // How the thumb moved since the last joined view. A narrow side that
+    // stays needs no proof from its thumb: a document that becomes a little
+    // longer moves the thumb back, and no later view would agree with the
+    // thumb of the last joined view.
+    pub(super) fn thumb_step(&self, f: &Bgra8Image) -> Option<Step> {
+        let narrow = self.outer[1] <= self.still[1];
+        let bar = self.side_thumb(f).filter(|_| !narrow);
+        self.bar.as_ref().zip(bar).map(|(old, (new, track))| {
+            let length = new.len() as i32;
+            Step {
+                moved: new.start as i32 - old.start as i32,
+                longer: length - old.len() as i32,
+                least: track as i32 / length,
+            }
+        })
+    }
+
     // Keep the thumb of a joined view. The first steps of the page and of
     // the thumb give the ratio for the later views. A thumb of another
     // length belongs to a page of another length: the next steps give a new
@@ -299,6 +318,8 @@ impl Stitcher {
     pub(super) fn before(&self) -> Before {
         Before {
             outer: self.outer,
+            bar: self.bar.clone(),
+            rate: self.rate,
             columns: self.columns.clone(),
             strip: self.strip,
             fixed: self.fixed,
@@ -319,6 +340,7 @@ impl Stitcher {
     // The session as it was before an attempt that did not join.
     pub(super) fn restore(&mut self, before: Before) {
         (self.outer, self.columns, self.strip) = (before.outer, before.columns, before.strip);
+        (self.bar, self.rate) = (before.bar, before.rate);
         self.reindex_hashes();
         (self.fixed, self.scoped) = (before.fixed, before.scoped);
         (self.rejection, self.plain, self.back) = (before.rejection, before.plain, before.back);

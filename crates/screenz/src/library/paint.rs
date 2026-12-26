@@ -640,6 +640,21 @@ impl Surface {
         }
     }
 
+    fn paint_scrollbars(&self, v: &View) {
+        let dpi = v.grid.dpi.max(96);
+        let (vert, horiz) = v.scrollbars();
+        for bar in [vert, horiz].into_iter().flatten() {
+            let drag = v.scroll_drag.is_some_and(|d| d.axis == bar.axis);
+            let hover = v.scroll_hover == Some(bar.axis);
+            let active = drag || hover;
+            self.fill(
+                bar.thumb_visual(active, dpi),
+                super::scrollbar::color(hover, drag),
+                super::scrollbar::radius(active, dpi),
+            );
+        }
+    }
+
     fn paint_canvas_shadow(&self, area: Area, target: Area, dpi: u32) {
         if let Some(vis) = super::editor::intersect(target, area) {
             let spread = crate::geometry::scaled(12, dpi).max(6) as f32;
@@ -774,6 +789,8 @@ impl Surface {
                 );
             }
             self.restore(clip);
+            // Paint 100% view scrollbars outside the canvas clip in the 16 dp gutters.
+            self.paint_scrollbars(v);
             if let Some(item) = g.items.get(g.selected) {
                 if let Some(e) = v.editor.as_ref().filter(|e| e.tool == super::Tool::Crop) {
                     self.crop_header(v, e);
@@ -882,14 +899,7 @@ impl Surface {
                 let preview = a(r.x + d(8), r.y + d(8), r.w - d(16), r.h - d(46));
                 self.fill(preview, MAT, d(6));
             }
-            if g.max > 0 {
-                let h = g.viewport.h;
-                let bar = (i64::from(h) * i64::from(h) / i64::from(h + g.max)).max(i64::from(d(32)))
-                    as i32;
-                let y = g.viewport.y
-                    + (i64::from(g.offset) * i64::from(h - bar) / i64::from(g.max)) as i32;
-                self.fill(a(self.w - d(9), y, d(4), bar), 0x49617b, d(6));
-            }
+            self.paint_scrollbars(v);
 
             // Pass 2 (GDI thumbnails batched together -> single GdiFlush before corner masks).
             for &(i, r) in &visible {

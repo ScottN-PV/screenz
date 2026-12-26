@@ -277,6 +277,27 @@ impl Editor {
             self.choose(Tool::Select)
         }
     }
+    pub fn hits_interactive(&self, map: Map, p: Point, tolerance: i32) -> bool {
+        let near = |m: &Mark| {
+            corners(m).iter().any(|&a| {
+                let (x, y) = map.screen(a);
+                (p.0 - x).abs() <= tolerance && (p.1 - y).abs() <= tolerance
+            })
+        };
+        if self
+            .active()
+            .is_some_and(|m| near(m) || hit(m, p, map, tolerance))
+        {
+            return true;
+        }
+        self.tool == Tool::Select
+            && self
+                .changes
+                .doc
+                .0
+                .iter()
+                .any(|m| m.tool != Tool::Crop && hit(m, p, map, tolerance))
+    }
     pub fn press(&mut self, map: Map, p: Point, tolerance: i32, double: bool) -> bool {
         if double && self.tool == Tool::Crop {
             self.apply_crop();

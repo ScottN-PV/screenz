@@ -298,4 +298,173 @@ fn measure_history() {
         );
     }
 }
+
+#[test]
+#[ignore = "writes offscreen history scroll samples to target/samples and measures tall scroll paint time"]
+fn render_scroll_samples_and_measure_tall_paint() {
+    let _status = crate::update::set_status_for_test(Default::default());
+    let out_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/samples");
+    fs::create_dir_all(&out_dir).unwrap();
+    let codec = Codec::new().unwrap();
+    let now = utc_now();
+
+    // 1. Offscreen 100% view of a tall and wide synthetic picture (1800 x 3600) with both bars.
+    let (pw, ph) = (1800, 3600);
+    let mut big = Surface::new(pw, ph).unwrap();
+    let a = Area::new;
+    big.fill(a(0, 0, pw, ph), 0xf4f7fc, 0);
+    big.fill(a(0, 0, 260, ph), 0x162b47, 0);
+    big.text(a(32, 32, 200, 44), "Report", 28, 0xffffff, 650, DT_LEFT);
+    for row in 0..24 {
+        let y = 110 + row * 140;
+        let tint = [0x2f6fe4, 0x118879, 0x995ac4, 0xf18a51][row as usize % 4];
+        big.fill(a(300, y, 1440, 112), 0xffffff, 12);
+        big.fill(a(300, y, 10, 112), tint, 4);
+        big.text(
+            a(332, y + 14, 520, 36),
+            &format!("Section {:02}  ·  Wide synthetic layout", row + 1),
+            22,
+            0x20304b,
+            600,
+            DT_LEFT,
+        );
+        big.text(
+            a(1380, y + 18, 320, 32),
+            &format!("Column R{}", row + 1),
+            18,
+            0x58708e,
+            500,
+            DT_RIGHT,
+        );
+        big.fill(a(332, y + 66, 980, 12), 0xdbe3ef, 6);
+    }
+    let big_img = std::sync::Arc::new(big.pixels());
+    let big_key = Key {
+        ticks: now,
+        width: pw as u32,
+        height: ph as u32,
+    };
+
+    let dpi = 120u32;
+    let w = crate::geometry::scaled(1040, dpi);
+    let h = crate::geometry::scaled(700, dpi);
+    let mut view = View::default();
+    view.grid.layout(w, h, dpi);
+    view.grid.update(vec![big_key]);
+    view.large = Some((big_key, Some(big_img.clone())));
+    view.docs.insert(big_key, super::editor::Loaded::default());
+    let mut ed = super::Editor::new(big_key, Default::default());
+    ed.changes
+        .apply(super::editor::Doc(vec![super::editor::Mark::new(
+            super::Tool::Box,
+            (320, 240),
+            (780, 370),
+            ed.style,
+        )]));
+    view.editor = Some(ed);
+    let mut canvas = Canvas {
+        actual: true,
+        ..Default::default()
+    };
+    let area = view.canvas_area();
+    canvas.set_offset(area, pw as u32, ph as u32, (220, 320));
+    view.canvas = Some(canvas);
+    // Show hovered vertical bar to verify wider/lighter active look alongside idle horizontal bar.
+    view.scroll_hover = Some(super::scrollbar::Axis::Vertical);
+
+    let mut surf = Surface::new(w, h).unwrap();
+    surf.draw(&view);
+    fs::write(
+        out_dir.join("history-scroll-100.png"),
+        codec.encode(&surf.pixels(), Format::Png, false).unwrap(),
+    )
+    .unwrap();
+
+    // 2. Offscreen History list sample with 24 synthetic items and scrolled vertical bar.
+    let mut keys = Vec::new();
+    let mut thumbs = std::collections::HashMap::new();
+    for i in 0..24 {
+        let img = sample(i % 4);
+        let key = Key {
+            ticks: now - (i as u64 / 6) * 864_000_000_000 - (i as u64 % 6) * 6_000_000_000,
+            width: img.width(),
+            height: img.height(),
+        };
+        let thumb = codec
+            .decode(&codec.encode(&img, Format::Png, true).unwrap(), true)
+            .unwrap();
+        thumbs.insert(key, Some(thumb));
+        keys.push(key);
+    }
+    let mut list = View::default();
+    list.grid.layout(w, h, dpi);
+    list.thumbs = thumbs;
+    list.grid.update(keys);
+    list.grid.offset = list.grid.max / 3;
+    list.scroll_hover = Some(super::scrollbar::Axis::Vertical);
+    surf.draw(&list);
+    fs::write(
+        out_dir.join("history-scroll-list.png"),
+        codec.encode(&surf.pixels(), Format::Png, false).unwrap(),
+    )
+    .unwrap();
+
+    // 3. Measure paint time of one scroll step for a 1,200 x 30,000 tall picture at 100%.
+    let (tw, th) = (1200u32, 30_000u32);
+    let mut tall = Bgra8Image::new_zeroed(tw, th).unwrap();
+    for (y, row) in tall
+        .pixels_mut()
+        .chunks_exact_mut(tw as usize * 4)
+        .enumerate()
+    {
+        let v = (y & 0xff) as u8;
+        for px in row.as_chunks_mut::<4>().0 {
+            px[0] = v;
+            px[1] = v.wrapping_add(40);
+            px[2] = 0xd0;
+            px[3] = 255;
+        }
+    }
+    let tall_arc = std::sync::Arc::new(tall);
+    let tall_key = Key {
+        ticks: now,
+        width: tw,
+        height: th,
+    };
+    let mut tall_view = View::default();
+    tall_view.grid.layout(w, h, dpi);
+    tall_view.grid.update(vec![tall_key]);
+    tall_view.large = Some((tall_key, Some(tall_arc)));
+    tall_view
+        .docs
+        .insert(tall_key, super::editor::Loaded::default());
+    tall_view.editor = Some(super::Editor::new(tall_key, Default::default()));
+    tall_view.canvas = Some(Canvas {
+        actual: true,
+        ..Default::default()
+    });
+    let tarea = tall_view.canvas_area();
+    // Warm up alpha scan and caches.
+    surf.draw(&tall_view);
+    let mut times_ms = Vec::new();
+    for step in 1..=10 {
+        tall_view.canvas.as_mut().unwrap().set_offset(
+            tarea,
+            tw,
+            th,
+            (0, step * tall_view.grid.dp(88)),
+        );
+        let t0 = std::time::Instant::now();
+        surf.draw(&tall_view);
+        times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    times_ms.sort_by(f64::total_cmp);
+    println!(
+        "TALL_PAINT_1200x30000: steps={} min={:.2}ms p50={:.2}ms max={:.2}ms",
+        times_ms.len(),
+        times_ms[0],
+        times_ms[times_ms.len() / 2],
+        times_ms[times_ms.len() - 1]
+    );
+}
 mod editor;

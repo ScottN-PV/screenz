@@ -356,6 +356,7 @@ fn menu_commands_follow_visible_order() {
 
 #[test]
 fn leaving_popup_clears_highlight() -> Result<()> {
+    let _status = crate::update::set_status_for_test(Default::default());
     let popup = Popup::create((0, 0), "Alt+Shift+1", Status::Off)?;
     popup.menu.highlight(popup.hwnd, 4);
     unsafe {
@@ -391,6 +392,7 @@ fn update_row_appears_first_when_verified_update_is_ready() -> Result<()> {
 
 #[test]
 fn hidden_popup_excludes_capture_and_dismisses_on_system_changes() -> Result<()> {
+    let _status = crate::update::set_status_for_test(Default::default());
     for message in [WM_DISPLAYCHANGE, WM_DPICHANGED, WM_QUERYENDSESSION] {
         let popup = Popup::create((0, 0), "Alt+Shift+1", Status::Off)?;
         unsafe {

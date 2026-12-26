@@ -1996,6 +1996,7 @@ fn only_latest_request_survives_a_capture() -> Result<()> {
 }
 #[test]
 fn native_controls_and_live_requests() -> Result<()> {
+    let _status = crate::update::set_status_for_test(Default::default());
     let (tx, rx) = Latest::channel();
     let host = create(super::samples::model(0).data, 0, tx, Status::Off)?;
     let hwnd = host.h;
@@ -2081,6 +2082,7 @@ fn native_controls_and_live_requests() -> Result<()> {
 
 #[test]
 fn settings_dpi_change_in_modal_loop_keeps_client_surface_and_buttons_aligned() -> Result<()> {
+    let _status = crate::update::set_status_for_test(Default::default());
     let (tx, _rx) = Latest::channel();
     let host = create(super::samples::model(5).data, 0, tx, Status::Off)?;
     let hwnd = host.h;
@@ -2277,6 +2279,7 @@ fn settings_dpi_change_in_modal_loop_keeps_client_surface_and_buttons_aligned() 
 
 #[test]
 fn about_licenses_control_and_file_check() -> Result<()> {
+    let _status = crate::update::set_status_for_test(Default::default());
     let about = super::samples::model(PAGE_ABOUT).page();
     let sharing = super::samples::model(PAGE_SHARING).page();
     for expected in [
@@ -2386,6 +2389,7 @@ fn about_licenses_control_and_file_check() -> Result<()> {
 
 #[test]
 fn nested_press_during_dialog_and_closed_receiver_refresh_never_panic() -> Result<()> {
+    let _status = crate::update::set_status_for_test(Default::default());
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -2504,6 +2508,7 @@ fn nested_press_during_dialog_and_closed_receiver_refresh_never_panic() -> Resul
 
 #[test]
 fn settings_500_random_nested_messages_and_fake_dialog_stress() -> Result<()> {
+    let _status = crate::update::set_status_for_test(Default::default());
     let (tx, rx) = Latest::channel();
     let host = create(super::samples::model(2).data, 0, tx, Status::Off)?;
     let hwnd = host.h;

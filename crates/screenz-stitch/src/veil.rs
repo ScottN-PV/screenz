@@ -1304,7 +1304,7 @@ impl Stitcher {
         self.inspected = false;
         self.hashed = None;
         // The rules for a view after a loss stay in force.
-        let state = self.attempt(&view, pointer, Some(expected), direction, mark, None);
+        let state = self.attempt(&view, frame, pointer, Some(expected), direction, mark, None);
         self.hashed = None;
         self.unveiled = None;
         match state {

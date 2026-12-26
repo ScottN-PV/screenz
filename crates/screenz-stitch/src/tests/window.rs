@@ -634,6 +634,106 @@ fn a_picture_that_loads_late_does_not_end_a_capture_beside_a_narrow_side() {
 }
 
 #[test]
+fn a_false_return_on_repeated_forms_does_not_join_beside_a_wide_side() {
+    let page = Forms {
+        size: (605, 844),
+        side: 100,
+        period: 1243,
+    };
+    // After a jump past the overlap, the page moves up by one period to an
+    // earlier copy of the last joined forms. Later views must not join there.
+    let scrolls = [8832, 9027, 9222, 10_366, 7979, 8174, 8369, 8564];
+    let views: Vec<_> = scrolls.iter().map(|&scroll| (scroll, 18_645)).collect();
+    let got = page.session(&views);
+    assert_eq!(got[0], (State::Good, 9027));
+    assert_eq!(got[1], (State::Good, 9222));
+    for (&(state, place), &scroll) in got[2..].iter().zip(&scrolls[3..]) {
+        assert!(
+            state != State::Good || place == scroll,
+            "the view at {scroll} joined at {place}"
+        );
+    }
+}
+
+#[test]
+fn a_mark_that_becomes_longer_does_not_join_repeated_forms() {
+    // A bar beside repeated forms moves as a thumb on the first step, then
+    // becomes longer when the page jumps by one period.
+    let (w, h, bx, per) = (1526, 1083, 1061, 1300);
+    let scrolls = [0, 179, 1526, 1573, 1620];
+    let view = |step: usize, scroll: i32| {
+        let top = 120 + scroll / 25;
+        let length = if step < 2 {
+            80
+        } else {
+            (80 + scroll / 12).min(h - top - 20)
+        };
+        paint(w, h, |x, y| {
+            if x < bx {
+                ink(x, (y + scroll).rem_euclid(per), 1)
+            } else if x < bx + BAR {
+                [bar(x - bx, y, h, top, length); 3]
+            } else if x == bx + BAR {
+                [200; 3]
+            } else {
+                ink(x, y, 50 + step as u32 * 97)
+            }
+        })
+    };
+    let mut s = Stitcher::new(&view(0, scrolls[0])).unwrap();
+    for (step, &scroll) in scrolls.iter().enumerate().skip(1) {
+        let state = s.push(&view(step, scroll));
+        let place = s.position() + scrolls[0];
+        assert!(
+            state != State::Good || place == scroll,
+            "the view at {scroll} joined at {place}"
+        );
+    }
+}
+
+#[test]
+fn a_replayed_view_updates_the_thumb_of_the_side() {
+    // A small overlay appears after the side is accepted. The next view
+    // learns the overlay and replays the refused view before joining.
+    let (w, h, side, rows) = (900, 600, 117, 5128);
+    let view = |step: usize, scroll: i32, overlay: bool| {
+        let length = ((h - 46) * h / rows).max(20);
+        let top = 23 + scroll * (h - 46 - length) / (rows - h);
+        paint(w + side, h, |x, y| {
+            if x >= w {
+                ink(x - w, y, 4 + step as u32 * 991)
+            } else if x >= w - BAR {
+                let m = mark(w - BAR + 4..w - BAR + 15, top..top + length, x, y);
+                if m == [255; 3] { [252; 3] } else { m }
+            } else if overlay && (436..556).contains(&x) && (272..342).contains(&y) {
+                if (x + y) % 9 < 3 {
+                    [200, 40, 40]
+                } else {
+                    [60, 60, 200]
+                }
+            } else if (y + scroll).rem_euclid(503) < 324 {
+                ink(x, y + scroll, 1)
+            } else {
+                [255; 3]
+            }
+        })
+    };
+    let scrolls = [155, 256, 441, 530, 558, 704];
+    let mut s = Stitcher::new(&view(0, scrolls[0], false)).unwrap();
+    assert_eq!(s.push(&view(1, scrolls[1], false)), State::Good);
+    assert_eq!(s.position(), scrolls[1] - scrolls[0]);
+    assert_ne!(s.push(&view(2, scrolls[2], true)), State::Good);
+    for (step, &scroll) in scrolls.iter().enumerate().skip(3) {
+        assert_eq!(
+            s.push(&view(step, scroll, true)),
+            State::Good,
+            "at {scroll}"
+        );
+        assert_eq!(s.position(), scroll - scrolls[0]);
+    }
+}
+
+#[test]
 fn a_long_mark_that_moves_as_a_short_thumb_places_no_view_past_the_overlap() {
     // The track is four times as long as the mark, and a view that moved
     // the mark 80 rows cannot be 140 rows farther.

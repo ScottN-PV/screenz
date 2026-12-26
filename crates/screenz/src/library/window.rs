@@ -72,6 +72,8 @@ impl Drop for ModalGuard<'_> {
 struct Window {
     text: RefCell<Option<text::TextBox>>,
     hwnd: HWND,
+    arrow: HCURSOR,
+    hand: HCURSOR,
     frame: RefCell<Option<Surface>>,
     session: RefCell<Option<Session>>,
     pending: Cell<u32>,
@@ -123,6 +125,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_ACTIVATE if (wp.0 & 0xffff) == WA_INACTIVE as usize => {
                 if let Some(w) = state {
                     w.clear_focus_now_or_later();
+                    w.release_scroll_capture();
+                }
+            }
+            WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
+                if let Some(w) = state
+                    && let Ok(slot) = w.session.try_borrow()
+                    && let Some(s) = slot.as_ref()
+                {
+                    let mut pt = POINT::default();
+                    if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() {
+                        SetCursor(Some(w.cursor_for(&s.view, (pt.x, pt.y))));
+                        return LRESULT(1);
+                    }
                 }
             }
             FRONT => {
@@ -221,9 +236,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let _ = PostMessageW(Some(hwnd), SIZE_CHANGED, WPARAM(0), LPARAM(0));
             }
             WM_CAPTURECHANGED | WM_CANCELMODE => {
-                // ReleaseCapture sends this synchronously. A posted cancel can
-                // arrive after the next press and clear the new drag instead.
+                // ReleaseCapture sends WM_CAPTURECHANGED(lp=0) synchronously while our
+                // session already finished updating drag/hover state; skip queueing a
+                // redundant CANCEL in that case, but cancel immediately on external loss.
                 if let Some(w) = state
+                    && !(msg == WM_CAPTURECHANGED && lp.0 == 0 && w.session.try_borrow().is_err())
                     && let Err(e) = w.service(LOST)
                 {
                     log::recovered(format!("history capture loss: {e}"));
@@ -334,6 +351,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         return LRESULT(0);
                     }
                     w.closing.set(true);
+                    w.release_scroll_capture();
                 }
                 PostQuitMessage(0);
                 return LRESULT(0);
@@ -445,8 +463,12 @@ impl Window {
                 (&raw const dark).cast(),
                 4,
             );
+            let arrow = LoadCursorW(None, IDC_ARROW)?;
+            let hand = LoadCursorW(None, IDC_HAND)?;
             let window = Box::new(Self {
                 hwnd,
+                arrow,
+                hand,
                 text: Default::default(),
                 frame: Default::default(),
                 session: Default::default(),
@@ -460,6 +482,33 @@ impl Window {
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const *window) as isize);
             Ok(window)
+        }
+    }
+
+    fn cursor_for(&self, view: &View, p: (i32, i32)) -> HCURSOR {
+        match view.cursor_at(p) {
+            super::CursorKind::Hand => self.hand,
+            super::CursorKind::Arrow => self.arrow,
+        }
+    }
+
+    fn refresh_cursor(&self, view: &View) {
+        unsafe {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_err() || WindowFromPoint(pt) != self.hwnd {
+                return;
+            }
+            if !ScreenToClient(self.hwnd, &mut pt).as_bool() {
+                return;
+            }
+            let mut rect = RECT::default();
+            if GetClientRect(self.hwnd, &mut rect).is_err() {
+                return;
+            }
+            if pt.x < rect.left || pt.x >= rect.right || pt.y < rect.top || pt.y >= rect.bottom {
+                return;
+            }
+            SetCursor(Some(self.cursor_for(view, (pt.x, pt.y))));
         }
     }
 
@@ -484,6 +533,28 @@ impl Window {
     fn on_focus_clearing_message(&self, msg: u32) {
         if clears_focus_message(msg) {
             self.clear_focus_now_or_later();
+            if msg == WM_KILLFOCUS {
+                self.release_scroll_capture();
+            }
+        }
+    }
+
+    fn release_scroll_capture(&self) {
+        let mut released = false;
+        if let Ok(mut slot) = self.session.try_borrow_mut()
+            && let Some(s) = slot.as_mut()
+        {
+            released = s.view.cancel_drag();
+        }
+        unsafe {
+            if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == self.hwnd {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+            }
+        }
+        if released {
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), SIZE_CHANGED, WPARAM(0), LPARAM(0));
+            }
         }
     }
 
@@ -860,16 +931,8 @@ impl Window {
                 }
                 redraw = true;
             }
-            if bits & CANCEL != 0
-                && let Some(canvas) = &mut s.view.canvas
-            {
-                canvas.drag = None;
-                if let Some(e) = &mut s.view.editor
-                    && e.dragging()
-                {
-                    e.cancel_drag();
-                    redraw = true;
-                }
+            if bits & CANCEL != 0 && s.view.cancel_drag() {
+                redraw = true;
             }
             if bits & RECEIVE != 0 {
                 redraw |= s.view.receive(&s.loader);
@@ -963,6 +1026,12 @@ impl Window {
                 }
                 *slot = Some(Surface::new(w, h)?);
                 s.view.grid.layout(w, h, dpi);
+                if s.view
+                    .scroll_drag
+                    .is_some_and(|d| s.view.scrollbar(d.axis).is_none())
+                {
+                    s.end_scroll_drag(false);
+                }
             }
             s.view.sync(&mut s.loader, &s.shared);
             if let Some(key) = s.view.grid.key() {
@@ -990,6 +1059,7 @@ impl Window {
             }
             drop(slot);
             self.update_text(&s.view)?;
+            self.refresh_cursor(&s.view);
             let _ = InvalidateRect(
                 Some(self.hwnd),
                 dirty.as_ref().map(std::ptr::from_ref),
@@ -1489,6 +1559,289 @@ mod tests {
         }
         assert!(saw_dpi_retry);
         assert!(win.frame.borrow().is_none());
+    }
+
+    #[test]
+    fn interrupted_scrollbar_drag_releases_window_capture_and_clears_hover() {
+        use crate::history::{
+            codec::Codec,
+            files::{Key, Temp, utc_now},
+        };
+        use crate::library::canvas::Canvas;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, VK_ESCAPE, VK_RIGHT};
+
+        let _status = crate::update::set_status_for_test(Default::default());
+        let dir = Temp::new();
+        let folder = Folder::open(&dir.0).unwrap();
+        let codec = Codec::new().unwrap();
+        let now = utc_now();
+        let small_img = screenz_core::Bgra8Image::new_zeroed(10, 10).unwrap();
+        let mut keys = Vec::new();
+        for i in 0..2u64 {
+            let k = Key {
+                ticks: now - i * 600_000_000,
+                width: 10,
+                height: 10,
+            };
+            folder.save(k, &small_img, &codec, u64::MAX).unwrap();
+            keys.push(k);
+        }
+
+        let big_img = Arc::new({
+            let mut im = screenz_core::Bgra8Image::new_zeroed(2400, 3200).unwrap();
+            for px in im.pixels_mut().as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+            im
+        });
+
+        let win = Window::new(Area::new(-31000, -31000, 1040, 700)).unwrap();
+        assert!(!unsafe { IsWindowVisible(win.hwnd) }.as_bool());
+        let shared = Arc::new(Shared::default());
+        let loader = Loader::new(dir.0.clone(), win.hwnd).unwrap();
+        let mut view = View::default();
+        view.grid.layout(1040, 700, 96);
+        view.grid.update(keys.clone());
+        *win.session.borrow_mut() = Some(Session {
+            last_mark_delete: None,
+            actions: Default::default(),
+            hwnd: win.hwnd,
+            folder: Arc::new(folder),
+            shared: shared.clone(),
+            view,
+            loader,
+            last: dir.0.clone(),
+        });
+
+        let lparam = |x: i32, y: i32| LPARAM(((y as u16 as isize) << 16) | (x as u16 as isize));
+        let start_thumb_drag = |win: &Window, big: &Arc<screenz_core::Bgra8Image>| {
+            win.with_session(|s| {
+                s.view.grid.layout(1040, 700, 96);
+                let k = s.view.grid.key().unwrap();
+                s.view.large = Some((k, Some(big.clone())));
+                s.view.canvas = Some(Canvas {
+                    actual: true,
+                    ..Default::default()
+                });
+                let bar = s.view.scrollbars().0.unwrap();
+                let pt = (bar.thumb_hit().x + 2, bar.thumb_hit().y + 2);
+                let down = MSG {
+                    hwnd: win.hwnd,
+                    message: WM_LBUTTONDOWN,
+                    lParam: lparam(pt.0, pt.1),
+                    ..Default::default()
+                };
+                assert!(s.route_with_mods(&down, false, false)?);
+                assert!(s.view.scroll_drag.is_some());
+                assert_eq!(unsafe { GetCapture() }, win.hwnd);
+                Ok(pt)
+            })
+            .unwrap()
+        };
+        let send_button_up = |win: &Window, pt: (i32, i32)| {
+            win.with_session(|s| {
+                let up = MSG {
+                    hwnd: win.hwnd,
+                    message: WM_LBUTTONUP,
+                    lParam: lparam(pt.0, pt.1),
+                    ..Default::default()
+                };
+                let _ = s.route_with_mods(&up, false, false)?;
+                Ok(())
+            })
+            .unwrap();
+        };
+
+        // 1. Right key interrupts thumb drag -> capture must not remain on our window.
+        let pt = start_thumb_drag(&win, &big_img);
+        win.with_session(|s| {
+            let msg = MSG {
+                hwnd: win.hwnd,
+                message: WM_KEYDOWN,
+                wParam: WPARAM(VK_RIGHT.0 as usize),
+                ..Default::default()
+            };
+            assert!(s.route_with_mods(&msg, false, false)?);
+            Ok(())
+        })
+        .unwrap();
+        send_button_up(&win, pt);
+        assert_ne!(
+            unsafe { GetCapture() },
+            win.hwnd,
+            "capture leaked after Right key"
+        );
+
+        // 2. Esc key interrupts thumb drag -> capture must not remain.
+        let pt = start_thumb_drag(&win, &big_img);
+        win.with_session(|s| {
+            let msg = MSG {
+                hwnd: win.hwnd,
+                message: WM_KEYDOWN,
+                wParam: WPARAM(VK_ESCAPE.0 as usize),
+                ..Default::default()
+            };
+            assert!(s.route_with_mods(&msg, false, false)?);
+            Ok(())
+        })
+        .unwrap();
+        send_button_up(&win, pt);
+        assert_ne!(
+            unsafe { GetCapture() },
+            win.hwnd,
+            "capture leaked after Esc key"
+        );
+
+        // 3. New capture (open_pending) interrupts thumb drag -> capture must not remain.
+        let pt = start_thumb_drag(&win, &big_img);
+        let other = keys[1];
+        *shared.show.lock().unwrap() = Some(other);
+        win.with_session(|s| {
+            s.open_pending();
+            Ok(())
+        })
+        .unwrap();
+        send_button_up(&win, pt);
+        assert_ne!(
+            unsafe { GetCapture() },
+            win.hwnd,
+            "capture leaked after new capture"
+        );
+
+        // 4. Bar disappears during resize before WM_MOUSEMOVE -> capture must not remain.
+        let pt = start_thumb_drag(&win, &big_img);
+        win.with_session(|s| {
+            // Shrink image to fit viewport so scrollbar disappears mid-drag.
+            let k = s.view.grid.key().unwrap();
+            s.view.large = Some((k, Some(Arc::new(small_img.clone()))));
+            let mv = MSG {
+                hwnd: win.hwnd,
+                message: WM_MOUSEMOVE,
+                lParam: lparam(pt.0, pt.1 + 20),
+                ..Default::default()
+            };
+            let _ = s.route_with_mods(&mv, false, false)?;
+            Ok(())
+        })
+        .unwrap();
+        send_button_up(&win, pt);
+        assert_ne!(
+            unsafe { GetCapture() },
+            win.hwnd,
+            "capture leaked when bar disappeared"
+        );
+
+        // 5. Focus lost via Window::proc (WM_KILLFOCUS) -> capture released and scroll_hover cleared.
+        let pt = start_thumb_drag(&win, &big_img);
+        unsafe {
+            let _ = proc(win.hwnd, WM_KILLFOCUS, WPARAM(0), LPARAM(0));
+        }
+        send_button_up(&win, pt);
+        assert_ne!(
+            unsafe { GetCapture() },
+            win.hwnd,
+            "capture leaked after WM_KILLFOCUS"
+        );
+        assert_eq!(
+            win.session.borrow().as_ref().unwrap().view.scroll_hover,
+            None,
+            "scroll_hover must be cleared on lost capture/focus"
+        );
+
+        // 6. Delete of the current item (Session::refresh) interrupts thumb drag -> drag cleared & capture released.
+        let pt = start_thumb_drag(&win, &big_img);
+        let current = win
+            .session
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .view
+            .grid
+            .key()
+            .unwrap();
+        let _ = fs::remove_file(dir.0.join(current.name(false)));
+        let _ = fs::remove_file(dir.0.join(current.name(true)));
+        win.with_session(|s| s.refresh()).unwrap();
+        assert!(
+            win.session
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .view
+                .scroll_drag
+                .is_none(),
+            "scroll_drag must clear when item is deleted on refresh"
+        );
+        send_button_up(&win, pt);
+        assert_ne!(
+            unsafe { GetCapture() },
+            win.hwnd,
+            "capture leaked after item delete"
+        );
+
+        // 7. WM_CAPTURECHANGED via Window::proc clears scroll_drag and scroll_hover.
+        let pt = start_thumb_drag(&win, &big_img);
+        unsafe {
+            let _ = proc(win.hwnd, WM_CAPTURECHANGED, WPARAM(0), LPARAM(0));
+        }
+        assert!(
+            win.session
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .view
+                .scroll_drag
+                .is_none()
+        );
+        assert_eq!(
+            win.session.borrow().as_ref().unwrap().view.scroll_hover,
+            None
+        );
+        send_button_up(&win, pt);
+        assert_ne!(unsafe { GetCapture() }, win.hwnd);
+
+        // 8. Stray capture with no active drag is released by WM_LBUTTONUP.
+        unsafe {
+            windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(win.hwnd);
+        }
+        assert_eq!(unsafe { GetCapture() }, win.hwnd);
+        send_button_up(&win, pt);
+        assert_ne!(
+            unsafe { GetCapture() },
+            win.hwnd,
+            "WM_LBUTTONUP must release stray capture"
+        );
+
+        // 9. Running picture drag keeps its capture when an unrelated scroll reset runs.
+        win.with_session(|s| {
+            let area = s.view.canvas_area();
+            let k = s.view.grid.key().unwrap();
+            s.view.large = Some((k, Some(big_img.clone())));
+            s.view.canvas = Some(Canvas {
+                actual: true,
+                ..Default::default()
+            });
+            let drag_pt = (area.x + 80, area.y + 80);
+            let down = MSG {
+                hwnd: win.hwnd,
+                message: WM_LBUTTONDOWN,
+                lParam: lparam(drag_pt.0, drag_pt.1),
+                ..Default::default()
+            };
+            assert!(s.route_with_mods(&down, false, false)?);
+            assert!(s.view.canvas.as_ref().unwrap().drag.is_some());
+            assert_eq!(unsafe { GetCapture() }, win.hwnd);
+            s.end_scroll_drag(false);
+            assert_eq!(
+                unsafe { GetCapture() },
+                win.hwnd,
+                "active picture drag must keep capture"
+            );
+            Ok(())
+        })
+        .unwrap();
+        send_button_up(&win, pt);
+        assert_ne!(unsafe { GetCapture() }, win.hwnd);
     }
 }
 

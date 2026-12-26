@@ -325,6 +325,8 @@ pub struct Stitcher {
     // of the page and of the thumb between two joined views.
     bar: Option<Range<u32>>,
     rate: Option<(i32, i32)>,
+    // The page step of the last joined view, for keep_thumb.
+    last_step: i32,
     highlights: Vec<(i32, Range<i32>)>,
     previous_hover: Range<i32>,
     next_hover: Range<i32>,
@@ -404,6 +406,7 @@ impl Stitcher {
             thumb: None,
             bar: None,
             rate: None,
+            last_step: 0,
             vetoed: false,
             highlights: Vec::new(),
             previous_hover: 0..0,
@@ -957,7 +960,7 @@ impl Stitcher {
             None
         };
         if unveiled.is_none() {
-            state = self.retry(frame, pointer, None, direction, mark, request, state);
+            state = self.retry(frame, frame, pointer, None, direction, mark, request, state);
             // The layout can show a band that the first attempt did not have.
             if veil(self, state) && (!early || self.detected.is_some()) {
                 unveiled = self.join_unveiled(frame, pointer, direction, mark, request);
@@ -992,20 +995,8 @@ impl Stitcher {
             let state = view.as_ref().map_or(state, |view| view.1);
             matches!(state, State::Lost | State::Waiting)
         };
-        let (plain, origin) = (self.plain, self.offset);
-        // A narrow side that stays needs no proof from its thumb. A document
-        // that becomes a little longer moves the thumb back, and no later view
-        // would agree with the thumb of the last joined view.
-        let narrow = self.outer[1] <= self.still[1];
-        let bar = self.side_thumb(frame).filter(|_| !narrow);
-        self.thumb = self.bar.as_ref().zip(bar).map(|(old, (new, track))| {
-            let length = new.len() as i32;
-            outer::Step {
-                moved: new.start as i32 - old.start as i32,
-                longer: length - old.len() as i32,
-                least: track as i32 / length,
-            }
-        });
+        let plain = self.plain;
+        self.thumb = self.thumb_step(frame);
         let (mut state, mut unveiled) = self.pass(frame, pointer, direction, &mark, request);
         let mut moved = self.thumb.take().map(|thumb| thumb.moved);
         // The view can join without the columns that are outside the page.
@@ -1018,12 +1009,12 @@ impl Stitcher {
             self.set_outer(outer);
             (self.plain, self.back, self.thumb) = (plain, false, thumb);
             let again = self.pass(frame, pointer, direction, &mark, request);
-            self.thumb = None;
+            let trial = self.thumb.take();
             if refused(again.0, &again.1) {
                 self.restore(before);
             } else {
                 (state, unveiled) = again;
-                moved = thumb.map(|thumb| thumb.moved);
+                moved = trial.map(|thumb| thumb.moved);
             }
         }
         if let Some((view, joined)) = &unveiled {
@@ -1038,8 +1029,8 @@ impl Stitcher {
             state = State::Waiting;
             self.rejection = Rejection::Still;
         }
-        if self.outer[1] != 0 && matches!(state, State::Good | State::Blank(_)) {
-            self.keep_thumb(frame, self.offset - origin, moved);
+        if self.outer[1] != 0 && state == State::Good {
+            self.keep_thumb(frame, self.last_step, moved);
         }
         let view = unveiled.and_then(|(view, _)| view);
         let frame = view.as_ref().unwrap_or(frame);
@@ -1073,9 +1064,11 @@ impl Stitcher {
         state
     }
     // Join, then retry with a learned overlay, then with a detected layout.
+    #[allow(clippy::too_many_arguments)]
     fn attempt(
         &mut self,
         frame: &Bgra8Image,
+        raw: &Bgra8Image,
         pointer: Option<i32>,
         expected: Option<i32>,
         direction: Option<Direction>,
@@ -1088,7 +1081,9 @@ impl Stitcher {
         if refused(state) && self.strip != old_strip {
             self.set_strip(old_strip);
         }
-        self.retry(frame, pointer, expected, direction, mark, request, state)
+        self.retry(
+            frame, raw, pointer, expected, direction, mark, request, state,
+        )
     }
 
     // The retries of a refused view: with a learned overlay, then with a
@@ -1097,6 +1092,7 @@ impl Stitcher {
     fn retry(
         &mut self,
         frame: &Bgra8Image,
+        raw: &Bgra8Image,
         pointer: Option<i32>,
         expected: Option<i32>,
         direction: Option<Direction>,
@@ -1114,7 +1110,7 @@ impl Stitcher {
             let reason = self.rejection;
             let old = (self.fixed, self.scoped, self.strip);
             if self.reveal(frame) {
-                self.replay(mark);
+                self.replay(raw, mark);
                 state = self.join(frame, pointer, expected, direction, mark, request);
                 if refused(state) && self.patches.unplaced {
                     (self.fixed, self.scoped) = (old.0, old.1);
@@ -1127,7 +1123,7 @@ impl Stitcher {
         if open
             && refused(state)
             && !self.vetoed
-            && let Some(retry) = self.join_layout(frame, pointer, direction, mark)
+            && let Some(retry) = self.join_layout(frame, raw, pointer, direction, mark)
         {
             state = retry;
         }
@@ -1142,6 +1138,7 @@ impl Stitcher {
     fn join_layout(
         &mut self,
         frame: &Bgra8Image,
+        raw: &Bgra8Image,
         pointer: Option<i32>,
         direction: Option<Direction>,
         mark: &undo::Mark,
@@ -1166,7 +1163,7 @@ impl Stitcher {
         if narrowed && matches!(retry, State::Lost | State::Waiting) && !self.vetoed {
             let reason = self.rejection;
             if self.reveal(frame) {
-                self.replay(mark);
+                self.replay(raw, mark);
                 retry = self.join(frame, pointer, Some(expected), direction, mark, None);
             } else {
                 self.rejection = reason;
@@ -1226,7 +1223,7 @@ impl Stitcher {
 
     // A refused view became useful when an overlay explained it. Join it first,
     // or the next view can be too far from the known rows.
-    fn replay(&mut self, mark: &undo::Mark) {
+    fn replay(&mut self, raw: &Bgra8Image, mark: &undo::Mark) {
         if !self.patches.unplaced {
             return;
         }
@@ -1237,14 +1234,22 @@ impl Stitcher {
         };
         // Continue from the last joined view if only the overlay stopped the first refused ones.
         let recovery = std::mem::replace(&mut self.recovery, self.patches.refused > 3);
+        let saved = self.thumb;
+        self.thumb = self.thumb_step(&view);
         self.patches.raw = false;
         self.hashed = None;
         let replayed = self.join(&view, None, None, None, mark, None);
         self.hashed = None;
         if replayed == State::Good {
+            let moved = self.thumb.take().map(|thumb| thumb.moved);
+            if self.outer[1] != 0 {
+                self.keep_thumb(&view, self.last_step, moved);
+            }
+            self.thumb = self.thumb_step(raw);
             self.recovery = false;
             self.remember_view(&view, State::Good);
         } else {
+            self.thumb = saved;
             self.recovery = recovery;
             self.patches.raw = true;
             self.patches.received = view.pixels().to_vec();
@@ -1560,6 +1565,7 @@ impl Stitcher {
             (stored_head, stored_foot),
             (head, foot),
         );
+        self.last_step = pos - self.offset;
         self.offset = pos;
         self.fixed = Some((head, foot));
         std::mem::swap(&mut self.previous, &mut self.next);

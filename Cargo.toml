@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.15.4"
+version = "0.15.5"
 edition = "2024"
 authors = ["Screenz contributors"]
 repository = "https://github.com/ScottN-PV/screenz"
@@ -26,3 +26,19 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+
+[profile.test]
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true
+
+[profile.test.package.screenz-core]
+opt-level = 2
+
+[profile.test.package.screenz-stitch]
+opt-level = 2
+
+[profile.review]
+inherits = "release"
+lto = "off"
+codegen-units = 16

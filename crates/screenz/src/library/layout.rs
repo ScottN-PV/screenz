@@ -329,6 +329,7 @@ mod tests {
     }
     #[test]
     fn grid_scales_and_virtualizes() {
+        let _status = crate::update::set_status_for_test(Default::default());
         for dpi in [96, 120, 144, 192] {
             for count in [0, 1, 1000] {
                 let mut g = Grid::default();
@@ -394,6 +395,7 @@ mod tests {
 
     #[test]
     fn copy_image_and_copy_path_buttons_fit_at_min_size_and_all_scales() {
+        let _status = crate::update::set_status_for_test(Default::default());
         let overlap = |a: Area, b: Area| {
             a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
         };
@@ -454,6 +456,7 @@ mod tests {
 
     #[test]
     fn labeled_copy_buttons_fit_rendered_text_at_all_scales() {
+        let _status = crate::update::set_status_for_test(Default::default());
         use crate::library::paint::Surface;
         for dpi in [96, 120, 144, 192] {
             let mut g = Grid::default();
