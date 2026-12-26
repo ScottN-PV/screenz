@@ -1642,7 +1642,8 @@ fn top_header_above_right_edge_scrollbar_stitches_cleanly() {
     assert_eq!(s2.position(), 320);
     assert!(s2.strip >= 16 * 4);
 }
+mod backdrop;
 mod cards;
 mod overlay;
-mod review;
 mod veil;
+mod window;

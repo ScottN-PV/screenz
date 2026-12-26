@@ -7,6 +7,7 @@ use super::*;
 const BACKDROP: u8 = 107;
 const LIMIT: usize = 2;
 
+#[derive(Clone)]
 pub(super) struct Overlay {
     rows: Range<i32>,
     columns: Range<usize>,
@@ -19,7 +20,7 @@ pub(super) struct Overlay {
     visible: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Overlays {
     known: Vec<Overlay>,
 }

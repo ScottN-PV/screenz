@@ -19,6 +19,8 @@ pub(super) struct Mark {
     fixed: Option<(i32, i32)>,
     columns: Range<usize>,
     outer: [usize; 2],
+    bar: Option<Range<u32>>,
+    rate: Option<(i32, i32)>,
     scoped: bool,
     strip: usize,
     veiled: bool,
@@ -50,6 +52,8 @@ impl Stitcher {
             offset: self.offset,
             columns: self.columns.clone(),
             outer: self.outer,
+            bar: self.bar.clone(),
+            rate: self.rate,
             fixed: self.fixed,
             scoped: self.scoped,
             strip: self.strip,
@@ -87,6 +91,7 @@ impl Stitcher {
             if saved.fixed.is_none() {
                 saved.fixed = Some((head, foot));
                 saved.columns = self.columns.clone();
+                saved.outer = self.outer;
                 saved.scoped = self.scoped;
                 saved.strip = self.strip;
             }
@@ -183,6 +188,7 @@ impl Stitcher {
             *pos ^= y;
         }
         self.outer = cut.outer;
+        (self.bar, self.rate) = (cut.bar, cut.rate);
         self.reindex(cut.columns);
         self.set_strip(cut.strip);
         self.previous.clear();

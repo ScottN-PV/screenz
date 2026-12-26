@@ -145,12 +145,20 @@ pub(super) struct Stored {
 // track, one thumb of equal rows, and at most one arrow head at each end.
 // The result is the width from that column to the edge, in bytes, and the
 // rows of the thumb.
+#[cfg(test)]
+thread_local! {
+    // The number of calls of thumb() in this thread.
+    pub(super) static THUMBS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn thumb<'a>(
     zone: usize,
     right: usize,
     rows: Range<u32>,
     row: impl Fn(u32) -> &'a [u8],
 ) -> Option<(usize, Range<u32>)> {
+    #[cfg(test)]
+    THUMBS.with(|n| n.set(n.get() + 1));
     let zone = zone.min(right);
     let soft = zone as u32 / 4;
     if zone < 8 || rows.len() < zone * 2 {
@@ -227,9 +235,13 @@ pub(super) fn thumb<'a>(
 }
 
 // The rows of a track that ends at a column: a band can cut the track.
-pub(super) fn track(f: &Bgra8Image, right: usize, rows: Range<u32>) -> Range<u32> {
+pub(super) fn track<'a>(
+    row: impl Fn(u32) -> &'a [u8],
+    right: usize,
+    rows: Range<u32>,
+) -> Range<u32> {
     let middle = rows.start + rows.len() as u32 / 2;
-    let plain = |y: &u32| f.row(*y)[right - 4..right] == f.row(middle)[right - 4..right];
+    let plain = |y: &u32| row(*y)[right - 4..right] == row(middle)[right - 4..right];
     let above = (rows.start..middle).rev().take_while(plain).count() as u32;
     middle - above..middle + (middle..rows.end).take_while(plain).count() as u32
 }
@@ -413,7 +425,7 @@ struct Changed {
 
 impl Stitcher {
     // A row of the last joined view as the screen showed it.
-    fn shown(&self, y: i32) -> Option<&[u8]> {
+    pub(super) fn shown(&self, y: i32) -> Option<&[u8]> {
         match &self.screen {
             Some((at, pixels)) => (*at == self.offset)
                 .then(|| &pixels[y as usize * self.rows.stride..][..self.rows.stride]),
@@ -669,7 +681,7 @@ impl Stitcher {
         };
         // The known bands can be too large, and a band can cut the track.
         let rows = head as u32..(self.height - foot) as u32;
-        let track = track(f, right, 0..self.height as u32);
+        let track = track(|y| f.row(y), right, 0..self.height as u32);
         found(rows.clone()).or_else(|| found(track.clone()).filter(|_| track != rows))
     }
 
@@ -1281,6 +1293,7 @@ impl Stitcher {
         let shift = expected - self.offset;
         let wheel = self.wheel.against(direction, shift);
         if wheel == Some(true)
+            || self.against_thumb(shift)
             || request.is_some_and(|request| !request.allows(shift))
             || (wheel.is_none() && request.is_none() && expected < self.rows.start)
         {

@@ -50,7 +50,7 @@ pub enum Direction {
     Down,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 enum WheelSign {
     #[default]
     Unknown,
@@ -318,6 +318,13 @@ pub struct Stitcher {
     unveiled: Option<veil::Unveiled>,
     wheel: WheelSign,
     vetoed: bool,
+    // The step of the thumb of the scrollbar at the side, while a view tries
+    // to join.
+    thumb: Option<outer::Step>,
+    // The rows of that thumb at the last joined view, and the first steps
+    // of the page and of the thumb between two joined views.
+    bar: Option<Range<u32>>,
+    rate: Option<(i32, i32)>,
     highlights: Vec<(i32, Range<i32>)>,
     previous_hover: Range<i32>,
     next_hover: Range<i32>,
@@ -394,6 +401,9 @@ impl Stitcher {
             detected: None,
             unveiled: None,
             wheel: WheelSign::default(),
+            thumb: None,
+            bar: None,
+            rate: None,
             vetoed: false,
             highlights: Vec::new(),
             previous_hover: 0..0,
@@ -982,23 +992,38 @@ impl Stitcher {
             let state = view.as_ref().map_or(state, |view| view.1);
             matches!(state, State::Lost | State::Waiting)
         };
-        let plain = self.plain;
+        let (plain, origin) = (self.plain, self.offset);
+        // A narrow side that stays needs no proof from its thumb. A document
+        // that becomes a little longer moves the thumb back, and no later view
+        // would agree with the thumb of the last joined view.
+        let narrow = self.outer[1] <= self.still[1];
+        let bar = self.side_thumb(frame).filter(|_| !narrow);
+        self.thumb = self.bar.as_ref().zip(bar).map(|(old, (new, track))| {
+            let length = new.len() as i32;
+            outer::Step {
+                moved: new.start as i32 - old.start as i32,
+                longer: length - old.len() as i32,
+                least: track as i32 / length,
+            }
+        });
         let (mut state, mut unveiled) = self.pass(frame, pointer, direction, &mark, request);
+        let mut moved = self.thumb.take().map(|thumb| thumb.moved);
         // The view can join without the columns that are outside the page.
         // What the first pass found with them says nothing about the page.
-        if refused(state, &unveiled) && !self.vetoed {
-            let old = (self.outer, self.rejection, self.plain, self.back);
-            let outer = self.outside(frame);
-            if outer != old.0 {
-                self.set_outer(outer);
-                (self.plain, self.back) = (plain, false);
-                let again = self.pass(frame, pointer, direction, &mark, request);
-                if refused(again.0, &again.1) {
-                    self.set_outer(old.0);
-                    (self.rejection, self.plain, self.back) = (old.1, old.2, old.3);
-                } else {
-                    (state, unveiled) = again;
-                }
+        if refused(state, &unveiled)
+            && !self.vetoed
+            && let Some((outer, thumb)) = self.outside(frame)
+        {
+            let before = self.before();
+            self.set_outer(outer);
+            (self.plain, self.back, self.thumb) = (plain, false, thumb);
+            let again = self.pass(frame, pointer, direction, &mark, request);
+            self.thumb = None;
+            if refused(again.0, &again.1) {
+                self.restore(before);
+            } else {
+                (state, unveiled) = again;
+                moved = thumb.map(|thumb| thumb.moved);
             }
         }
         if let Some((view, joined)) = &unveiled {
@@ -1012,6 +1037,9 @@ impl Stitcher {
             // The screen is as the last joined view left it.
             state = State::Waiting;
             self.rejection = Rejection::Still;
+        }
+        if self.outer[1] != 0 && matches!(state, State::Good | State::Blank(_)) {
+            self.keep_thumb(frame, self.offset - origin, moved);
         }
         let view = unveiled.and_then(|(view, _)| view);
         let frame = view.as_ref().unwrap_or(frame);
@@ -1486,6 +1514,10 @@ impl Stitcher {
         // Validate both source spans before changing any block, including at a size limit.
         if exposed.start < 0 || exposed.end > self.height || exposed.end < exposed.start {
             self.rejection = Rejection::Bounds;
+            return State::Lost;
+        }
+        if self.against_thumb(pos - self.offset) {
+            self.rejection = Rejection::Proof;
             return State::Lost;
         }
         if exact.is_none()
