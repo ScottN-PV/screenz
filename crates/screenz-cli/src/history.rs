@@ -135,6 +135,91 @@ pub fn is_regular(meta: &fs::Metadata) -> bool {
     meta.is_file() && is_plain(meta)
 }
 
+#[derive(Debug)]
+pub enum BoundedReadError {
+    Io(io::Error),
+    NotRegular,
+    TooLarge { len: u64 },
+}
+
+impl std::fmt::Display for BoundedReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "{e}"),
+            Self::NotRegular => write!(f, "file is not a regular file or is a reparse point"),
+            Self::TooLarge { len } => write!(f, "file size ({len} bytes) exceeds maximum allowed"),
+        }
+    }
+}
+
+fn read_handle_bounded(
+    file: File,
+    initial_len: u64,
+    max_bytes: u64,
+) -> Result<Vec<u8>, BoundedReadError> {
+    use std::io::Read;
+    if initial_len > max_bytes {
+        return Err(BoundedReadError::TooLarge { len: initial_len });
+    }
+    let cap = usize::try_from(initial_len.min(max_bytes)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(BoundedReadError::Io)?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(BoundedReadError::TooLarge {
+            len: bytes.len() as u64,
+        });
+    }
+    Ok(bytes)
+}
+
+/// Strict reader for Agent Store items, History items, sidecars, `config.txt`, and every MCP
+/// input. Opens `path` with `FILE_FLAG_OPEN_REPARSE_POINT` (sharing read, write, and delete so
+/// concurrent atomic saves or deletes do not fail), verifies on the open handle that it is a
+/// regular non-reparse file, and reads at most `max_bytes` using `Read::take(max_bytes + 1)`.
+pub fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, BoundedReadError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .open(path)
+        .map_err(BoundedReadError::Io)?;
+    let meta = file.metadata().map_err(BoundedReadError::Io)?;
+    if !is_regular(&meta) {
+        return Err(BoundedReadError::NotRegular);
+    }
+    read_handle_bounded(file, meta.len(), max_bytes)
+}
+
+/// Normal bounded reader for non-MCP CLI user-typed file paths. Follows symlinks, directory
+/// junctions, and OneDrive placeholders with standard read/write/delete sharing (matching 0.15.5
+/// `fs::read`) while enforcing the `max_bytes` limit via `Read::take(max_bytes + 1)`.
+pub fn read_user_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, BoundedReadError> {
+    let file = File::open(path).map_err(BoundedReadError::Io)?;
+    let meta = file.metadata().map_err(BoundedReadError::Io)?;
+    if !meta.is_file() {
+        return Err(BoundedReadError::NotRegular);
+    }
+    read_handle_bounded(file, meta.len(), max_bytes)
+}
+
+/// Opens `path` with `FILE_FLAG_OPEN_REPARSE_POINT` (attribute-only access), verifying on the
+/// open handle that it is a regular non-reparse file and returning its byte length.
+pub fn verify_regular_file_handle(path: &Path) -> Result<u64, BoundedReadError> {
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .map_err(BoundedReadError::Io)?;
+    let meta = file.metadata().map_err(BoundedReadError::Io)?;
+    if !is_regular(&meta) {
+        return Err(BoundedReadError::NotRegular);
+    }
+    Ok(meta.len())
+}
+
 pub fn ensure_safe_dir(path: &Path) -> Result<Vec<File>, String> {
     if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("History folder path is invalid.".into());
@@ -667,6 +752,164 @@ mod tests {
             write_explicit_png(&valid_junc, b"junc-ok").unwrap();
             assert_eq!(fs::read(real_sub.join("via.png")).unwrap(), b"junc-ok");
             let _ = fs::remove_dir(&junc_sub);
+        }
+    }
+
+    #[test]
+    fn read_regular_file_bounded_enforces_size_limit_and_rejects_directories_and_junctions() {
+        let tmp = TempDir::new();
+        let file = tmp.0.join("sample.bin");
+        fs::write(&file, b"0123456789").unwrap();
+
+        // Exact limit succeeds.
+        assert_eq!(read_regular_file_bounded(&file, 10).unwrap(), b"0123456789");
+        // 1 byte over fails with TooLarge.
+        assert!(matches!(
+            read_regular_file_bounded(&file, 9),
+            Err(BoundedReadError::TooLarge { len: 10 })
+        ));
+        // Directory fails.
+        assert!(read_regular_file_bounded(&tmp.0, 1024).is_err());
+        // Junction fails.
+        let target = tmp.0.join("target");
+        let junc = tmp.0.join("junc");
+        fs::create_dir(&target).unwrap();
+        let out = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .output()
+            .expect("run mklink /J");
+        assert!(out.status.success(), "mklink /J failed: {out:?}");
+        assert!(read_regular_file_bounded(&junc, 1024).is_err());
+        let _ = fs::remove_dir(&junc);
+    }
+
+    #[test]
+    fn read_regular_file_bounded_shares_write_and_delete_and_bounds_growing_files() {
+        let tmp = TempDir::new();
+        let file = tmp.0.join("config.txt");
+        fs::write(&file, b"mcp_enabled=on\n").unwrap();
+
+        // 1. Another handle holding write access with READ|WRITE sharing must not block strict read.
+        let writer = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .open(&file)
+            .unwrap();
+        assert_eq!(
+            read_regular_file_bounded(&file, 1024).unwrap(),
+            b"mcp_enabled=on\n"
+        );
+        drop(writer);
+
+        // 2. Another handle holding DELETE access (such as a concurrent rename/delete) must not
+        //    block read_regular_file_bounded (proves FILE_SHARE_DELETE is set on the strict open).
+        let deleter = OpenOptions::new()
+            .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+            .open(&file)
+            .unwrap();
+        assert_eq!(
+            read_regular_file_bounded(&file, 1024).unwrap(),
+            b"mcp_enabled=on\n"
+        );
+        drop(deleter);
+
+        // 3. A file that grows past max_bytes after metadata() is still bounded to max_bytes + 1
+        //    and rejected with TooLarge.
+        let growing = tmp.0.join("growing.bin");
+        fs::write(&growing, b"1234").unwrap();
+        let reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+            .open(&growing)
+            .unwrap();
+        let initial_len = reader.metadata().unwrap().len();
+        assert_eq!(initial_len, 4);
+        {
+            let mut appender = OpenOptions::new()
+                .append(true)
+                .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+                .open(&growing)
+                .unwrap();
+            appender.write_all(&[b'x'; 64]).unwrap();
+            appender.flush().unwrap();
+        }
+        assert!(matches!(
+            read_handle_bounded(reader, initial_len, 10),
+            Err(BoundedReadError::TooLarge { len: 11 })
+        ));
+    }
+
+    #[test]
+    fn read_user_file_bounded_follows_links_allows_shared_writer_and_enforces_limit() {
+        let tmp = TempDir::new();
+        let real_dir = tmp.0.join("real");
+        let junc_dir = tmp.0.join("junc");
+        fs::create_dir(&real_dir).unwrap();
+        let real_file = real_dir.join("data.bin");
+        fs::write(&real_file, b"0123456789").unwrap();
+
+        // Exact limit succeeds, 1 byte over fails.
+        assert_eq!(
+            read_user_file_bounded(&real_file, 10).unwrap(),
+            b"0123456789"
+        );
+        assert!(matches!(
+            read_user_file_bounded(&real_file, 9),
+            Err(BoundedReadError::TooLarge { len: 10 })
+        ));
+
+        // File held open for writing with FILE_SHARE_READ | FILE_SHARE_WRITE succeeds.
+        let writer = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .open(&real_file)
+            .unwrap();
+        assert_eq!(
+            read_user_file_bounded(&real_file, 10).unwrap(),
+            b"0123456789"
+        );
+        drop(writer);
+
+        // Directory junction in path succeeds.
+        let out = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc_dir.to_string_lossy(),
+                &real_dir.to_string_lossy(),
+            ])
+            .output()
+            .expect("run mklink /J");
+        assert!(out.status.success(), "mklink /J failed: {out:?}");
+        assert_eq!(
+            read_user_file_bounded(&junc_dir.join("data.bin"), 10).unwrap(),
+            b"0123456789"
+        );
+        let _ = fs::remove_dir(&junc_dir);
+
+        // File symlink succeeds for user reader and is rejected by strict reader.
+        let sym_file = tmp.0.join("sym.bin");
+        if std::os::windows::fs::symlink_file(&real_file, &sym_file).is_ok() {
+            assert_eq!(
+                read_user_file_bounded(&sym_file, 10).unwrap(),
+                b"0123456789"
+            );
+            assert!(matches!(
+                read_regular_file_bounded(&sym_file, 10),
+                Err(BoundedReadError::NotRegular)
+            ));
+            let _ = fs::remove_file(&sym_file);
         }
     }
 }

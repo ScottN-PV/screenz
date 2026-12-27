@@ -2,6 +2,7 @@ mod agent;
 mod capture;
 mod history;
 mod json;
+mod mcp;
 mod ops;
 mod png;
 
@@ -22,8 +23,8 @@ const VERSION: &str = concat!(
     ")"
 );
 
-const DEFAULT_PAGE_HEIGHT: u32 = 1600;
-const DEFAULT_PAGE_OVERLAP: u32 = 80;
+pub(crate) const DEFAULT_PAGE_HEIGHT: u32 = 1600;
+pub(crate) const DEFAULT_PAGE_OVERLAP: u32 = 80;
 
 const HELP: &str = concat!(
     "screenz-cli ",
@@ -38,6 +39,7 @@ const HELP: &str = concat!(
     "                      [--out-dir <dir>] [--json]\n",
     "    screenz-cli last [--agent] [--json]\n",
     "    screenz-cli list [--agent] [--limit <n>] [--json]\n",
+    "    screenz-cli mcp\n",
     "    screenz-cli --version\n",
     "    screenz-cli --help\n",
     "\n",
@@ -67,6 +69,10 @@ const HELP: &str = concat!(
     "    --agent                 Inspect the Agent Store instead of user History (last, list).\n",
     "    --limit <n>             Maximum number of captures returned by list (n >= 1).\n",
     "    --json                  Print one JSON object instead of plain file paths.\n",
+    "\n",
+    "MCP SERVER:\n",
+    "    screenz-cli mcp         Run the local read-only MCP server over stdio (off until enabled\n",
+    "                            in Screenz > Settings > AI agents).\n",
     "\n",
     "OUTPUT:\n",
     "    Plain text prints one full absolute file path per line.\n",
@@ -140,6 +146,7 @@ enum Command {
         limit: Option<usize>,
         json: bool,
     },
+    Mcp,
 }
 
 #[derive(Debug)]
@@ -165,7 +172,7 @@ impl CliError {
 
 /// Replaces control characters (C0, DEL, C1, including ESC sequences) with spaces so plain-text
 /// terminal output cannot be manipulated by untrusted window titles.
-fn sanitize_terminal_text(s: &str) -> String {
+pub(crate) fn sanitize_terminal_text(s: &str) -> String {
     s.chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect()
@@ -219,11 +226,20 @@ fn parse_args(args: &[OsString]) -> Result<Command, CliError> {
         "pages" => parse_pages(&args[1..]),
         "last" => parse_last(&args[1..]),
         "list" => parse_list(&args[1..]),
+        "mcp" => {
+            if args.len() == 1 {
+                Ok(Command::Mcp)
+            } else if args.len() == 2 && matches!(args[1].to_str(), Some("--help" | "-h")) {
+                Ok(Command::Help)
+            } else {
+                Err(CliError::usage("mcp does not accept extra arguments."))
+            }
+        }
         other if other.starts_with('-') => Err(CliError::usage(format!(
             "Unknown option '{other}'. Run 'screenz-cli --help' for usage."
         ))),
         other => Err(CliError::usage(format!(
-            "Unknown command '{other}'. Expected capture, crop, pages, last, or list."
+            "Unknown command '{other}'. Expected capture, crop, pages, last, list, or mcp."
         ))),
     }
 }
@@ -667,7 +683,7 @@ fn parse_list(args: &[OsString]) -> Result<Command, CliError> {
     Ok(Command::List { agent, limit, json })
 }
 
-fn format_history_record_json(
+pub(crate) fn format_history_record_json(
     path: &std::path::Path,
     width: u32,
     height: u32,
@@ -686,7 +702,7 @@ fn format_history_record_json(
     )
 }
 
-fn format_agent_entry_json(entry: &agent::AgentEntry) -> String {
+pub(crate) fn format_agent_entry_json(entry: &agent::AgentEntry) -> String {
     let mut s = format!(
         "{{\"id\":{},\"path\":{},\"width\":{},\"height\":{},\"scale\":{},\"origin\":{},\"source\":{},\"time\":{},\"expires\":{}",
         json::escape(&entry.meta.id),
@@ -910,6 +926,10 @@ fn run(cmd: Command) -> Result<String, CliError> {
                 Ok(lines.join("\n"))
             }
         }
+        Command::Mcp => {
+            mcp::run_stdio_server().map_err(CliError::runtime)?;
+            Ok(String::new())
+        }
     }
 }
 
@@ -946,6 +966,15 @@ mod tests {
             Some(Command::Version)
         );
         assert_eq!(parse_args(&vec_os(&["--help"])).ok(), Some(Command::Help));
+        assert_eq!(parse_args(&vec_os(&["mcp"])).ok(), Some(Command::Mcp));
+        assert_eq!(
+            parse_args(&vec_os(&["mcp", "--help"])).ok(),
+            Some(Command::Help)
+        );
+        assert_eq!(
+            parse_args(&vec_os(&["mcp", "-h"])).ok(),
+            Some(Command::Help)
+        );
         assert_eq!(
             parse_args(&vec_os(&["capture", "--help"])).ok(),
             Some(Command::Help)
@@ -1139,6 +1168,8 @@ mod tests {
             &["pages", "a.png", "--max-dim", "0"],
             &["list", "--limit", "0"],
             &["last", "--extra"],
+            &["mcp", "--extra"],
+            &["mcp", "--help", "--extra"],
         ] {
             let err = parse_args(&vec_os(bad)).unwrap_err();
             assert_eq!(err.code, 2, "expected exit code 2 for {bad:?}");
@@ -1166,6 +1197,7 @@ mod tests {
         assert!(HELP.contains("\n    screenz-cli capture <SOURCE>"));
         assert!(HELP.contains("\n    screenz-cli crop <id-or-file>"));
         assert!(HELP.contains("\n    screenz-cli pages <id-or-file>"));
+        assert!(HELP.contains("\n    screenz-cli mcp"));
         assert!(HELP.contains("\n    --window <title part>"));
         assert!(HELP.contains("replaces an existing .png file"));
         assert!(HELP.contains("Agent Store"));

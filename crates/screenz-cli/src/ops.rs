@@ -263,6 +263,7 @@ pub struct ResolvedInput {
     pub source_id: Option<String>,
     pub scale: Option<f64>,
     pub origin: Option<[i32; 2]>,
+    pub strict: bool,
 }
 
 fn looks_like_file_path(raw: &str) -> bool {
@@ -274,7 +275,7 @@ fn looks_like_file_path(raw: &str) -> bool {
             .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("png"))
 }
 
-fn resolve_agent_full_res(
+pub(crate) fn resolve_agent_full_res(
     agent_dir: &Path,
     id: &str,
     now_ticks: u64,
@@ -300,7 +301,19 @@ fn resolve_agent_full_res(
         source_id: Some(entry.meta.id),
         scale: entry.meta.scale,
         origin: entry.meta.origin,
+        strict: true,
     })
+}
+
+fn is_direct_child_of_canonical_dir(file_path: &Path, dir: &Path) -> bool {
+    let Some(parent) = file_path.parent() else {
+        return false;
+    };
+    let (Ok(canon_parent), Ok(canon_dir)) = (fs::canonicalize(parent), fs::canonicalize(dir))
+    else {
+        return false;
+    };
+    canon_parent == canon_dir
 }
 
 /// Resolves `<id-or-file>` to the full-resolution source PNG without pruning or modifying any
@@ -332,6 +345,7 @@ pub fn resolve_input(
                             source_id: None,
                             scale: None,
                             origin: None,
+                            strict: true,
                         });
                     }
                 }
@@ -363,8 +377,11 @@ pub fn resolve_input(
             source_id: Some(sidecar.id),
             scale: sidecar.scale,
             origin: sidecar.origin,
+            strict: true,
         });
     }
+
+    let strict = history_dir.is_some_and(|hdir| is_direct_child_of_canonical_dir(&abs, hdir));
 
     Ok(ResolvedInput {
         label: abs.to_string_lossy().into_owned(),
@@ -372,18 +389,35 @@ pub fn resolve_input(
         source_id: None,
         scale: None,
         origin: None,
+        strict,
     })
 }
 
-pub fn load_png_image(path: &Path) -> Result<Bgra8Image, (u8, String)> {
-    let bytes = fs::read(path)
-        .map_err(|e| (1, format!("Cannot read PNG file '{}': {e}", path.display())))?;
-    png::decode_png_bgra(&bytes).map_err(|e| {
+const MAX_PNG_FILE_BYTES: u64 = 400 << 20;
+
+fn decode_png_bytes(path: &Path, bytes: &[u8]) -> Result<Bgra8Image, (u8, String)> {
+    png::decode_png_bgra(bytes).map_err(|e| {
         (
             1,
             format!("Cannot decode PNG file '{}': {e}", path.display()),
         )
     })
+}
+
+/// Strict PNG loader (refuses reparse points on the open handle, 400 MiB limit).
+/// Used for Agent Store items, History items, and every MCP input.
+pub fn load_png_image_strict(path: &Path) -> Result<Bgra8Image, (u8, String)> {
+    let bytes = history::read_regular_file_bounded(path, MAX_PNG_FILE_BYTES)
+        .map_err(|e| (1, format!("Cannot read PNG file '{}': {e}", path.display())))?;
+    decode_png_bytes(path, &bytes)
+}
+
+/// User-file PNG loader (follows symlinks, junctions, and OneDrive placeholders; 400 MiB limit).
+/// Used only for non-MCP CLI user-typed file paths outside the Agent Store and History.
+pub fn load_png_image_user(path: &Path) -> Result<Bgra8Image, (u8, String)> {
+    let bytes = history::read_user_file_bounded(path, MAX_PNG_FILE_BYTES)
+        .map_err(|e| (1, format!("Cannot read PNG file '{}': {e}", path.display())))?;
+    decode_png_bytes(path, &bytes)
 }
 
 pub struct SavedCapture {
@@ -428,6 +462,15 @@ impl SavedCapture {
     }
 }
 
+/// Encoded PNG output returned alongside JSON metadata for MCP inline image attachment.
+#[derive(Debug)]
+pub(crate) struct OutputPng {
+    pub label: String,
+    pub id: Option<String>,
+    pub size_bytes: usize,
+    pub bytes: Option<Vec<u8>>,
+}
+
 /// Saves a captured image according to `--out` and `--max-dim` rules.
 /// Never writes to user History: without `--out` (and always for the full-res backing of
 /// `--max-dim`), writes into `agent_dir`.
@@ -443,6 +486,34 @@ pub fn save_capture_outputs(
     agent_dir: &Path,
     now_ticks: u64,
 ) -> Result<SavedCapture, (u8, String)> {
+    save_capture_outputs_with_png(
+        image,
+        preserve_premul_alpha,
+        scale,
+        origin,
+        source,
+        out,
+        max_dim,
+        agent_dir,
+        now_ticks,
+        0,
+    )
+    .map(|(saved, _)| saved)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_capture_outputs_with_png(
+    image: &Bgra8Image,
+    preserve_premul_alpha: bool,
+    scale: f64,
+    origin: Option<[i32; 2]>,
+    source: &str,
+    out: Option<&Path>,
+    max_dim: Option<u32>,
+    agent_dir: &Path,
+    now_ticks: u64,
+    inline_max_bytes: usize,
+) -> Result<(SavedCapture, OutputPng), (u8, String)> {
     let full_w = image.width();
     let full_h = image.height();
     let full_png = png::encode_png(image, preserve_premul_alpha).map_err(|e| (1, e))?;
@@ -498,39 +569,63 @@ pub fn save_capture_outputs(
             }
         };
 
-        return Ok(SavedCapture {
-            id: ov_id,
-            path: ov_path,
-            width: ov_w,
-            height: ov_h,
-            scale,
-            origin,
-            source: source.to_string(),
-            time: full_entry.meta.time,
-            expires: Some(full_entry.meta.expires),
-            source_id: Some(full_entry.meta.id),
-            source_width: Some(full_w),
-            source_height: Some(full_h),
-        });
-    }
-
-    match out {
-        Some(abs_dest) => {
-            let written = history::write_explicit_png(abs_dest, &full_png).map_err(|e| (1, e))?;
-            Ok(SavedCapture {
-                id: None,
-                path: written,
-                width: full_w,
-                height: full_h,
+        let size_bytes = overview_png.len();
+        let kept = (inline_max_bytes > 0 && size_bytes <= inline_max_bytes).then_some(overview_png);
+        let label = ov_id
+            .clone()
+            .unwrap_or_else(|| ov_path.to_string_lossy().into_owned());
+        return Ok((
+            SavedCapture {
+                id: ov_id.clone(),
+                path: ov_path,
+                width: ov_w,
+                height: ov_h,
                 scale,
                 origin,
                 source: source.to_string(),
-                time: history::format_utc(now_ticks),
-                expires: None,
-                source_id: None,
-                source_width: None,
-                source_height: None,
-            })
+                time: full_entry.meta.time,
+                expires: Some(full_entry.meta.expires),
+                source_id: Some(full_entry.meta.id),
+                source_width: Some(full_w),
+                source_height: Some(full_h),
+            },
+            OutputPng {
+                label,
+                id: ov_id,
+                size_bytes,
+                bytes: kept,
+            },
+        ));
+    }
+
+    let size_bytes = full_png.len();
+    match out {
+        Some(abs_dest) => {
+            let written = history::write_explicit_png(abs_dest, &full_png).map_err(|e| (1, e))?;
+            let kept = (inline_max_bytes > 0 && size_bytes <= inline_max_bytes).then_some(full_png);
+            let label = written.to_string_lossy().into_owned();
+            Ok((
+                SavedCapture {
+                    id: None,
+                    path: written,
+                    width: full_w,
+                    height: full_h,
+                    scale,
+                    origin,
+                    source: source.to_string(),
+                    time: history::format_utc(now_ticks),
+                    expires: None,
+                    source_id: None,
+                    source_width: None,
+                    source_height: None,
+                },
+                OutputPng {
+                    label,
+                    id: None,
+                    size_bytes,
+                    bytes: kept,
+                },
+            ))
         }
         None => {
             let entry = agent::write_agent_item_at(
@@ -549,20 +644,30 @@ pub fn save_capture_outputs(
                 },
             )
             .map_err(|e| (1, e))?;
-            Ok(SavedCapture {
-                id: Some(entry.meta.id),
-                path: entry.path,
-                width: full_w,
-                height: full_h,
-                scale,
-                origin,
-                source: source.to_string(),
-                time: entry.meta.time,
-                expires: Some(entry.meta.expires),
-                source_id: None,
-                source_width: None,
-                source_height: None,
-            })
+            let kept = (inline_max_bytes > 0 && size_bytes <= inline_max_bytes).then_some(full_png);
+            let entry_id = entry.meta.id.clone();
+            Ok((
+                SavedCapture {
+                    id: Some(entry.meta.id),
+                    path: entry.path,
+                    width: full_w,
+                    height: full_h,
+                    scale,
+                    origin,
+                    source: source.to_string(),
+                    time: entry.meta.time,
+                    expires: Some(entry.meta.expires),
+                    source_id: None,
+                    source_width: None,
+                    source_height: None,
+                },
+                OutputPng {
+                    label: entry_id.clone(),
+                    id: Some(entry_id),
+                    size_bytes,
+                    bytes: kept,
+                },
+            ))
         }
     }
 }
@@ -618,14 +723,14 @@ fn check_agent_batch_count(
     count: usize,
     has_source_in_store: bool,
     max_items: usize,
-    out_flag: &str,
+    guidance: &str,
 ) -> Result<(), (u8, String)> {
     let total = count.saturating_add(usize::from(has_source_in_store));
     if count > max_items || total > max_items {
         return Err((
             2,
             format!(
-                "Requested {count} outputs exceeds the Agent Store limit of {max_items} items (preserving the source capture). Use {out_flag} <dir> instead."
+                "Requested {count} outputs exceeds the Agent Store limit of {max_items} items (preserving the source capture). {guidance}"
             ),
         ));
     }
@@ -687,16 +792,106 @@ fn execute_crop_with_limits(
         ));
     }
     let resolved = resolve_input(input, agent_dir, history_dir, now_ticks)?;
+    execute_crop_resolved_inner(
+        &resolved, boxes, units, pad, out_target, json_out, agent_dir, now_ticks, max_items,
+        max_bytes, 0, 0, false,
+    )
+    .map(|(text, _)| text)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_crop_for_mcp(
+    resolved: &ResolvedInput,
+    boxes: &[BoxSpec],
+    units: Units,
+    pad: Option<PadSpec>,
+    agent_dir: &Path,
+    now_ticks: u64,
+    inline_max_images: usize,
+    inline_max_total_bytes: usize,
+) -> Result<(String, Vec<OutputPng>), (u8, String)> {
+    execute_crop_for_mcp_with_limits(
+        resolved,
+        boxes,
+        units,
+        pad,
+        agent_dir,
+        now_ticks,
+        agent::AGENT_MAX_ITEMS,
+        agent::AGENT_MAX_BYTES,
+        inline_max_images,
+        inline_max_total_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_crop_for_mcp_with_limits(
+    resolved: &ResolvedInput,
+    boxes: &[BoxSpec],
+    units: Units,
+    pad: Option<PadSpec>,
+    agent_dir: &Path,
+    now_ticks: u64,
+    max_items: usize,
+    max_bytes: u64,
+    inline_max_images: usize,
+    inline_max_total_bytes: usize,
+) -> Result<(String, Vec<OutputPng>), (u8, String)> {
+    if boxes.is_empty() {
+        return Err((2, "screenz_crop requires at least one box.".into()));
+    }
+    execute_crop_resolved_inner(
+        resolved,
+        boxes,
+        units,
+        pad,
+        CropOutTarget::AgentStore,
+        true,
+        agent_dir,
+        now_ticks,
+        max_items,
+        max_bytes,
+        inline_max_images,
+        inline_max_total_bytes,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_crop_resolved_inner(
+    resolved: &ResolvedInput,
+    boxes: &[BoxSpec],
+    units: Units,
+    pad: Option<PadSpec>,
+    out_target: CropOutTarget,
+    json_out: bool,
+    agent_dir: &Path,
+    now_ticks: u64,
+    max_items: usize,
+    max_bytes: u64,
+    inline_max_images: usize,
+    inline_max_total_bytes: usize,
+    is_mcp: bool,
+) -> Result<(String, Vec<OutputPng>), (u8, String)> {
     if matches!(out_target, CropOutTarget::AgentStore) {
+        let guidance = if is_mcp {
+            "Request fewer boxes in screenz_crop."
+        } else {
+            "Use --out <dir> instead."
+        };
         check_agent_batch_count(
             boxes.len(),
             resolved.source_id.is_some(),
             max_items,
-            "--out",
+            guidance,
         )?;
     }
 
-    let full = load_png_image(&resolved.path)?;
+    let full = if is_mcp || resolved.strict {
+        load_png_image_strict(&resolved.path)?
+    } else {
+        load_png_image_user(&resolved.path)?
+    };
     let (src_w, src_h) = (full.width(), full.height());
 
     // Validate and resolve all boxes before writing any output files.
@@ -720,6 +915,9 @@ fn execute_crop_with_limits(
 
     let mut plain_paths = Vec::with_capacity(rects.len());
     let mut json_items = Vec::with_capacity(rects.len());
+    let mut outputs = Vec::with_capacity(rects.len());
+    let mut kept_inline = 0usize;
+    let mut kept_inline_bytes = 0usize;
 
     for (idx, rect) in rects.iter().enumerate() {
         let cropped =
@@ -763,12 +961,16 @@ fn execute_crop_with_limits(
                     for id in &written_batch_ids {
                         agent::remove_item_files(agent_dir, id);
                     }
-                    return Err((
-                        2,
+                    let msg = if is_mcp {
+                        format!(
+                            "Crop batch exceeds the Agent Store size limit ({max_bytes} bytes). Request fewer or smaller boxes in screenz_crop."
+                        )
+                    } else {
                         format!(
                             "Crop batch exceeds the Agent Store size limit ({max_bytes} bytes). Use --out <dir> instead."
-                        ),
-                    ));
+                        )
+                    };
+                    return Err((2, msg));
                 }
                 let prot_refs: Vec<&str> = protected_ids.iter().map(String::as_str).collect();
                 let entry = agent::write_agent_item_protected_at(
@@ -797,6 +999,30 @@ fn execute_crop_with_limits(
             }
         };
 
+        let size_bytes = bytes.len();
+        let is_inline = inline_max_images > 0
+            && inline_max_total_bytes > 0
+            && kept_inline < inline_max_images
+            && kept_inline_bytes.saturating_add(size_bytes) <= inline_max_total_bytes;
+        let kept = if is_inline {
+            kept_inline += 1;
+            kept_inline_bytes = kept_inline_bytes.saturating_add(size_bytes);
+            Some(bytes)
+        } else {
+            None
+        };
+        let out_label = match &id {
+            Some(cid) if rects.len() > 1 => format!("crop {} ({cid})", idx + 1),
+            Some(cid) => cid.clone(),
+            None => format!("crop {}", idx + 1),
+        };
+        outputs.push(OutputPng {
+            label: out_label,
+            id: id.clone(),
+            size_bytes,
+            bytes: kept,
+        });
+
         plain_paths.push(path.to_string_lossy().into_owned());
         if json_out {
             let mut item = format!(
@@ -820,25 +1046,29 @@ fn execute_crop_with_limits(
             if rects.len() > 1 {
                 item.push_str(&format!(",\"index\":{}", idx + 1));
             }
+            if is_mcp {
+                item.push_str(&format!(",\"inline\":{is_inline}"));
+            }
             item.push('}');
             json_items.push(item);
         }
     }
 
     if !json_out {
-        return Ok(plain_paths.join("\n"));
+        return Ok((plain_paths.join("\n"), outputs));
     }
-    if json_items.len() == 1 {
-        Ok(json_items.pop().unwrap())
+    let text = if json_items.len() == 1 {
+        json_items.pop().unwrap()
     } else {
-        Ok(format!(
+        format!(
             "{{\"source\":{},\"width\":{},\"height\":{},\"items\":[{}]}}",
             json::escape(&resolved.label),
             src_w,
             src_h,
             json_items.join(","),
-        ))
-    }
+        )
+    };
+    Ok((text, outputs))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -896,16 +1126,123 @@ fn execute_pages_with_limits(
         None => None,
     };
     let resolved = resolve_input(input, agent_dir, history_dir, now_ticks)?;
-    let full = load_png_image(&resolved.path)?;
+    execute_pages_resolved_inner(
+        &resolved,
+        max_height,
+        overlap,
+        max_dim,
+        validated_dir,
+        json_out,
+        agent_dir,
+        now_ticks,
+        max_items,
+        max_bytes,
+        0,
+        0,
+        false,
+    )
+    .map(|(text, _)| text)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_pages_for_mcp(
+    resolved: &ResolvedInput,
+    max_height: u32,
+    overlap: u32,
+    max_dim: Option<u32>,
+    agent_dir: &Path,
+    now_ticks: u64,
+    inline_max_images: usize,
+    inline_max_total_bytes: usize,
+) -> Result<(String, Vec<OutputPng>), (u8, String)> {
+    execute_pages_for_mcp_with_limits(
+        resolved,
+        max_height,
+        overlap,
+        max_dim,
+        agent_dir,
+        now_ticks,
+        agent::AGENT_MAX_ITEMS,
+        agent::AGENT_MAX_BYTES,
+        inline_max_images,
+        inline_max_total_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_pages_for_mcp_with_limits(
+    resolved: &ResolvedInput,
+    max_height: u32,
+    overlap: u32,
+    max_dim: Option<u32>,
+    agent_dir: &Path,
+    now_ticks: u64,
+    max_items: usize,
+    max_bytes: u64,
+    inline_max_images: usize,
+    inline_max_total_bytes: usize,
+) -> Result<(String, Vec<OutputPng>), (u8, String)> {
+    if max_height == 0 {
+        return Err((2, "max_height must be >= 1.".into()));
+    }
+    if overlap >= max_height {
+        return Err((
+            2,
+            format!("overlap ({overlap}) must be less than max_height ({max_height})."),
+        ));
+    }
+    execute_pages_resolved_inner(
+        resolved,
+        max_height,
+        overlap,
+        max_dim,
+        None,
+        true,
+        agent_dir,
+        now_ticks,
+        max_items,
+        max_bytes,
+        inline_max_images,
+        inline_max_total_bytes,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_pages_resolved_inner(
+    resolved: &ResolvedInput,
+    max_height: u32,
+    overlap: u32,
+    max_dim: Option<u32>,
+    validated_dir: Option<PathBuf>,
+    json_out: bool,
+    agent_dir: &Path,
+    now_ticks: u64,
+    max_items: usize,
+    max_bytes: u64,
+    inline_max_images: usize,
+    inline_max_total_bytes: usize,
+    is_mcp: bool,
+) -> Result<(String, Vec<OutputPng>), (u8, String)> {
+    let full = if is_mcp || resolved.strict {
+        load_png_image_strict(&resolved.path)?
+    } else {
+        load_png_image_user(&resolved.path)?
+    };
     let (src_w, src_h) = (full.width(), full.height());
 
     let slices = slice_pages(src_h, max_height, overlap);
     if validated_dir.is_none() {
+        let guidance = if is_mcp {
+            "Use a larger max_height in screenz_pages."
+        } else {
+            "Use --out-dir <dir> instead."
+        };
         check_agent_batch_count(
             slices.len(),
             resolved.source_id.is_some(),
             max_items,
-            "--out-dir",
+            guidance,
         )?;
     }
 
@@ -921,6 +1258,9 @@ fn execute_pages_with_limits(
 
     let mut plain_paths = Vec::with_capacity(slices.len());
     let mut json_pages = Vec::with_capacity(slices.len());
+    let mut outputs = Vec::with_capacity(slices.len());
+    let mut kept_inline = 0usize;
+    let mut kept_inline_bytes = 0usize;
 
     for (idx, &(y, slice_h)) in slices.iter().enumerate() {
         let index = idx + 1;
@@ -940,10 +1280,11 @@ fn execute_pages_with_limits(
             .map(|[ox, oy]| [ox, oy.saturating_add(y as i32)]);
         let page_source = format!("page {index} of {}", resolved.label);
 
-        let path = match &validated_dir {
+        let (page_id, path) = match &validated_dir {
             Some(dir) => {
                 let file = dir.join(format!("page-{index:03}.png"));
-                history::write_explicit_png(&file, &bytes).map_err(|e| (1, e))?
+                let p = history::write_explicit_png(&file, &bytes).map_err(|e| (1, e))?;
+                (None, p)
             }
             None => {
                 let write_params = agent::WriteParams {
@@ -962,12 +1303,16 @@ fn execute_pages_with_limits(
                     for id in &written_batch_ids {
                         agent::remove_item_files(agent_dir, id);
                     }
-                    return Err((
-                        2,
+                    let msg = if is_mcp {
+                        format!(
+                            "Pages output exceeds the Agent Store size limit ({max_bytes} bytes). Use a larger max_height or smaller max_dim in screenz_pages."
+                        )
+                    } else {
                         format!(
                             "Pages output exceeds the Agent Store size limit ({max_bytes} bytes). Use --out-dir <dir> instead."
-                        ),
-                    ));
+                        )
+                    };
+                    return Err((2, msg));
                 }
                 let prot_refs: Vec<&str> = protected_ids.iter().map(String::as_str).collect();
                 let entry = agent::write_agent_item_protected_at(
@@ -987,26 +1332,61 @@ fn execute_pages_with_limits(
                 protected_bytes = protected_bytes.saturating_add(entry.total_bytes);
                 protected_ids.push(entry.meta.id.clone());
                 written_batch_ids.push(entry.meta.id.clone());
-                entry.path
+                (Some(entry.meta.id), entry.path)
             }
         };
 
+        let size_bytes = bytes.len();
+        let is_inline = inline_max_images > 0
+            && inline_max_total_bytes > 0
+            && kept_inline < inline_max_images
+            && kept_inline_bytes.saturating_add(size_bytes) <= inline_max_total_bytes;
+        let kept = if is_inline {
+            kept_inline += 1;
+            kept_inline_bytes = kept_inline_bytes.saturating_add(size_bytes);
+            Some(bytes)
+        } else {
+            None
+        };
+        let out_label = match &page_id {
+            Some(pid) => format!("page {index} ({pid})"),
+            None => format!("page {index}"),
+        };
+        outputs.push(OutputPng {
+            label: out_label,
+            id: page_id.clone(),
+            size_bytes,
+            bytes: kept,
+        });
+
         plain_paths.push(path.to_string_lossy().into_owned());
         if json_out {
-            json_pages.push(format!(
-                "{{\"index\":{index},\"path\":{},\"y\":{y},\"width\":{out_w},\"height\":{out_h}}}",
+            let mut page_json = format!("{{\"index\":{index}");
+            if let Some(pid) = &page_id {
+                page_json.push_str(&format!(",\"id\":{}", json::escape(pid)));
+            }
+            page_json.push_str(&format!(
+                ",\"path\":{},\"y\":{y},\"width\":{out_w},\"height\":{out_h}",
                 json::escape(&path.to_string_lossy()),
             ));
+            if is_mcp {
+                page_json.push_str(&format!(",\"inline\":{is_inline}"));
+            }
+            page_json.push('}');
+            json_pages.push(page_json);
         }
     }
 
     if !json_out {
-        return Ok(plain_paths.join("\n"));
+        return Ok((plain_paths.join("\n"), outputs));
     }
-    Ok(format!(
-        "{{\"source\":{},\"width\":{src_w},\"height\":{src_h},\"pages\":[{}]}}",
-        json::escape(&resolved.label),
-        json_pages.join(","),
+    Ok((
+        format!(
+            "{{\"source\":{},\"width\":{src_w},\"height\":{src_h},\"pages\":[{}]}}",
+            json::escape(&resolved.label),
+            json_pages.join(","),
+        ),
+        outputs,
     ))
 }
 
@@ -1255,7 +1635,7 @@ mod tests {
         assert_eq!(obj["origin"].as_array().unwrap()[0].as_i32(), Some(500));
         assert_eq!(obj["origin"].as_array().unwrap()[1].as_i32(), Some(250));
         let crop_path = PathBuf::from(obj["path"].as_str().unwrap());
-        let decoded = load_png_image(&crop_path).unwrap();
+        let decoded = load_png_image_strict(&crop_path).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (400, 200));
         assert_eq!(decoded.row(10)[10 * 4 + 2], 240);
 
@@ -1538,11 +1918,11 @@ mod tests {
         assert_eq!(pages[2].as_object().unwrap()["height"].as_u32(), Some(460));
 
         // Verify overlap pixel content matches between page 1 row 1520 and page 2 row 0.
-        let p1 = load_png_image(Path::new(
+        let p1 = load_png_image_strict(Path::new(
             pages[0].as_object().unwrap()["path"].as_str().unwrap(),
         ))
         .unwrap();
-        let p2 = load_png_image(Path::new(
+        let p2 = load_png_image_strict(Path::new(
             pages[1].as_object().unwrap()["path"].as_str().unwrap(),
         ))
         .unwrap();
@@ -1583,5 +1963,278 @@ mod tests {
             scaled_pages[2].as_object().unwrap()["height"].as_u32(),
             Some(460)
         );
+    }
+
+    #[test]
+    fn mcp_cap_errors_use_mcp_wording_not_cli_flags_and_pages_emit_id_and_inline() {
+        let tmp = TempDir::new();
+        let agent_dir = tmp.0.join("agent");
+        let t0 = 134_116_992_000_000_000u64;
+
+        let tall = make_quadrant_image(60, 210);
+        let tall_png = png::encode_png(&tall, false).unwrap();
+        let src_entry = agent::write_agent_item_at(
+            &agent_dir,
+            t0,
+            agent::AGENT_MAX_ITEMS,
+            agent::AGENT_MAX_BYTES,
+            &agent::WriteParams {
+                width: 60,
+                height: 210,
+                scale: Some(1.0),
+                origin: Some([0, 0]),
+                source: "tall",
+                source_id: None,
+                png_bytes: &tall_png,
+            },
+        )
+        .unwrap();
+        let resolved = ResolvedInput {
+            path: src_entry.path.clone(),
+            label: src_entry.meta.id.clone(),
+            source_id: Some(src_entry.meta.id.clone()),
+            scale: Some(1.0),
+            origin: Some([0, 0]),
+            strict: true,
+        };
+
+        // MCP pages count cap error must NOT mention --out-dir.
+        let p_count_err = execute_pages_for_mcp_with_limits(
+            &resolved,
+            1,
+            0,
+            None,
+            &agent_dir,
+            t0 + 1,
+            5,
+            agent::AGENT_MAX_BYTES,
+            4,
+            700 * 1024,
+        )
+        .unwrap_err();
+        assert!(!p_count_err.1.contains("--out-dir"));
+        assert!(p_count_err.1.contains("screenz_pages"));
+
+        // MCP pages byte cap error must NOT mention --out-dir.
+        let p_byte_err = execute_pages_for_mcp_with_limits(
+            &resolved,
+            70,
+            0,
+            None,
+            &agent_dir,
+            t0 + 2,
+            20,
+            src_entry.total_bytes + 10,
+            4,
+            700 * 1024,
+        )
+        .unwrap_err();
+        assert!(!p_byte_err.1.contains("--out-dir"));
+        assert!(p_byte_err.1.contains("screenz_pages"));
+
+        // MCP crop count cap error must NOT mention --out.
+        let boxes = vec![BoxSpec::parse("top=0,left=0,bottom=0.5,right=0.5").unwrap(); 6];
+        let c_count_err = execute_crop_for_mcp_with_limits(
+            &resolved,
+            &boxes,
+            Units::Unit,
+            None,
+            &agent_dir,
+            t0 + 3,
+            5,
+            agent::AGENT_MAX_BYTES,
+            4,
+            700 * 1024,
+        )
+        .unwrap_err();
+        assert!(!c_count_err.1.contains("--out"));
+        assert!(c_count_err.1.contains("screenz_crop"));
+
+        // MCP crop byte cap error must NOT mention --out.
+        let c_byte_err = execute_crop_for_mcp_with_limits(
+            &resolved,
+            &boxes[..1],
+            Units::Unit,
+            None,
+            &agent_dir,
+            t0 + 4,
+            20,
+            src_entry.total_bytes + 10,
+            4,
+            700 * 1024,
+        )
+        .unwrap_err();
+        assert!(!c_byte_err.1.contains("--out"));
+        assert!(c_byte_err.1.contains("screenz_crop"));
+
+        // MCP pages emits `id` and `inline` on every page item; with 6 pages only first 4 inline.
+        let (json_text, outputs) =
+            execute_pages_for_mcp(&resolved, 35, 0, None, &agent_dir, t0 + 5, 4, 700 * 1024)
+                .unwrap();
+        let parsed = json::parse(&json_text).unwrap();
+        let pages = parsed.as_object().unwrap()["pages"].as_array().unwrap();
+        assert_eq!(pages.len(), 6);
+        assert_eq!(outputs.len(), 6);
+        for (i, page) in pages.iter().enumerate() {
+            let po = page.as_object().unwrap();
+            let pid = po["id"].as_str().expect("every MCP page must have an id");
+            assert!(agent::is_canonical_agent_id(pid));
+            let expected_inline = i < 4;
+            assert_eq!(
+                po.get("inline"),
+                Some(&json::Value::Bool(expected_inline)),
+                "page {} inline flag mismatch",
+                i + 1
+            );
+            assert_eq!(outputs[i].bytes.is_some(), expected_inline);
+            assert_eq!(outputs[i].id.as_deref(), Some(pid));
+        }
+    }
+
+    #[test]
+    fn cli_crop_and_pages_succeed_on_symlink_junction_and_open_for_writing_user_png() {
+        use std::fs::OpenOptions;
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let tmp = TempDir::new();
+        let agent_dir = tmp.0.join("agent");
+        let real_dir = tmp.0.join("real");
+        let junc_dir = tmp.0.join("junc");
+        let out_dir = tmp.0.join("out");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        let t0 = 134_116_992_000_000_000u64;
+
+        let img = make_quadrant_image(80, 120);
+        let png_bytes = png::encode_png(&img, false).unwrap();
+        let real_png = real_dir.join("shot.png");
+        fs::write(&real_png, &png_bytes).unwrap();
+        let box_spec = BoxSpec::parse("top=0.0,left=0.0,bottom=0.5,right=0.5").unwrap();
+
+        // (a1) File symlink (when permitted without elevation on this host).
+        let sym_png = tmp.0.join("shot_symlink.png");
+        if std::os::windows::fs::symlink_file(&real_png, &sym_png).is_ok() {
+            let sym_out = out_dir.join("from_symlink.png");
+            let crop_res = execute_crop(
+                &sym_png.to_string_lossy(),
+                &[box_spec],
+                Units::Unit,
+                None,
+                Some(&sym_out),
+                true,
+                &agent_dir,
+                None,
+                t0,
+            )
+            .expect("non-MCP crop on file symlink must succeed");
+            let crop_obj = json::parse(&crop_res).unwrap();
+            assert_eq!(crop_obj.as_object().unwrap()["width"].as_u32(), Some(40));
+            assert_eq!(crop_obj.as_object().unwrap()["height"].as_u32(), Some(60));
+
+            let pages_dir = out_dir.join("pages_sym");
+            let pages_res = execute_pages(
+                &sym_png.to_string_lossy(),
+                60,
+                0,
+                None,
+                Some(&pages_dir),
+                true,
+                &agent_dir,
+                None,
+                t0 + 1,
+            )
+            .expect("non-MCP pages on file symlink must succeed");
+            let pages_obj = json::parse(&pages_res).unwrap();
+            assert_eq!(
+                pages_obj.as_object().unwrap()["pages"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+            let _ = fs::remove_file(&sym_png);
+        }
+
+        // (a2) Directory junction in the input path (always works without elevation).
+        let mk = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc_dir.to_string_lossy(),
+                &real_dir.to_string_lossy(),
+            ])
+            .output()
+            .expect("run mklink /J");
+        assert!(mk.status.success(), "mklink /J failed: {mk:?}");
+        let via_junc = junc_dir.join("shot.png");
+        let junc_out = out_dir.join("from_junction.png");
+        let junc_crop = execute_crop(
+            &via_junc.to_string_lossy(),
+            &[box_spec],
+            Units::Unit,
+            None,
+            Some(&junc_out),
+            true,
+            &agent_dir,
+            None,
+            t0 + 2,
+        )
+        .expect("non-MCP crop via directory junction must succeed");
+        let junc_crop_obj = json::parse(&junc_crop).unwrap();
+        assert_eq!(
+            junc_crop_obj.as_object().unwrap()["width"].as_u32(),
+            Some(40)
+        );
+
+        let pages_junc_dir = out_dir.join("pages_junc");
+        let junc_pages = execute_pages(
+            &via_junc.to_string_lossy(),
+            60,
+            0,
+            None,
+            Some(&pages_junc_dir),
+            true,
+            &agent_dir,
+            None,
+            t0 + 3,
+        )
+        .expect("non-MCP pages via directory junction must succeed");
+        let junc_pages_obj = json::parse(&junc_pages).unwrap();
+        assert_eq!(
+            junc_pages_obj.as_object().unwrap()["pages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let _ = fs::remove_dir(&junc_dir);
+
+        // (b) PNG held open for writing by another handle (FILE_SHARE_READ | FILE_SHARE_WRITE).
+        let writer_handle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .open(&real_png)
+            .unwrap();
+        let writer_out = out_dir.join("from_open_writer.png");
+        let writer_crop = execute_crop(
+            &real_png.to_string_lossy(),
+            &[box_spec],
+            Units::Unit,
+            None,
+            Some(&writer_out),
+            true,
+            &agent_dir,
+            None,
+            t0 + 4,
+        )
+        .expect("non-MCP crop on PNG held open for writing must succeed");
+        let writer_obj = json::parse(&writer_crop).unwrap();
+        assert_eq!(writer_obj.as_object().unwrap()["width"].as_u32(), Some(40));
+        assert_eq!(writer_obj.as_object().unwrap()["height"].as_u32(), Some(60));
+        drop(writer_handle);
     }
 }

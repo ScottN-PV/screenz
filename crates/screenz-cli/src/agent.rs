@@ -246,21 +246,16 @@ fn scan_raw_readonly(dir: &Path) -> Result<Vec<AgentEntry>, String> {
         let Some((id_ticks, _, _)) = parse_canonical_agent_id(id) else {
             continue;
         };
-        let Ok(json_meta) = item.metadata() else {
-            continue;
-        };
-        if !history::is_regular(&json_meta) || json_meta.len() > 64 * 1024 {
-            continue;
-        }
         let sidecar_path = dir.join(name_str);
         let png_path = dir.join(format!("{id}.png"));
-        let Ok(png_meta) = fs::symlink_metadata(&png_path) else {
+        let Ok(png_len) = history::verify_regular_file_handle(&png_path) else {
             continue;
         };
-        if !history::is_regular(&png_meta) {
+        let Ok(raw_bytes) = history::read_regular_file_bounded(&sidecar_path, 64 * 1024) else {
             continue;
-        }
-        let Ok(raw) = fs::read_to_string(&sidecar_path) else {
+        };
+        let json_len = raw_bytes.len() as u64;
+        let Ok(raw) = String::from_utf8(raw_bytes) else {
             continue;
         };
         let Ok(meta) = AgentMeta::from_json(&raw) else {
@@ -277,7 +272,7 @@ fn scan_raw_readonly(dir: &Path) -> Result<Vec<AgentEntry>, String> {
             sidecar_path,
             ticks: id_ticks,
             expires_ticks,
-            total_bytes: png_meta.len().saturating_add(json_meta.len()),
+            total_bytes: png_len.saturating_add(json_len),
         });
     }
     entries.sort_unstable_by(|a, b| {
@@ -537,23 +532,18 @@ pub fn lookup_agent_item_at(
     }
     let png_path = dir.join(format!("{id}.png"));
     let sidecar_path = dir.join(format!("{id}.json"));
-    let (Ok(png_meta), Ok(json_meta)) = (
-        fs::symlink_metadata(&png_path),
-        fs::symlink_metadata(&sidecar_path),
-    ) else {
+    let Ok(png_len) = history::verify_regular_file_handle(&png_path) else {
         return Err(AgentLookupError::MissingOrExpired(format!(
             "Capture '{id}' is expired or not found in the Agent Store."
         )));
     };
-    if !history::is_regular(&png_meta)
-        || !history::is_regular(&json_meta)
-        || json_meta.len() > 64 * 1024
-    {
-        return Err(AgentLookupError::MissingOrExpired(format!(
+    let raw_bytes = history::read_regular_file_bounded(&sidecar_path, 64 * 1024).map_err(|_| {
+        AgentLookupError::MissingOrExpired(format!(
             "Capture '{id}' is expired or not found in the Agent Store."
-        )));
-    }
-    let raw = fs::read_to_string(&sidecar_path).map_err(|_| {
+        ))
+    })?;
+    let json_len = raw_bytes.len() as u64;
+    let raw = String::from_utf8(raw_bytes).map_err(|_| {
         AgentLookupError::MissingOrExpired(format!(
             "Capture '{id}' is expired or not found in the Agent Store."
         ))
@@ -581,7 +571,7 @@ pub fn lookup_agent_item_at(
         sidecar_path,
         ticks: id_ticks,
         expires_ticks,
-        total_bytes: png_meta.len().saturating_add(json_meta.len()),
+        total_bytes: png_len.saturating_add(json_len),
     })
 }
 
@@ -600,11 +590,8 @@ pub fn read_agent_sidecar_if_in_store(png_path: &Path, agent_dir: &Path) -> Opti
         return None;
     }
     let sidecar = agent_dir.join(format!("{stem}.json"));
-    let meta = fs::symlink_metadata(&sidecar).ok()?;
-    if !history::is_regular(&meta) || meta.len() > 64 * 1024 {
-        return None;
-    }
-    let raw = fs::read_to_string(&sidecar).ok()?;
+    let raw_bytes = history::read_regular_file_bounded(&sidecar, 64 * 1024).ok()?;
+    let raw = String::from_utf8(raw_bytes).ok()?;
     let parsed = AgentMeta::from_json(&raw).ok()?;
     (parsed.id == stem).then_some(parsed)
 }

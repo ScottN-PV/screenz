@@ -244,10 +244,26 @@ impl<'a> Parser<'a> {
                 }
             } else if b < 0x20 {
                 return Err("unescaped control character in JSON string".into());
+            } else if b < 0x80 {
+                out.push(b as char);
+                self.pos += 1;
             } else {
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
-                let ch = rest.chars().next().unwrap();
+                let end = (self.pos + 4).min(self.bytes.len());
+                let window = &self.bytes[self.pos..end];
+                let ch = match std::str::from_utf8(window) {
+                    Ok(s) => s
+                        .chars()
+                        .next()
+                        .ok_or_else(|| "invalid UTF-8 in JSON string".to_string())?,
+                    Err(err) if err.valid_up_to() > 0 => {
+                        std::str::from_utf8(&window[..err.valid_up_to()])
+                            .map_err(|_| "invalid UTF-8 in JSON string".to_string())?
+                            .chars()
+                            .next()
+                            .ok_or_else(|| "invalid UTF-8 in JSON string".to_string())?
+                    }
+                    Err(_) => return Err("invalid UTF-8 in JSON string".into()),
+                };
                 out.push(ch);
                 self.pos += ch.len_utf8();
             }
@@ -370,5 +386,35 @@ mod tests {
         assert_eq!(obj["origin"].as_array().unwrap()[1].as_i32(), Some(40));
         assert_eq!(obj["source"].as_str(), Some("Doc \"A\" \\ \x1b 😀"));
         assert_eq!(obj["note"], Value::Null);
+    }
+
+    #[test]
+    fn non_ascii_large_strings_and_1mib_line_parse_in_linear_time() {
+        use std::time::{Duration, Instant};
+
+        let payload_512k = "é".repeat(262_144);
+        let input_512k = format!("\"{payload_512k}\"");
+        let t0 = Instant::now();
+        let parsed = parse(&input_512k).expect("512 KiB non-ASCII string should parse");
+        let elapsed_512k = t0.elapsed();
+        assert_eq!(parsed.as_str().map(str::len), Some(512 * 1024));
+        assert!(
+            elapsed_512k < Duration::from_secs(1),
+            "512 KiB non-ASCII string took {elapsed_512k:?} (expected < 1s)"
+        );
+
+        let half = "é".repeat(256_000);
+        let input_1m = format!("[\"{half}\",\"{half}\"]");
+        let t1 = Instant::now();
+        let parsed_1m = parse(&input_1m).expect("1 MiB non-ASCII line should parse");
+        let elapsed_1m = t1.elapsed();
+        assert_eq!(parsed_1m.as_array().unwrap().len(), 2);
+        assert!(
+            elapsed_1m < Duration::from_secs(1),
+            "1 MiB non-ASCII line took {elapsed_1m:?} (expected < 1s)"
+        );
+        eprintln!(
+            "screenz-cli json linear-time test: 512 KiB={elapsed_512k:?}, 1 MiB={elapsed_1m:?}"
+        );
     }
 }

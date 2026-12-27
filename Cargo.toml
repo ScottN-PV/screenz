@@ -4,12 +4,13 @@ members = [
     "crates/screenz",
     "crates/screenz-cli",
     "crates/screenz-core",
+    "crates/screenz-mcp",
     "crates/screenz-stitch",
     "crates/screenz-win",
 ]
 
 [workspace.package]
-version = "0.15.5"
+version = "0.16.0"
 edition = "2024"
 authors = ["Screenz contributors"]
 repository = "https://github.com/ScottN-PV/screenz"
@@ -18,6 +19,7 @@ license = "GPL-3.0-or-later"
 [workspace.dependencies]
 screenz-stitch = { path = "crates/screenz-stitch" }
 screenz-core = { path = "crates/screenz-core" }
+screenz-mcp = { path = "crates/screenz-mcp" }
 screenz-win = { path = "crates/screenz-win" }
 windows = "0.101.0"
 

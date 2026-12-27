@@ -595,6 +595,16 @@ impl Host {
                 self.state.borrow_mut().model.notice = "Command line path copied.".into();
                 Ok(())
             }
+            CopyMcpCommand => {
+                self.state.borrow_mut().cancel();
+                let cmd = mcp_setup_command()?;
+                #[cfg(not(test))]
+                crate::clipboard::write_unicode_text(self.h, &cmd)?;
+                #[cfg(test)]
+                let _ = cmd;
+                self.state.borrow_mut().model.notice = "MCP setup command copied.".into();
+                Ok(())
+            }
             ShowWelcome => {
                 let tab = {
                     let mut win = self.state.borrow_mut();
@@ -1051,6 +1061,13 @@ pub(super) fn gpl_license_path() -> Result<PathBuf> {
 pub(super) fn cli_path() -> Result<PathBuf> {
     installed_sibling("screenz-cli.exe")
 }
+pub(super) fn mcp_setup_command() -> Result<String> {
+    let path = cli_path()?;
+    Ok(format!(
+        "claude mcp add --transport stdio --scope user screenz -- \"{}\" mcp",
+        path.to_string_lossy()
+    ))
+}
 pub(super) fn shorten_middle_path(path: &str, max_chars: usize) -> String {
     let chars: Vec<char> = path.chars().collect();
     if chars.len() <= max_chars || max_chars < 8 {
@@ -1437,6 +1454,7 @@ impl Window {
                 c.history = !c.history
             }
             ShareEnable => c.share.enabled = !c.share.enabled,
+            McpEnable => c.mcp_enabled = !c.mcp_enabled,
             SharePathStyle => c.share.path_style = !c.share.path_style,
             ShareViewerHtml => c.share.viewer_html = !c.share.viewer_html,
             ShareFooter => c.share.footer = !c.share.footer,
@@ -1475,8 +1493,8 @@ impl Window {
                 return sub(c, true, false, None);
             }
             Folder | Color(_) | Check | Install | OpenFolder | Logs | OpenLicense | SourceCode
-            | Licenses | CopyCliPath | ShowWelcome | Record(_) | ShareTest | ShareSaveKeys
-            | ShareCaptureAuto | ShareRecordKey => {
+            | Licenses | CopyCliPath | CopyMcpCommand | ShowWelcome | Record(_) | ShareTest
+            | ShareSaveKeys | ShareCaptureAuto | ShareRecordKey => {
                 return Ok(None);
             }
         }
@@ -2334,6 +2352,13 @@ fn about_licenses_control_and_file_check() -> Result<()> {
     assert!(capture.items.iter().any(|i| i.action == CopyPath));
     assert!(capture.items.iter().any(|i| i.action == CopyCliPath));
 
+    let ai = super::samples::model(PAGE_AI_AGENTS).page();
+    assert!(ai.items.iter().any(|i| i.action == McpEnable));
+    assert!(ai.items.iter().any(|i| i.action == CopyMcpCommand));
+    let mcp_cmd = mcp_setup_command().expect("mcp setup command");
+    assert!(mcp_cmd.starts_with("claude mcp add --transport stdio --scope user screenz -- \""));
+    assert!(mcp_cmd.ends_with("screenz-cli.exe\" mcp"));
+
     // E1: Capture page shows a History-off note when copy_path is on and History is off.
     let mut off_model = super::samples::model(1);
     off_model.data.c.history = false;
@@ -2582,6 +2607,7 @@ fn settings_500_random_nested_messages_and_fake_dialog_stress() -> Result<()> {
                         | OpenLicense
                         | SourceCode
                         | CopyCliPath
+                        | CopyMcpCommand
                         | Desktop(_)
                         | Startup
                         | Check

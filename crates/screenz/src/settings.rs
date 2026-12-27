@@ -1,4 +1,5 @@
 mod about;
+mod ai_agents;
 mod capture;
 mod draw;
 mod help;
@@ -28,23 +29,25 @@ use windows::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
 
 pub static RECORD: AtomicIsize = AtomicIsize::new(0);
 pub const CAPTURE_KEY: u32 = WM_APP + 114;
-const PAGES: [&str; 9] = [
+const PAGES: [&str; 10] = [
     "Open with",
     "Capture",
     "Widget",
     "Sound",
     "History",
     "Sharing",
+    "AI agents",
     "Updates",
     "Help",
     "About",
 ];
 const PAGE_HISTORY: usize = 4;
 const PAGE_SHARING: usize = 5;
-const PAGE_UPDATES: usize = 6;
-const PAGE_HELP: usize = 7;
+const PAGE_AI_AGENTS: usize = 6;
+const PAGE_UPDATES: usize = 7;
+const PAGE_HELP: usize = 8;
 #[cfg(test)]
-const PAGE_ABOUT: usize = 8;
+const PAGE_ABOUT: usize = 9;
 const W: i32 = 784;
 const H: i32 = 558;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +106,8 @@ enum Action {
     ShareFooter,
     ShareCaptureAuto,
     ShareRecordKey,
+    McpEnable,
+    CopyMcpCommand,
 }
 use Action::*;
 #[derive(Clone)]
@@ -145,6 +150,7 @@ impl Model {
                 &self.share_draft_ak,
                 !self.share_draft_sk.is_empty(),
             ),
+            PAGE_AI_AGENTS => ai_agents::draw(&mut p, c),
             PAGE_UPDATES => updates::draw(&mut p, c),
             PAGE_HELP => help::draw(&mut p),
             _ => about::draw(&mut p),

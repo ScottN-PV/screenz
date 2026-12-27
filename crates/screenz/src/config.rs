@@ -27,6 +27,7 @@ pub struct Config {
     pub hotkey: String,
     pub size: TabSize,
     pub share: crate::share::ShareConfig,
+    pub mcp_enabled: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +118,7 @@ impl Default for Config {
             sound_volume: 60,
             hotkey: "Alt+Shift+1".into(),
             share: crate::share::ShareConfig::default(),
+            mcp_enabled: false,
         }
     }
 }
@@ -388,9 +390,11 @@ impl Config {
                 "share_auto_confirmed_bucket" => {
                     config.share.auto_share_confirmed_bucket = sanitize_line(v)
                 }
+                "mcp_enabled" => {}
                 _ => {}
             }
         }
+        config.mcp_enabled = screenz_core::parse_mcp_enabled(text);
         let migration = if !palette_done {
             let defaults = Colors::default();
             let mut migrated = [false; 3];
@@ -516,6 +520,7 @@ impl Config {
                 "share_auto_confirmed_bucket",
                 sanitize_line(&self.share.auto_share_confirmed_bucket),
             ),
+            ("mcp_enabled", flag(self.mcp_enabled)),
         ]
     }
     pub fn persist(&self, file: &std::path::Path, old: &Self, restore: bool) -> io::Result<()> {
@@ -703,6 +708,55 @@ pub fn contrast_symbol(bg: [u8; 3]) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mcp_enabled_defaults_off_and_preserves_old_configs() {
+        assert!(!Config::default().mcp_enabled);
+        // Old config without mcp_enabled loads unchanged with mcp_enabled=false.
+        let old = Config::parse("edge=Top\nhistory=on\nsound=pop\n");
+        assert!(!old.mcp_enabled);
+        assert!(old.history);
+
+        assert!(Config::parse("mcp_enabled=on\n").mcp_enabled);
+        for off in ["off", "true", "1", "invalid", ""] {
+            assert!(!Config::parse(&format!("mcp_enabled={off}\n")).mcp_enabled);
+        }
+        // Bare `mcp_enabled` line after `mcp_enabled=on` must read as off (shared rule).
+        assert!(!Config::parse("mcp_enabled=on\nmcp_enabled\n").mcp_enabled);
+        assert!(Config::parse("\u{feff}  mcp_enabled = on \r\n").mcp_enabled);
+        assert!(!Config::parse("mcp_enabled=on\n\0").mcp_enabled);
+        let oversize = format!(
+            "mcp_enabled=on\n{}",
+            "#".repeat(screenz_core::MAX_MCP_CONFIG_BYTES)
+        );
+        assert!(!Config::parse(&oversize).mcp_enabled);
+
+        let tmp = crate::history::files::Temp::new();
+        let file = tmp.0.join("config.txt");
+        fs::write(&file, "# old\nhistory=on\n").unwrap();
+        let loaded = Config::read(&file);
+        assert!(!loaded.mcp_enabled);
+
+        let mut next = loaded.clone();
+        next.mcp_enabled = true;
+        next.persist(&file, &loaded, false).unwrap();
+        assert!(Config::read(&file).mcp_enabled);
+        assert!(
+            fs::read_to_string(&file)
+                .unwrap()
+                .contains("mcp_enabled=on")
+        );
+
+        let mut back_off = next.clone();
+        back_off.mcp_enabled = false;
+        back_off.persist(&file, &next, false).unwrap();
+        assert!(!Config::read(&file).mcp_enabled);
+        assert!(
+            fs::read_to_string(&file)
+                .unwrap()
+                .contains("mcp_enabled=off")
+        );
+    }
+
     #[test]
     fn history_defaults_and_limits() {
         let c = Config::parse("history=off\nhistory_max_items=23\nhistory_max_mb=42");

@@ -25,8 +25,8 @@ pub fn draw(p: &mut Page) {
         None,
     );
     p.row(
-        "Command line",
-        "Run screenz-cli.exe (path in Settings > Capture) without a running app.\nCommands: capture, crop, pages, last, list (captures save to the Agent Store by default).",
+        "Command line & AI agents",
+        "Run screenz-cli.exe (Settings > Capture): capture, crop, pages, last, list, mcp.\nTurn on the local MCP server in Settings > AI agents before connecting an AI client.",
         64,
         None,
     );

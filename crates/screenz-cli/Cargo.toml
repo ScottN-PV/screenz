@@ -11,6 +11,7 @@ setup-test = []
 
 [dependencies]
 screenz-core.workspace = true
+screenz-mcp.workspace = true
 screenz-win.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",

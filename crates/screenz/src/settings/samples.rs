@@ -108,6 +108,7 @@ fn render_settings_pages() -> Result<()> {
             "sound",
             "history",
             "sharing",
+            "ai-agents",
             "updates",
             "help",
             "about",
@@ -136,6 +137,22 @@ fn render_settings_pages() -> Result<()> {
                 codec.encode(&img, Format::Png, false)?,
             )?;
         }
+    }
+    Ok(())
+}
+#[test]
+#[ignore = "write the synthetic Settings AI agents page samples at 100% and 150%"]
+fn render_ai_agents_samples() -> Result<()> {
+    let codec = Codec::new()?;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/screens");
+    let _status = crate::update::set_status_for_test(crate::update::Status::default());
+    for dpi in [96, 144] {
+        let m = model(PAGE_AI_AGENTS);
+        let img = m.page().paint(&m, dpi)?.snapshot()?;
+        std::fs::write(
+            path.join(format!("settings-ai-agents-{}.png", dpi * 100 / 96)),
+            codec.encode(&img, Format::Png, false)?,
+        )?;
     }
     Ok(())
 }
