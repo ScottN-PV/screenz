@@ -39,6 +39,12 @@ pub struct Page {
     pub(super) y: i32,
 }
 impl Page {
+    #[cfg(test)]
+    pub(super) fn has_row(&self, title: &str, detail: &str) -> bool {
+        self.rows
+            .iter()
+            .any(|r| r.title == title && r.detail == detail)
+    }
     pub fn new(index: usize) -> Self {
         let mut p = Self {
             index,

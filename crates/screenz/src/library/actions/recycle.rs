@@ -176,6 +176,38 @@ impl IFileOperationProgressSink_Impl for Check_Impl {
         Ok(())
     }
 }
+fn recycle_paths(folder: &Folder, key: Key) -> [PathBuf; 5] {
+    [
+        folder.path(key, false),
+        folder.path(key, true),
+        folder.marks_path(key),
+        folder.share_path(key),
+        folder.ocr_path(key),
+    ]
+}
+
+fn cleanup_after_primary_delete(
+    folder: &Folder,
+    key: Key,
+    message: &'static str,
+) -> Result<&'static str> {
+    if !folder.path(key, false).try_exists()? {
+        // Clean up any .ocr / .ocr.busy that raced in while the PNG was recycled.
+        // `.ocr.busy` is an internal marker and is removed directly, never sent to Recycle Bin.
+        folder.remove_ocr_if_present(key);
+        folder.remove_ocr_busy(key);
+        if folder.path(key, true).try_exists()?
+            || folder.marks_path(key).try_exists()?
+            || folder.share_path(key).try_exists()?
+            || folder.ocr_path(key).try_exists()?
+            || folder.ocr_busy_path(key).try_exists()?
+        {
+            return Ok("Delete incomplete");
+        }
+    }
+    Ok(message)
+}
+
 pub fn recycle(hwnd: HWND, folder: &Folder, key: Key) -> Result<&'static str> {
     let primary = Arc::new(Mutex::new(None));
     unsafe {
@@ -189,15 +221,7 @@ pub fn recycle(hwnd: HWND, folder: &Folder, key: Key) -> Result<&'static str> {
                 | FOF_NORECURSEREPARSE
                 | FOF_NO_CONNECTED_ELEMENTS,
         )?;
-        for (part, path) in [
-            folder.path(key, false),
-            folder.path(key, true),
-            folder.marks_path(key),
-            folder.share_path(key),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (part, path) in recycle_paths(folder, key).into_iter().enumerate() {
             if part != 0
                 && matches!(fs::symlink_metadata(&path), Err(e) if e.kind()==std::io::ErrorKind::NotFound)
             {
@@ -206,6 +230,7 @@ pub fn recycle(hwnd: HWND, folder: &Folder, key: Key) -> Result<&'static str> {
             let file = match part {
                 2 => folder.delete_marks(key)?,
                 3 => folder.delete_share(key)?,
+                4 => folder.delete_ocr(key)?,
                 _ => folder.deletable(key, part == 1)?,
             };
             let item: IShellItem =
@@ -226,14 +251,7 @@ pub fn recycle(hwnd: HWND, folder: &Folder, key: Key) -> Result<&'static str> {
         }
         let performed = op.PerformOperations();
         if let Some(message) = *primary.lock().unwrap_or_else(|e| e.into_inner()) {
-            if !folder.path(key, false).try_exists()?
-                && (folder.path(key, true).try_exists()?
-                    || folder.marks_path(key).try_exists()?
-                    || folder.share_path(key).try_exists()?)
-            {
-                return Ok("Delete incomplete");
-            }
-            return Ok(message);
+            return cleanup_after_primary_delete(folder, key, message);
         }
         if op.GetAnyOperationsAborted()?.as_bool() {
             return Ok("Delete canceled");
@@ -269,9 +287,11 @@ mod tests {
         let png = folder.path(key, false);
         fs::write(&png, b"original").unwrap();
         folder.write_edits(key, b"edits", Some(b"preview")).unwrap();
+        folder.write_ocr(key, b"SZO\x01ocr-bytes").unwrap();
         let checks = [
             (folder.path(key, true), folder.deletable(key, true).unwrap()),
             (folder.marks_path(key), folder.delete_marks(key).unwrap()),
+            (folder.ocr_path(key), folder.delete_ocr(key).unwrap()),
         ]
         .map(|(path, file)| Check {
             path,
@@ -284,6 +304,58 @@ mod tests {
         assert!(checks.iter().all(|check| check.current().unwrap()));
         fs::write(&png, b"replacement").unwrap();
         assert!(checks.iter().all(|check| !check.current().unwrap()));
+    }
+    #[test]
+    fn recycle_excludes_busy_marker_and_cleans_raced_ocr_directly() {
+        let d = crate::history::files::Temp::new();
+        let folder = Folder::open(&d.0).unwrap();
+        let key = Key {
+            ticks: 133000000000000001,
+            width: 80,
+            height: 60,
+        };
+        let paths = recycle_paths(&folder, key);
+        assert!(paths.contains(&folder.ocr_path(key)));
+        assert!(
+            !paths.contains(&folder.ocr_busy_path(key)),
+            ".ocr.busy must never be sent to Recycle Bin"
+        );
+
+        // When PNG still exists (e.g. recycle canceled), companions stay intact.
+        let png = folder.path(key, false);
+        fs::write(&png, b"original").unwrap();
+        folder.write_ocr(key, b"SZO\x01raced").unwrap();
+        folder.write_ocr_busy(key, 1).unwrap();
+        assert_eq!(
+            cleanup_after_primary_delete(&folder, key, "Delete canceled").unwrap(),
+            "Delete canceled"
+        );
+        assert!(folder.ocr_path(key).is_file());
+        assert!(folder.ocr_busy_path(key).is_file());
+
+        // When PNG is gone, raced .ocr and .ocr.busy are removed directly.
+        fs::remove_file(&png).unwrap();
+        assert_eq!(
+            cleanup_after_primary_delete(&folder, key, "Moved to Recycle Bin").unwrap(),
+            "Moved to Recycle Bin"
+        );
+        assert!(!folder.ocr_path(key).exists());
+        assert!(!folder.ocr_busy_path(key).exists());
+
+        // If a raced .ocr is readonly/protected and cannot be removed, report "Delete incomplete".
+        let readonly_ocr = folder.ocr_path(key);
+        fs::write(&readonly_ocr, b"SZO\x01locked").unwrap();
+        let mut perms = fs::metadata(&readonly_ocr).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&readonly_ocr, perms).unwrap();
+        assert_eq!(
+            cleanup_after_primary_delete(&folder, key, "Moved to Recycle Bin").unwrap(),
+            "Delete incomplete"
+        );
+        let mut perms = fs::metadata(&readonly_ocr).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&readonly_ocr, perms).unwrap();
     }
     #[test]
     fn swapped_source_is_rejected() {

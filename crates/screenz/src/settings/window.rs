@@ -1453,6 +1453,12 @@ impl Window {
                 c.limits = history::current(&c, self.model.data.shared.limit_review());
                 c.history = !c.history
             }
+            SearchText => {
+                if self.model.data.shared.ocr.availability().is_unavailable() && !c.history_search {
+                    return Ok(None);
+                }
+                c.history_search = !c.history_search;
+            }
             ShareEnable => c.share.enabled = !c.share.enabled,
             McpEnable => c.mcp_enabled = !c.mcp_enabled,
             SharePathStyle => c.share.path_style = !c.share.path_style,

@@ -183,6 +183,9 @@ impl Client {
             self.boot = true;
         }
     }
+    pub fn boot_pending(&self) -> bool {
+        self.enabled && self.boot
+    }
     fn schedule(&mut self, tab: &crate::Tab, delay_ms: u32) {
         self.auto = tab.config.updates;
         unsafe {
@@ -741,6 +744,73 @@ mod tests {
         client2.tick(&mut tab, &shared, true)?;
         assert_eq!(status().notice, "Save your captures first.");
         assert!(tab.has_notice());
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_ocr_runs_once_only_when_boot_pending_is_false() -> Result<()> {
+        let dir = crate::history::files::Temp::new();
+        let folder = crate::history::files::Folder::open(&dir.0)?;
+        let key = crate::history::files::Key {
+            ticks: crate::history::files::utc_now(),
+            width: 32,
+            height: 24,
+        };
+        std::fs::File::create(folder.path(key, false))?;
+        folder.write_ocr(key, b"SZO\x01deferred")?;
+        assert!(folder.ocr_path(key).is_file());
+
+        // Start in `--after-setup` mode (`maintenance = false`) with history_search = off:
+        // startup cleanup is deferred until `boot_pending()` becomes false.
+        let cfg_off = crate::config::Config {
+            history_search: false,
+            ..Default::default()
+        };
+        let mut history =
+            crate::history::History::start_in(&cfg_off, false, false, Some(dir.0.clone()));
+        let mut client = Client {
+            enabled: true,
+            boot: true,
+            ..Default::default()
+        };
+        assert!(client.boot_pending());
+
+        // While boot_pending() is true, deferred OCR must not run.
+        if !client.boot_pending() {
+            history.start_deferred_ocr_in(&cfg_off, Some(dir.0.clone()));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            folder.ocr_path(key).is_file(),
+            "deferred OCR must not run while boot_pending() is true"
+        );
+
+        // Once boot confirmation finishes (`boot_pending() == false`), deferred OCR runs ONCE.
+        client.boot = false;
+        assert!(!client.boot_pending());
+        if !client.boot_pending() {
+            history.start_deferred_ocr_in(&cfg_off, Some(dir.0.clone()));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && folder.ocr_path(key).exists() {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            !folder.ocr_path(key).exists(),
+            "deferred OCR must run once boot_pending() becomes false"
+        );
+
+        // Calling again must be a one-shot no-op (second sidecar stays untouched).
+        folder.write_ocr(key, b"SZO\x01second")?;
+        if !client.boot_pending() {
+            history.start_deferred_ocr_in(&cfg_off, Some(dir.0.clone()));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            folder.ocr_path(key).is_file(),
+            "start_deferred_ocr must run at most once"
+        );
+        history.shutdown();
         Ok(())
     }
 }

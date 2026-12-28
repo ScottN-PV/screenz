@@ -17,17 +17,76 @@ impl From<&Config> for Options {
 }
 impl History {
     pub fn configure(&mut self, c: &Config, approved: Option<Vec<Key>>) -> Result<()> {
+        self.configure_in(None, c, approved, true)
+    }
+    pub(super) fn configure_in(
+        &mut self,
+        folder_override: Option<&std::path::Path>,
+        c: &Config,
+        approved: Option<Vec<Key>>,
+        manage_ocr: bool,
+    ) -> Result<()> {
         self.enabled = c.history || c.after.file || c.after.editor;
         self.session_only = !c.history;
         self.export_file = c.after.file;
         self.history_error = c.history_error;
+        let dir_path = folder_override
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| self.writer.borrow().as_ref().map(|w| w.path.clone()));
         if self.enabled && self.writer.borrow().is_none() {
-            let writer = Writer::start(directory()?, None, self.shared.clone())?;
+            let dir = match dir_path.clone() {
+                Some(p) => p,
+                None => directory()?,
+            };
+            let writer = Writer::start(dir, None, self.shared.clone())?;
             self.writer.replace(Some(writer));
         }
         if let Some(w) = self.writer.borrow().as_ref() {
             w.tx.send(Work::Configure(c.into(), approved))
                 .map_err(|_| "history worker stopped")?;
+        }
+        if manage_ocr {
+            self.deferred_ocr.set(false);
+            let ocr_on = c.history && !c.history_error && c.history_search;
+            let was_on = self.shared.ocr.enabled();
+            self.shared.ocr.set_enabled(ocr_on);
+            if !ocr_on {
+                if let Some(worker) = self.ocr_worker.take() {
+                    worker.stop_and_join(&self.shared, std::time::Duration::from_secs(2));
+                }
+                if !c.history_search && !c.history_error {
+                    if let Some(path) = ocr_directory(dir_path.clone()) {
+                        // Exclude any late write from a slow worker that passed the 2 s join limit.
+                        let _gate = self.shared.ocr.lock_write_gate();
+                        if !self.shared.ocr.enabled()
+                            && let Ok(folder) = Folder::open(&path)
+                            && let Err(e) = folder.delete_all_ocr()
+                        {
+                            log::recovered(format!("history ocr cleanup: {e}"));
+                        }
+                    }
+                    self.shared.ocr.mark_reset();
+                } else {
+                    self.shared.ocr.set_progress(0, 0);
+                }
+                let _ = self
+                    .shared
+                    .post(&self.shared.window, crate::library::OCR_UPDATED);
+            } else if (!was_on || self.ocr_worker.borrow().is_none())
+                && !self.shared.ocr.availability().is_unavailable()
+            {
+                if let Some(worker) = self.ocr_worker.take() {
+                    worker.stop_and_join(&self.shared, std::time::Duration::from_secs(2));
+                }
+                if let Some(path) = ocr_directory(dir_path)
+                    && let Ok(worker) = ocr::OcrWorker::spawn(path, self.shared.clone())
+                {
+                    *self.ocr_worker.borrow_mut() = Some(worker);
+                }
+                let _ = self
+                    .shared
+                    .post(&self.shared.window, crate::library::OCR_UPDATED);
+            }
         }
         Ok(())
     }
@@ -208,15 +267,17 @@ fn history_commits_before_blocked_export() -> Result<()> {
     let shared = Arc::new(Shared::default());
     shared.track_export(worker);
     let state = shared.clone();
-    let thread = thread::spawn(move || Writer::run(path, None, state, rx, Some(exports), true));
+    let worker_path = path.clone();
+    let thread =
+        thread::spawn(move || Writer::run(worker_path, None, state, rx, Some(exports), true));
     let mut h = History {
         shared,
-        writer: Rc::new(RefCell::new(Some(Writer { tx, thread }))),
+        writer: Rc::new(RefCell::new(Some(Writer { path, tx, thread }))),
         ..Default::default()
     };
     let mut c = Config::default();
     c.after.file = true;
-    h.configure(&c, None)?;
+    h.configure_in(None, &c, None, false)?;
     let image = Bgra8Image::new_zeroed(80, 45)?;
     h.enqueue(Arc::new(image.clone()));
     let first = first.recv_timeout(timeout)?;

@@ -1,5 +1,6 @@
 pub mod codec;
 pub mod files;
+pub mod ocr;
 mod outputs;
 mod publication;
 mod shutdown;
@@ -49,6 +50,7 @@ pub enum LimitReview {
 #[derive(Default)]
 pub struct Shared {
     pub session: files::SessionImages,
+    pub ocr: ocr::OcrState,
     pub show: Mutex<Option<Key>>,
     pub deferred: Mutex<Option<Key>>,
     edit_ready: AtomicBool,
@@ -194,12 +196,15 @@ enum Work {
     Configure(outputs::Options, Option<Vec<Key>>),
 }
 struct Writer {
+    path: PathBuf,
     tx: Sender<Work>,
     thread: thread::JoinHandle<()>,
 }
 #[derive(Default, Clone)]
 pub struct History {
     writer: Rc<RefCell<Option<Writer>>>,
+    ocr_worker: Rc<RefCell<Option<ocr::OcrWorker>>>,
+    deferred_ocr: Rc<std::cell::Cell<bool>>,
     pub shared: Arc<Shared>,
     enabled: bool,
     history_error: bool,
@@ -207,6 +212,21 @@ pub struct History {
     export_file: bool,
     last_ticks: u64,
 }
+pub(crate) fn ocr_directory(override_dir: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(p) = override_dir {
+        return Some(p);
+    }
+    // Prevent default tests from running OCR startup or cleanup against the real History folder.
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        directory().ok()
+    }
+}
+
 pub fn directory() -> Result<PathBuf> {
     Ok(
         PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("missing local data folder")?)
@@ -217,6 +237,15 @@ pub fn directory() -> Result<PathBuf> {
 
 impl History {
     pub fn start(config: &crate::config::Config, smoke: bool, maintenance: bool) -> Self {
+        Self::start_in(config, smoke, maintenance, None)
+    }
+
+    pub(crate) fn start_in(
+        config: &crate::config::Config,
+        smoke: bool,
+        maintenance: bool,
+        dir_override: Option<PathBuf>,
+    ) -> Self {
         let enabled = !smoke && (config.history || config.after.file || config.after.editor);
         let limits = (config.history && config.retention).then_some(config.limits);
         if !enabled {
@@ -225,6 +254,13 @@ impl History {
                 ..Default::default()
             };
             h.shared.failed.store(h.history_error, Ordering::Release);
+            if !smoke {
+                if maintenance {
+                    h.apply_ocr_startup(config, dir_override);
+                } else {
+                    h.deferred_ocr.set(true);
+                }
+            }
             return h;
         }
         let history = Self {
@@ -238,16 +274,83 @@ impl History {
             .shared
             .failed
             .store(config.history_error, Ordering::Release);
-        match directory()
+        let dir_res = match dir_override.clone() {
+            Some(p) => Ok(p),
+            None => directory(),
+        };
+        match dir_res
             .and_then(|path| Writer::spawn(path, limits, history.shared.clone(), maintenance))
         {
             Ok(writer) => {
                 let _ = writer.tx.send(Work::Configure(config.into(), None));
-                *history.writer.borrow_mut() = Some(writer)
+                *history.writer.borrow_mut() = Some(writer);
+                if maintenance {
+                    history.apply_ocr_startup(config, dir_override);
+                } else {
+                    history.deferred_ocr.set(true);
+                }
             }
             Err(e) => history.shared.fail(e),
         }
         history
+    }
+
+    /// Starts OCR indexing or OFF cleanup that was deferred during an `--after-setup` run
+    /// until update confirmation completed.
+    pub fn start_deferred_ocr(&mut self, config: &crate::config::Config) {
+        self.start_deferred_ocr_in(config, None);
+    }
+
+    pub fn maybe_start_deferred_ocr(&mut self, config: &crate::config::Config, boot_pending: bool) {
+        if !boot_pending {
+            self.start_deferred_ocr(config);
+        }
+    }
+
+    pub(crate) fn start_deferred_ocr_in(
+        &mut self,
+        config: &crate::config::Config,
+        dir_override: Option<PathBuf>,
+    ) {
+        if self.deferred_ocr.replace(false) {
+            self.apply_ocr_startup(config, dir_override);
+        }
+    }
+
+    pub(crate) fn apply_ocr_startup(
+        &self,
+        config: &crate::config::Config,
+        dir_override: Option<PathBuf>,
+    ) {
+        let ocr_on = config.history && !config.history_error && config.history_search;
+        self.shared.ocr.set_enabled(ocr_on);
+        let Some(path) = ocr_directory(dir_override) else {
+            return;
+        };
+        if ocr_on {
+            if self.ocr_worker.borrow().is_none()
+                && !self.shared.ocr.availability().is_unavailable()
+                && let Ok(worker) = ocr::OcrWorker::spawn(path, self.shared.clone())
+            {
+                *self.ocr_worker.borrow_mut() = Some(worker);
+            }
+        } else if !config.history_search && !config.history_error {
+            // Startup cleanup on a background thread only when search is off and config was read
+            // without error (including manual config.txt edits). History OFF alone keeps sidecars.
+            let shared = self.shared.clone();
+            let _ = self.shared.spawn("Screenz ocr cleanup", move || {
+                let _gate = shared.ocr.lock_write_gate();
+                if shared.ocr.enabled() {
+                    return;
+                }
+                if path.is_dir()
+                    && let Ok(folder) = Folder::open(&path)
+                    && let Err(e) = folder.delete_all_ocr()
+                {
+                    log::recovered(format!("history ocr cleanup: {e}"));
+                }
+            });
+        }
     }
     #[cfg(test)]
     pub fn in_temp_folder(dir: &std::path::Path, c: &crate::config::Config) -> Result<Self> {
@@ -258,8 +361,15 @@ impl History {
             h.shared.clone(),
         )?;
         h.writer.replace(Some(writer));
-        h.configure(c, None)?;
+        h.configure_in(Some(dir), c, None, false)?;
         Ok(h)
+    }
+    #[cfg(test)]
+    pub fn start_ocr_in(&mut self, dir: &std::path::Path) -> Result<()> {
+        self.shared.ocr.set_enabled(true);
+        let worker = ocr::OcrWorker::spawn(dir.to_owned(), self.shared.clone())?;
+        self.ocr_worker.replace(Some(worker));
+        Ok(())
     }
     pub fn needs_pixels(&self) -> bool {
         if self.history_error {
@@ -426,10 +536,11 @@ impl Writer {
         maintenance: bool,
     ) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<Work>();
+        let worker_path = path.clone();
         let thread = thread::Builder::new()
             .name("Screenz history".into())
-            .spawn(move || Self::run(path, limits, shared, rx, None, maintenance))?;
-        Ok(Self { tx, thread })
+            .spawn(move || Self::run(worker_path, limits, shared, rx, None, maintenance))?;
+        Ok(Self { path, tx, thread })
     }
 
     fn run(
@@ -558,6 +669,7 @@ impl Writer {
                     Image::Region(image) => folder.save(key, image, codec, limit)?,
                 };
                 saved_path = Some(folder.path(key, false));
+                shared.ocr.enqueue(key);
                 if let Some(limits) = limits
                     && let Err(e) = folder.retain_except(limits, &shared.pinned, Some(key))
                 {
@@ -674,6 +786,8 @@ mod tests {
                 )
                 .unwrap(),
             ))),
+            ocr_worker: Rc::default(),
+            deferred_ocr: Rc::default(),
             shared,
             enabled: true,
             history_error: false,
@@ -684,12 +798,24 @@ mod tests {
         h.enqueue(Arc::new(Bgra8Image::new_zeroed(20, 20).unwrap()));
         h.shutdown();
         assert_eq!(folder.scan().unwrap().len(), 3001);
-        let bad = crate::config::Config::parse("history=invalid");
-        let mut off = History::start(&bad, false, true);
+        let bad_dir = files::Temp::new();
+        let bad_folder = Folder::open(&bad_dir.0).unwrap();
+        let bad_key = Key {
+            ticks: 133000000000009999,
+            width: 20,
+            height: 20,
+        };
+        std::fs::File::create(bad_folder.path(bad_key, false)).unwrap();
+        bad_folder.write_ocr(bad_key, b"SZO\x01keep").unwrap();
+        let bad = crate::config::Config::parse("history=invalid\nhistory_search=off");
+        let mut off = History::start_in(&bad, false, true, Some(bad_dir.0.clone()));
         assert!(off.failed());
         off.enqueue(Arc::new(Bgra8Image::new_zeroed(1, 1).unwrap()));
         assert!(off.failed());
         assert_eq!(off.shared.pending.load(Ordering::Acquire), 0);
+        off.shutdown();
+        // Config error must never delete stored OCR text.
+        assert!(bad_folder.ocr_path(bad_key).is_file());
     }
     #[test]
     fn large_scroll_leaves_space_for_a_normal_capture() {
@@ -879,6 +1005,8 @@ mod tests {
             session_only: false,
             export_file: false,
             last_ticks: 0,
+            ocr_worker: Default::default(),
+            deferred_ocr: Default::default(),
         };
         let small = Arc::new(Bgra8Image::new_zeroed(1, 1).unwrap());
         assert!(h.shared.reserve(MAX_BYTES));
@@ -945,6 +1073,8 @@ mod tests {
             session_only: false,
             export_file: false,
             last_ticks: 0,
+            ocr_worker: Default::default(),
+            deferred_ocr: Default::default(),
         };
         let image = Arc::new(Bgra8Image::new_zeroed(41, 25).unwrap());
         for _ in 0..3 {
@@ -985,5 +1115,199 @@ mod tests {
         let mut h_off = History::in_temp_folder(&dir.0, &off).unwrap();
         assert!(h_off.enqueue_with_path(img).is_none());
         h_off.shutdown();
+    }
+
+    #[test]
+    fn history_search_switch_off_stops_worker_and_deletes_all_ocr() {
+        let dir = files::Temp::new();
+        let cfg_on = crate::config::Config::default();
+        assert!(cfg_on.history_search, "history_search must default ON");
+        let mut h = History::in_temp_folder(&dir.0, &cfg_on).unwrap();
+        let folder = Folder::open(&dir.0).unwrap();
+        let codec = codec::Codec::new().unwrap();
+        let img = Bgra8Image::new_zeroed(40, 30).unwrap();
+        let k1 = folder
+            .save(
+                Key {
+                    ticks: files::utc_now() - 10,
+                    width: 40,
+                    height: 30,
+                },
+                &img,
+                &codec,
+                u64::MAX,
+            )
+            .unwrap();
+        let k2 = folder
+            .save(
+                Key {
+                    ticks: files::utc_now(),
+                    width: 40,
+                    height: 30,
+                },
+                &img,
+                &codec,
+                u64::MAX,
+            )
+            .unwrap();
+        folder.write_ocr(k1, b"SZO\x01one").unwrap();
+        folder.write_ocr(k2, b"SZO\x01two").unwrap();
+        h.start_ocr_in(&dir.0).unwrap();
+        assert!(h.ocr_worker.borrow().is_some());
+
+        // Switching history_search OFF stops the worker and deletes every .ocr sidecar.
+        let mut cfg_off = cfg_on;
+        cfg_off.history_search = false;
+        h.configure_in(Some(&dir.0), &cfg_off, None, true).unwrap();
+        assert!(
+            h.ocr_worker.borrow().is_none(),
+            "OCR worker must be stopped"
+        );
+        assert!(!h.shared.ocr.enabled());
+        assert!(!h.shared.ocr.search_active());
+        assert!(!folder.ocr_path(k1).exists(), "k1 .ocr must be deleted");
+        assert!(!folder.ocr_path(k2).exists(), "k2 .ocr must be deleted");
+        assert!(folder.path(k1, false).is_file(), "k1 .png must remain");
+        assert!(folder.path(k2, false).is_file(), "k2 .png must remain");
+        h.shutdown();
+    }
+
+    #[test]
+    fn start_with_off_deletes_existing_sidecars_on_worker_thread() {
+        let dir = files::Temp::new();
+        let folder = Folder::open(&dir.0).unwrap();
+        let codec = codec::Codec::new().unwrap();
+        let img = Bgra8Image::new_zeroed(40, 30).unwrap();
+        let k = folder
+            .save(
+                Key {
+                    ticks: files::utc_now(),
+                    width: 40,
+                    height: 30,
+                },
+                &img,
+                &codec,
+                u64::MAX,
+            )
+            .unwrap();
+        folder.write_ocr(k, b"SZO\x01stale").unwrap();
+        folder.write_ocr_busy(k, 1).unwrap();
+        folder.write_ocr_version("0.16.0").unwrap();
+        assert!(folder.ocr_path(k).is_file() && folder.ocr_busy_path(k).is_file());
+
+        // Starting with history_search=off && !history_error deletes .ocr, .ocr.busy, and version.
+        let cfg_off = crate::config::Config {
+            history_search: false,
+            ..Default::default()
+        };
+        let h = History::default();
+        h.apply_ocr_startup(&cfg_off, Some(dir.0.clone()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && (folder.ocr_path(k).exists()
+                || folder.ocr_busy_path(k).exists()
+                || folder.ocr_version_path().exists())
+        {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(!folder.ocr_path(k).exists());
+        assert!(!folder.ocr_busy_path(k).exists());
+        assert!(!folder.ocr_version_path().exists());
+        assert!(folder.path(k, false).is_file());
+        h.shutdown();
+
+        // History OFF alone (with history_search=on) must keep stored text with captures.
+        folder
+            .write_ocr(k, b"SZO\x01keep-when-history-off")
+            .unwrap();
+        let cfg_hist_off = crate::config::Config {
+            history: false,
+            history_search: true,
+            ..Default::default()
+        };
+        let h2 = History::default();
+        h2.apply_ocr_startup(&cfg_hist_off, Some(dir.0.clone()));
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(
+            folder.ocr_path(k).is_file(),
+            "history=off must keep stored OCR text with captures"
+        );
+        h2.shutdown();
+
+        // Config error (history_error=true) must never delete stored text even when history_search=off.
+        let cfg_err = crate::config::Config {
+            history: false,
+            history_search: false,
+            history_error: true,
+            ..Default::default()
+        };
+        let h3 = History::default();
+        h3.apply_ocr_startup(&cfg_err, Some(dir.0.clone()));
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(
+            folder.ocr_path(k).is_file(),
+            "history_error=true must never delete OCR text"
+        );
+        h3.shutdown();
+
+        // Under cfg(test), apply_ocr_startup without dir_override is a no-op.
+        let h4 = History::default();
+        h4.apply_ocr_startup(&cfg_off, None);
+        h4.shutdown();
+    }
+
+    #[test]
+    fn configure_preserves_ocr_on_history_off_or_config_error() {
+        let dir = files::Temp::new();
+        let cfg_on = crate::config::Config::default();
+        let mut h = History::in_temp_folder(&dir.0, &cfg_on).unwrap();
+        let folder = Folder::open(&dir.0).unwrap();
+        let codec = codec::Codec::new().unwrap();
+        let img = Bgra8Image::new_zeroed(40, 30).unwrap();
+        let k = folder
+            .save(
+                Key {
+                    ticks: files::utc_now(),
+                    width: 40,
+                    height: 30,
+                },
+                &img,
+                &codec,
+                u64::MAX,
+            )
+            .unwrap();
+        folder.write_ocr(k, b"SZO\x01keep").unwrap();
+
+        // History OFF keeps sidecars.
+        let cfg_hist_off = crate::config::Config {
+            history: false,
+            history_search: true,
+            ..Default::default()
+        };
+        h.configure_in(Some(&dir.0), &cfg_hist_off, None, true)
+            .unwrap();
+        assert!(folder.ocr_path(k).is_file());
+
+        // Damaged config (history_error=true) keeps sidecars even with history_search=false.
+        let cfg_err = crate::config::Config {
+            history: false,
+            history_search: false,
+            history_error: true,
+            ..Default::default()
+        };
+        h.configure_in(Some(&dir.0), &cfg_err, None, true).unwrap();
+        assert!(folder.ocr_path(k).is_file());
+
+        // Clean history_search=false && !history_error deletes sidecars.
+        let cfg_search_off = crate::config::Config {
+            history: false,
+            history_search: false,
+            history_error: false,
+            ..Default::default()
+        };
+        h.configure_in(Some(&dir.0), &cfg_search_off, None, true)
+            .unwrap();
+        assert!(!folder.ocr_path(k).exists());
+        h.shutdown();
     }
 }

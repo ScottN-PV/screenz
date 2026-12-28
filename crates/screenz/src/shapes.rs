@@ -783,6 +783,8 @@ pub enum Icon {
     Settings,
     Edit,
     Check,
+    Search,
+    Clear,
 }
 
 /// Stroke thickness in device pixels for straight lines: 2 px at 100-150%, 3 px at 175-200%.
@@ -1199,6 +1201,21 @@ fn icon_sdf(icon: Icon, px: f32, py: f32, n: i32, si: i32, st: f32, r: f32, s: f
                 5.6 * s,
                 r,
             ))
+        }
+        Icon::Search => {
+            let cx = 8.8 * s;
+            let cy = 8.8 * s;
+            let rad = 5.0 * s;
+            let ring = (sd_circle(px - cx, py - cy, rad)).abs() - r;
+            let h0 = cx + rad * std::f32::consts::FRAC_1_SQRT_2;
+            let h1 = 16.5 * s;
+            let handle = sd_capsule(px, py, h0, h0, h1, h1, r);
+            ring.min(handle)
+        }
+        Icon::Clear => {
+            let lo = 5.5 * s;
+            let hi = 14.5 * s;
+            sd_capsule(px, py, lo, lo, hi, hi, r).min(sd_capsule(px, py, hi, lo, lo, hi, r))
         }
     }
 }

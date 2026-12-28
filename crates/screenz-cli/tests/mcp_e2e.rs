@@ -13,6 +13,10 @@ const IDENTITY_NAME: &str = "Screenz Test";
 #[cfg(not(feature = "setup-test"))]
 const IDENTITY_NAME: &str = "Screenz";
 
+/// Longest JSON string accepted in a server reply. A reply can carry an inline PNG as base64,
+/// which is longer than the limit that the server sets for one request string.
+const RESPONSE_STRING_BYTES: usize = 64 * 1024 * 1024;
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -45,7 +49,12 @@ fn round_trip(
     let mut line = String::new();
     let n = reader.read_line(&mut line).expect("read response line");
     assert!(n > 0, "unexpected EOF waiting for response to: {request}");
-    json::parse(line.trim_end()).expect("response must be valid JSON")
+    json::parse_with_limits(
+        line.trim_end(),
+        json::MAX_NESTING_DEPTH,
+        RESPONSE_STRING_BYTES,
+    )
+    .expect("response must be valid JSON")
 }
 
 #[test]

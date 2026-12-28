@@ -17,6 +17,7 @@ pub struct Config {
     pub pinned: usize,
     pub after: After,
     pub history: bool,
+    pub history_search: bool,
     pub history_error: bool,
     pub retention: bool,
     pub limits: crate::history::Limits,
@@ -111,6 +112,7 @@ impl Default for Config {
             size: TabSize::default(),
             colors: Colors::default(),
             history: true,
+            history_search: true,
             history_error: false,
             retention: true,
             limits: Default::default(),
@@ -273,6 +275,7 @@ impl Config {
                     "off" => config.history = false,
                     _ => config.history_error = true,
                 },
+                "history_search" => config.history_search = v != "off",
                 "history_max_items" | "history_max_mb" => {
                     let count = k.trim() == "history_max_items";
                     let limit = v
@@ -485,6 +488,7 @@ impl Config {
             ("sound", self.sound.name().into()),
             ("sound_volume", self.sound_volume.to_string()),
             ("history", flag(self.history)),
+            ("history_search", flag(self.history_search)),
             ("history_max_items", self.limits.items.to_string()),
             (
                 "history_max_mb",
@@ -1002,5 +1006,23 @@ mod tests {
             shortcut(&Config::default().hotkey),
             Some((MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 49))
         );
+    }
+
+    #[test]
+    fn history_search_defaults_on_and_persists_off() {
+        assert!(Config::default().history_search);
+        assert!(Config::parse("history=on").history_search);
+        assert!(!Config::parse("history_search=off").history_search);
+        assert!(Config::parse("history_search=on").history_search);
+        // Invalid value falls back to default (on).
+        assert!(Config::parse("history_search=maybe").history_search);
+
+        let tmp = crate::history::files::Temp::new();
+        let file = tmp.0.join("config.txt");
+        let old = Config::default();
+        let mut off = old.clone();
+        off.history_search = false;
+        off.persist(&file, &old, false).unwrap();
+        assert!(!Config::read(&file).history_search);
     }
 }

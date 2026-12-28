@@ -118,6 +118,10 @@ impl History {
             return;
         }
         let deadline = Instant::now() + Duration::from_secs(5);
+        shared.ocr.wake_all();
+        if let Some(ocr_worker) = self.ocr_worker.take() {
+            ocr_worker.stop_and_join(shared, Duration::from_millis(800));
+        }
         shared.boost_export();
         let _ = shared.post(&shared.window, WM_CLOSE);
         if let Some(writer) = self.writer.take() {

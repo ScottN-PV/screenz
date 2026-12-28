@@ -917,6 +917,8 @@ impl App {
         // even without an overlay (e.g. rotated display).
         self.updater
             .tick(&mut self.tab, &self.history.shared, true)?;
+        self.history
+            .maybe_start_deferred_ocr(&self.tab.config, self.updater.boot_pending());
         if self.settings.is_some() {
             self.apply_settings();
         }
@@ -999,6 +1001,7 @@ impl App {
     }
 
     fn capture(&mut self, trigger: i64, scrolling: bool) -> Result<()> {
+        let _ocr_pause = self.history.shared.pause_ocr_for_capture();
         // Discard the low bit from presses before this trigger.
         let _ = unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) };
         if !safety::on_input_desktop() {
@@ -1931,6 +1934,7 @@ impl App {
     }
 
     fn run_eyedropper(&mut self, req: library::picker::PickRequest) -> Result<Option<(i64, bool)>> {
+        let _ocr_pause = self.history.shared.pause_ocr_for_capture();
         use library::picker::{PickOutcome, SavedWindowState};
         let shared = self.history.shared.clone();
         let reply = |outcome: PickOutcome| {

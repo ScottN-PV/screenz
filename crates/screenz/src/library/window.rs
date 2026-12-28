@@ -34,6 +34,7 @@ pub const DONE: u32 = WM_APP + 87;
 pub(super) const EDIT_SAVED: u32 = WM_APP + 88;
 pub const CHANGED: u32 = WM_APP + 85;
 pub const PICK_DONE: u32 = WM_APP + 91;
+pub const OCR_UPDATED: u32 = WM_APP + 93;
 const DPI_CHANGED: u32 = WM_APP + 92;
 const SIZE_CHANGED: u32 = WM_APP + 84;
 
@@ -160,7 +161,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 return LRESULT(0);
             }
-            DECODED | SIZE_CHANGED | CHANGED | DONE | PICK_DONE | EDIT_SAVED | LOST | WM_TIMER
+            DECODED | SIZE_CHANGED | CHANGED | DONE | PICK_DONE | EDIT_SAVED | OCR_UPDATED
+            | LOST | WM_TIMER
                 if msg != WM_TIMER || wp.0 == 1 =>
             {
                 if let Some(window) = state {
@@ -572,6 +574,7 @@ impl Window {
             && matches!(
                 msg.message,
                 WM_KEYDOWN
+                    | WM_CHAR
                     | WM_MOUSEMOVE
                     | WM_LBUTTONDOWN
                     | WM_LBUTTONUP
@@ -595,6 +598,18 @@ impl Window {
                     true
                 }
             };
+            if msg.message == WM_KEYDOWN
+                && !changed
+                && self
+                    .session
+                    .try_borrow()
+                    .is_ok_and(|slot| slot.as_ref().is_some_and(|s| s.view.search.focused))
+            {
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
             self.service(if changed { SIZE_CHANGED } else { 0 })?;
         } else {
             unsafe {
@@ -870,6 +885,7 @@ impl Window {
         const EXPIRE: u32 = 16;
         const FINISH: u32 = 32;
         const PICK: u32 = 64;
+        const OCR: u32 = 128;
         self.pending.set(
             self.pending.get()
                 | match msg {
@@ -877,6 +893,7 @@ impl Window {
                     PICK_DONE => PICK,
                     DECODED => RECEIVE,
                     CHANGED => REFRESH,
+                    OCR_UPDATED => OCR,
                     LOST => CANCEL,
                     WM_TIMER => EXPIRE,
                     0 => 0,
@@ -943,6 +960,9 @@ impl Window {
                     s.view.notify("Refresh failed");
                 }
                 redraw = true;
+            }
+            if bits & OCR != 0 {
+                redraw |= s.sync_ocr();
             }
             if bits & EXPIRE != 0 {
                 let now = Instant::now();
@@ -1035,6 +1055,9 @@ impl Window {
             }
             s.view.sync(&mut s.loader, &s.shared);
             if let Some(key) = s.view.grid.key() {
+                if s.view.canvas.is_some() {
+                    s.view.search.ensure_doc_loaded(&s.folder, key);
+                }
                 s.view.shared_keys.entry(key).or_insert_with(|| {
                     crate::share::ShareRecord::load(&s.folder, key).is_some_and(|r| !r.deleted)
                 });
@@ -1183,17 +1206,44 @@ pub fn run(
     let phase = || started.elapsed().as_secs_f64() * 1000.;
     #[cfg(test)]
     let create = phase();
-    let (folder, grid) = scan_job
+    let (folder, mut grid) = scan_job
         .join()
         .map_err(|_| "history index thread stopped")??;
+    let search_enabled = shared.ocr.search_active();
+    grid.search_bar = search_enabled;
+    let all_keys: Vec<_> = grid.items.iter().map(|i| i.key).collect();
+    let (done, total) = shared.ocr.progress();
+    let reading = (search_enabled && total > 0 && done < total).then_some((done, total));
+    let battery_saver_paused = search_enabled && shared.ocr.battery_saver_paused();
+    let unread_errors = if search_enabled {
+        shared.ocr.retain_failed_keys(&all_keys)
+    } else {
+        0
+    };
+    let index_loader = if search_enabled && !all_keys.is_empty() {
+        super::search::IndexLoader::spawn(path.clone(), all_keys.clone(), hwnd).ok()
+    } else {
+        None
+    };
     let s = Session {
         last_mark_delete: None,
         hwnd,
         folder: Arc::new(folder),
-        actions: Default::default(),
+        actions: super::Actions {
+            index_loader,
+            ..Default::default()
+        },
         shared: shared.clone(),
         view: View {
             grid,
+            search: super::search::SearchState {
+                enabled: search_enabled,
+                all_keys,
+                reading,
+                battery_saver_paused,
+                unread_errors,
+                ..Default::default()
+            },
             empty: if hotkey.is_empty() {
                 "Use Capture region to make a capture.".into()
             } else {

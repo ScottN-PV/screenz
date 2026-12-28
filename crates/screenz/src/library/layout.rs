@@ -154,6 +154,7 @@ pub struct Grid {
     pub max: i32,
     pub viewport: Area,
     pub dpi: u32,
+    pub search_bar: bool,
 }
 impl Grid {
     pub fn dp(&self, v: i32) -> i32 {
@@ -177,7 +178,8 @@ impl Grid {
     pub fn layout(&mut self, width: i32, height: i32, dpi: u32) {
         self.dpi = dpi;
         let d = |v| scaled(v, dpi);
-        self.viewport = Area::new(0, d(72), width, (height - d(72)).max(1));
+        let top = if self.search_bar { d(120) } else { d(72) };
+        self.viewport = Area::new(0, top, width, (height - top).max(1));
         self.cards.clear();
         self.headings.clear();
         let gap = d(16);
@@ -255,6 +257,26 @@ impl Grid {
         };
         let width = (self.viewport.w - reserve - left).min(self.dp(176));
         (width >= self.dp(108)).then_some((Area::new(left, self.dp(18), width, self.dp(36)), label))
+    }
+    pub fn canvas_viewport(&self) -> Area {
+        let top = self.dp(72);
+        Area::new(
+            0,
+            top,
+            self.viewport.w,
+            (self.viewport.bottom() - top).max(1),
+        )
+    }
+    pub fn search_box(&self) -> Area {
+        let d = |n| self.dp(n);
+        let avail = (self.viewport.w - d(48)).max(d(160));
+        let w = (avail - d(220)).clamp(d(180).min(avail), d(380));
+        Area::new(d(24), d(80), w, d(32))
+    }
+    pub fn search_clear_box(&self) -> Area {
+        let d = |n| self.dp(n);
+        let r = self.search_box();
+        Area::new(r.right() - d(28), r.y + d(4), d(24), r.h - d(8))
     }
     pub fn gear(&self) -> Area {
         Area::new(self.dp(226), self.dp(18), self.dp(36), self.dp(36))

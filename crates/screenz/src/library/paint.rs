@@ -763,16 +763,43 @@ impl Surface {
             let area = v.canvas_area();
             let clip = self.clip(area);
             if let Some(image) = v.full() {
-                if let Some(e) = &v.editor {
+                let map = if let Some(e) = &v.editor {
                     let map = e.map(canvas, area);
                     self.paint_canvas_shadow(area, map.target, dpi);
                     if e.paint_canvas(self, g, map, area, image).is_err() {
                         self.text(area, "Cannot render edits", d(15), WHITE, 500, DT_CENTER);
                     }
+                    map
                 } else {
                     let target = canvas.target(area, image.width(), image.height());
                     self.paint_canvas_shadow(area, target, dpi);
                     self.image(target, image);
+                    super::editor::Map {
+                        image: a(0, 0, image.width() as i32, image.height() as i32),
+                        target,
+                    }
+                };
+                if v.search.enabled
+                    && v.search.has_query()
+                    && let Some(key) = g.key()
+                    && !v.docs.get(&key).is_some_and(|d| d.damaged)
+                    && let Some(img_vis) = super::editor::intersect(map.target, area)
+                {
+                    let live_edits = v.editor.as_ref().map(|e| &e.changes.doc);
+                    let rects = v.search.match_rects(key, live_edits);
+                    if !rects.is_empty() {
+                        let mclip = self.clip(img_vis);
+                        let pad = d(2).max(1);
+                        let stroke_w = d(2).max(2) as f32;
+                        let rad = d(3) as f32;
+                        for wr in rects {
+                            if super::editor::intersect(wr, map.image).is_some() {
+                                let sr = map.rect(wr).inset(-pad);
+                                self.stroke_rect(sr, 0xffb020, rad, stroke_w);
+                            }
+                        }
+                        self.restore(mclip);
+                    }
                 }
             } else {
                 self.text(
@@ -796,7 +823,7 @@ impl Surface {
                     self.crop_header(v, e);
                 } else {
                     let info = Bar::new(g).info_width;
-                    let size = if let Some(e) = &v.editor
+                    let mut size = if let Some(e) = &v.editor
                         && !e.changes.doc.0.is_empty()
                     {
                         let r = e.changes.doc.region(super::editor::bounds(item.key));
@@ -804,6 +831,10 @@ impl Surface {
                     } else {
                         format!("{} px", item.size)
                     };
+                    if let Some(tag) = v.search.picture_status_label(item.key) {
+                        size.push_str("  ·  ");
+                        size.push_str(tag);
+                    }
                     self.text(
                         a(d(76), d(12), info, d(26)),
                         &format!("{}  ·  {}", item.date, item.time),
@@ -875,6 +906,46 @@ impl Surface {
             }
             self.icon(gear, Icon::Settings, d(20), dpi, WHITE);
 
+            if g.search_bar {
+                let sbox = g.search_box();
+                self.fill(sbox, MAT, d(8));
+                self.stroke_rect(
+                    sbox,
+                    if v.search.focused {
+                        FOCUS_RING
+                    } else {
+                        0x314d69
+                    },
+                    d(8) as f32,
+                    if v.search.focused {
+                        d(2).max(2) as f32
+                    } else {
+                        d(1).max(1) as f32
+                    },
+                );
+                self.icon(
+                    a(sbox.x + d(8), sbox.y, d(20), sbox.h),
+                    Icon::Search,
+                    d(15),
+                    dpi,
+                    if v.search.focused { WHITE } else { DIM },
+                );
+                if !v.search.query.is_empty() {
+                    let clr = g.search_clear_box();
+                    if v.search.clear_hover {
+                        self.fill(clr, CARD_HOVER, d(5));
+                    }
+                    self.icon(
+                        clr,
+                        Icon::Clear,
+                        d(12),
+                        dpi,
+                        if v.search.clear_hover { WHITE } else { DIM },
+                    );
+                }
+                self.fill(a(0, d(119), self.w, 1), 0x243d56, 0);
+            }
+
             let state = self.clip(g.viewport);
             for &(_, y) in &g.headings {
                 let y = y - g.offset;
@@ -933,7 +1004,12 @@ impl Surface {
 
             // Pass 4 (GDI text batched together): viewport text, then header text.
             if g.items.is_empty() {
-                self.text(g.viewport, &v.empty, d(16), DIM, 400, DT_CENTER);
+                let empty_msg = if v.search.enabled && v.search.has_query() {
+                    "No matching captures."
+                } else {
+                    &v.empty
+                };
+                self.text(g.viewport, empty_msg, d(16), DIM, 400, DT_CENTER);
             }
             for &(i, y) in &g.headings {
                 let y = y - g.offset;
@@ -979,6 +1055,91 @@ impl Surface {
             );
             if let Some((area, label)) = &install_btn {
                 self.text(*area, label, d(13), BG, 600, DT_CENTER);
+            }
+            if g.search_bar {
+                let sbox = g.search_box();
+                let right_pad = if v.search.query.is_empty() {
+                    d(10)
+                } else {
+                    d(32)
+                };
+                let tr = a(
+                    sbox.x + d(32),
+                    sbox.y,
+                    (sbox.w - d(32) - right_pad).max(1),
+                    sbox.h,
+                );
+                if v.search.query.is_empty() {
+                    let placeholder = if tr.w < d(170) {
+                        "Search text… (Ctrl+F)"
+                    } else {
+                        "Search text in captures… (Ctrl+F)"
+                    };
+                    self.text(tr, placeholder, d(13), 0x7b93ab, 400, DT_LEFT);
+                    if v.search.focused {
+                        let caret_h = d(16);
+                        let caret_y = tr.y + (tr.h - caret_h) / 2;
+                        self.fill(a(tr.x, caret_y, d(1).max(1), caret_h), WHITE, 0);
+                    }
+                } else {
+                    let pos = v.search.cursor.min(v.search.query.len());
+                    let prefix_w = self.measure_text(&v.search.query[..pos], d(13), 400);
+                    let full_w = self.measure_text(&v.search.query, d(13), 400);
+                    let scroll_x = if full_w <= tr.w {
+                        0
+                    } else {
+                        (prefix_w - (tr.w - d(6)).max(1)).clamp(0, full_w - tr.w + d(4))
+                    };
+                    let tclip = self.clip(tr);
+                    let draw_r = a(tr.x - scroll_x, tr.y, full_w.max(tr.w) + d(8), tr.h);
+                    if v.search.focused && v.search.selected_all {
+                        let sel_h = d(18);
+                        self.fill(
+                            a(draw_r.x, tr.y + (tr.h - sel_h) / 2, full_w.max(d(4)), sel_h),
+                            0x26528c,
+                            d(3),
+                        );
+                    }
+                    self.text(draw_r, &v.search.query, d(13), WHITE, 400, DT_LEFT);
+                    if v.search.focused && !v.search.selected_all {
+                        let cx = (tr.x + prefix_w - scroll_x).clamp(tr.x, tr.right() - d(1).max(1));
+                        let caret_h = d(16);
+                        let caret_y = tr.y + (tr.h - caret_h) / 2;
+                        self.fill(a(cx, caret_y, d(1).max(1), caret_h), WHITE, 0);
+                    }
+                    self.restore(tclip);
+                }
+
+                let mut info_x = sbox.right() + d(14);
+                let info_right = self.w - d(24);
+                if let Some(hits) = v.search.hits_text(g.items.len()) {
+                    let hw = self
+                        .measure_text(&hits, d(13), 600)
+                        .min((info_right - info_x).max(0));
+                    if hw > 0 {
+                        self.text(
+                            a(info_x, sbox.y, hw + d(4), sbox.h),
+                            &hits,
+                            d(13),
+                            WHITE,
+                            600,
+                            DT_LEFT,
+                        );
+                        info_x += hw + d(16);
+                    }
+                }
+                if let Some(status) = v.search.status_text()
+                    && info_right > info_x + d(40)
+                {
+                    self.text(
+                        a(info_x, sbox.y, info_right - info_x, sbox.h),
+                        &status,
+                        d(12),
+                        DIM,
+                        400,
+                        DT_RIGHT,
+                    );
+                }
             }
         }
         self.fill(

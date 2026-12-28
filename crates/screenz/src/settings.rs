@@ -77,6 +77,7 @@ enum Action {
     Tone(Sound),
     Volume(i32),
     Keep,
+    SearchText,
     Limit(bool),
     OpenFolder,
     Logs,
@@ -140,9 +141,13 @@ impl Model {
             1 => capture::draw(&mut p, c),
             2 => widget::draw(&mut p, c, &self.data.displays),
             3 => sound::draw(&mut p, c),
-            PAGE_HISTORY => {
-                history::draw(&mut p, c, self.data.repair, self.data.shared.limit_review())
-            }
+            PAGE_HISTORY => history::draw(
+                &mut p,
+                c,
+                self.data.repair,
+                self.data.shared.limit_review(),
+                self.data.shared.ocr.availability(),
+            ),
             PAGE_SHARING => sharing::draw(
                 &mut p,
                 c,
@@ -314,6 +319,7 @@ impl App {
         let reviewed = req.plan.revision.is_some();
         let writer = reviewed
             || old.history != req.next.history
+            || old.history_search != req.next.history_search
             || old.after != req.next.after
             || old.limits != req.next.limits
             || old.retention != req.next.retention;

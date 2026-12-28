@@ -1,5 +1,6 @@
 pub mod image;
 pub mod mcp_config;
+pub mod ocr;
 pub mod pixel;
 pub mod rect;
 pub mod stats;

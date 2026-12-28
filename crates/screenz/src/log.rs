@@ -13,8 +13,24 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 
 static EXIT: OnceLock<ExitLog> = OnceLock::new();
 static LOG: OnceLock<PathBuf> = OnceLock::new();
+#[cfg(test)]
+static TEST_SINK: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
 thread_local! {
     static RECENT: RefCell<HashMap<String, Instant>> = RefCell::default();
+}
+
+#[cfg(test)]
+pub fn capture_for_test<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    *TEST_SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+    let out = f();
+    let lines = TEST_SINK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default();
+    (out, lines)
 }
 
 pub fn attach() {
@@ -58,6 +74,12 @@ pub fn recovered(message: String) {
 }
 
 pub fn record(message: impl AsRef<str>) {
+    #[cfg(test)]
+    if let Ok(mut guard) = TEST_SINK.lock()
+        && let Some(lines) = guard.as_mut()
+    {
+        lines.push(message.as_ref().to_owned());
+    }
     let Some(path) = LOG.get() else { return };
     let result = (|| -> io::Result<()> {
         let mut file = if path.metadata().is_ok_and(|meta| meta.len() >= 128 * 1024) {

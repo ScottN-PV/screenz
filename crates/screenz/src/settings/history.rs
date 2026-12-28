@@ -1,5 +1,5 @@
 use super::*;
-use crate::history::{LimitReview, Limits};
+use crate::history::{LimitReview, Limits, ocr::OcrAvailability};
 
 pub(super) fn current(c: &Config, review: LimitReview) -> Limits {
     match review {
@@ -8,17 +8,35 @@ pub(super) fn current(c: &Config, review: LimitReview) -> Limits {
     }
 }
 
-pub fn draw(p: &mut Page, c: &Config, repair: bool, review: LimitReview) {
+pub fn draw(
+    p: &mut Page,
+    c: &Config,
+    repair: bool,
+    review: LimitReview,
+    ocr_avail: OcrAvailability,
+) {
     p.subtitle = "Captures stay on this computer.";
-    p.row("Keep a history", "", 76, Some((Keep, c.history)));
+    p.row("Keep a history", "", 72, Some((Keep, c.history)));
     p.button(OpenFolder, "Open folder", 104);
+    if let Some(reason) = ocr_avail.unavailable_reason() {
+        // Keep the switch visible while ON so the user can turn it OFF to delete saved text.
+        let toggle = c.history_search.then_some((SearchText, true));
+        p.row("Find captures by their text", reason, 68, toggle);
+    } else {
+        p.row(
+            "Find captures by their text",
+            "The text is read on this computer and stays on this computer.",
+            68,
+            Some((SearchText, c.history_search)),
+        );
+    }
     let limits = current(c, review);
     let label = match review {
         LimitReview::Active(_) => "Current limits",
         LimitReview::Paused => "Proposed limits",
         LimitReview::None => "Limit",
     };
-    p.row(label, "The oldest captures are removed first.", 80, None);
+    p.row(label, "The oldest captures are removed first.", 76, None);
     let mb = limits.bytes.div_ceil(1 << 20);
     let size = if mb.is_multiple_of(1024) {
         format!("{} GB", mb / 1024)
@@ -41,7 +59,7 @@ pub fn draw(p: &mut Page, c: &Config, repair: bool, review: LimitReview) {
             } else {
                 "Automatic removal is off. Restore defaults to repair settings."
             },
-            80,
+            76,
             None,
         );
         p.button(Repair, "Restore defaults", 134);
@@ -49,7 +67,7 @@ pub fn draw(p: &mut Page, c: &Config, repair: bool, review: LimitReview) {
         p.row(
             "Review limits",
             "Automatic removal is off until you confirm the limits.",
-            80,
+            76,
             None,
         );
         p.button(Review, "Review limits", 134);
@@ -61,14 +79,14 @@ pub fn draw(p: &mut Page, c: &Config, repair: bool, review: LimitReview) {
                 c.limits.items,
                 c.limits.bytes.div_ceil(1 << 20)
             ),
-            72,
+            68,
             None,
         );
         p.button(Review, "Use file limits", 134);
         p.row(
             "Keep current limits",
             "Save the current limits to config.txt.",
-            72,
+            68,
             None,
         );
         p.button(KeepCurrent, "Keep current", 134);
@@ -208,7 +226,13 @@ fn keep_current_limits_survives_restart_and_explicit_lowering_works() -> Result<
     assert_eq!(review, LimitReview::Active(initial.limits));
     assert!(shared.limits_notice.swap(false, Ordering::AcqRel));
     let mut page = Page::new(4);
-    draw(&mut page, &requested, false, review);
+    draw(
+        &mut page,
+        &requested,
+        false,
+        review,
+        OcrAvailability::Available,
+    );
     for (action, label) in [
         (Limit(true), "5000"),
         (Limit(false), "4 GB"),
@@ -351,7 +375,13 @@ fn startup_requires_authority_for_file_changes() -> Result<()> {
     fs::write(&file, "bad\0")?;
     assert!(Config::needs_repair(&file));
     let mut page = Page::new(4);
-    draw(&mut page, &requested, true, LimitReview::None);
+    draw(
+        &mut page,
+        &requested,
+        true,
+        LimitReview::None,
+        OcrAvailability::Available,
+    );
     assert!(page.items.iter().any(|item| item.action == Repair));
     Ok(())
 }
@@ -484,4 +514,51 @@ fn policy_matrix_checks_saved_and_restarted_limits() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn settings_history_search_row_shows_toggle_or_one_line_unavailable_reason() {
+    let c = Config::default();
+    assert!(c.history_search);
+
+    // Available -> switch present with exact required description and ON by default.
+    let mut page = Page::new(4);
+    draw(
+        &mut page,
+        &c,
+        false,
+        LimitReview::None,
+        OcrAvailability::Available,
+    );
+    assert!(page.items.iter().any(|i| i.action == SearchText));
+    assert!(page.has_row(
+        "Find captures by their text",
+        "The text is read on this computer and stays on this computer.",
+    ));
+
+    // NoLanguage / Unavailable:
+    // - when setting is ON, switch stays visible so the user can turn OFF and delete saved text.
+    // - when setting is OFF, switch is hidden and row shows one-line reason.
+    let mut c_off = c.clone();
+    c_off.history_search = false;
+    for avail in [OcrAvailability::NoLanguage, OcrAvailability::Unavailable] {
+        let reason = avail.unavailable_reason().unwrap();
+        assert!(!reason.contains('\n'));
+
+        let mut p_on = Page::new(4);
+        draw(&mut p_on, &c, false, LimitReview::None, avail);
+        assert!(
+            p_on.items.iter().any(|i| i.action == SearchText),
+            "switch must stay visible while ON when {avail:?} so user can delete saved text"
+        );
+        assert!(p_on.has_row("Find captures by their text", reason));
+
+        let mut p_off = Page::new(4);
+        draw(&mut p_off, &c_off, false, LimitReview::None, avail);
+        assert!(
+            !p_off.items.iter().any(|i| i.action == SearchText),
+            "switch must be hidden once OFF when {avail:?}"
+        );
+        assert!(p_off.has_row("Find captures by their text", reason));
+    }
 }

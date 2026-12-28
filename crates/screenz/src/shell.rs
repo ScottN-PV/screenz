@@ -468,28 +468,41 @@ fn uninstall_data_removes_agent_store_on_yes_and_preserves_on_no() -> Result<()>
     let local_dir = tmp.0.join("local").join("Screenz");
     let roaming_dir = tmp.0.join("roaming").join("Screenz");
     let agent_dir = local_dir.join("agent");
+    let history_dir = local_dir.join("history");
     fs::create_dir_all(&agent_dir)?;
+    fs::create_dir_all(&history_dir)?;
     fs::create_dir_all(&roaming_dir)?;
     let png = agent_dir.join("agent-134116992000000000-100x80.png");
     let sidecar = agent_dir.join("agent-134116992000000000-100x80.json");
     let part = agent_dir.join("agent-134116992000000000-100x80.png.1.0.part");
+    let ocr_ver = history_dir.join(crate::history::files::OCR_VERSION_FILE);
+    let ocr_ver_part = history_dir.join(format!(
+        "{}.1.0.part",
+        crate::history::files::OCR_VERSION_FILE
+    ));
     let cfg = roaming_dir.join("config.txt");
     fs::write(&png, b"png")?;
     fs::write(&sidecar, b"{}")?;
     fs::write(&part, b"part")?;
+    fs::write(&ocr_ver, b"0.16.0")?;
+    fs::write(&ocr_ver_part, b"0.16.0")?;
     fs::write(&cfg, b"history=on\n")?;
 
-    // No ("keep data") must preserve agent\ and all its files.
+    // No ("keep data") must preserve agent\, history\ and all their files.
     uninstall_data_in(&local_dir, &roaming_dir, false)?;
     assert!(agent_dir.exists());
     assert!(png.exists() && sidecar.exists() && part.exists() && cfg.exists());
+    assert!(ocr_ver.exists() && ocr_ver_part.exists());
 
-    // Yes ("delete all") must remove .png, .json, .part inside agent\ and delete agent\.
+    // Yes ("delete all") must remove .png, .json, .part inside agent\, ocr-version.v1 in history\, and delete dirs.
     uninstall_data_in(&local_dir, &roaming_dir, true)?;
     assert!(!png.exists());
     assert!(!sidecar.exists());
     assert!(!part.exists());
+    assert!(!ocr_ver.exists());
+    assert!(!ocr_ver_part.exists());
     assert!(!agent_dir.exists());
+    assert!(!history_dir.exists());
     assert!(!local_dir.exists());
     assert!(!cfg.exists());
     assert!(!roaming_dir.exists());
@@ -603,5 +616,49 @@ fn uninstall_data_continues_past_locked_history_png() -> Result<()> {
         "share-state.json part file must still be removed"
     );
     drop(lock);
+    Ok(())
+}
+
+#[test]
+fn uninstall_data_deletes_ocr_sidecars_and_parts_only_when_delete_all_is_true() -> Result<()> {
+    let tmp = crate::history::files::Temp::new();
+    let local_dir = tmp.0.join("local").join("Screenz");
+    let roaming_dir = tmp.0.join("roaming").join("Screenz");
+    let history_dir = local_dir.join("history");
+    fs::create_dir_all(&history_dir)?;
+    fs::create_dir_all(&roaming_dir)?;
+
+    let png = history_dir.join("screenz-000000000000000005-100x80.png");
+    let ocr = history_dir.join("screenz-000000000000000005-100x80.png.ocr");
+    let ocr_busy = history_dir.join("screenz-000000000000000005-100x80.png.ocr.busy");
+    let ocr_part = history_dir.join("screenz-000000000000000005-100x80.png.ocr.1234.0.part");
+    let orphan_ocr = history_dir.join("screenz-000000000000000006-100x80.png.ocr");
+    let orphan_busy = history_dir.join("screenz-000000000000000006-100x80.png.ocr.busy");
+    fs::write(&png, b"png")?;
+    fs::write(&ocr, b"ocr")?;
+    fs::write(&ocr_busy, b"busy")?;
+    fs::write(&ocr_part, b"part")?;
+    fs::write(&orphan_ocr, b"orphan")?;
+    fs::write(&orphan_busy, b"orphan-busy")?;
+
+    // delete_all = false keeps everything intact.
+    uninstall_data_in(&local_dir, &roaming_dir, false)?;
+    assert!(
+        png.exists()
+            && ocr.exists()
+            && ocr_busy.exists()
+            && ocr_part.exists()
+            && orphan_ocr.exists()
+            && orphan_busy.exists()
+    );
+
+    // delete_all = true removes png, ocr, ocr.busy, ocr part, orphan ocr, and orphan busy.
+    uninstall_data_in(&local_dir, &roaming_dir, true)?;
+    assert!(!png.exists(), "capture png must be removed");
+    assert!(!ocr.exists(), "capture .ocr must be removed");
+    assert!(!ocr_busy.exists(), "capture .ocr.busy must be removed");
+    assert!(!ocr_part.exists(), ".ocr .part must be removed");
+    assert!(!orphan_ocr.exists(), "orphan .ocr must be removed");
+    assert!(!orphan_busy.exists(), "orphan .ocr.busy must be removed");
     Ok(())
 }

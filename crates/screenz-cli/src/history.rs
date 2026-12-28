@@ -912,4 +912,35 @@ mod tests {
             let _ = fs::remove_file(&sym_file);
         }
     }
+
+    #[test]
+    fn cli_and_mcp_ignore_ocr_and_busy_marker_files() {
+        let tmp = TempDir::new();
+        let png = tmp.0.join("screenz-134116992000000001-100x80.png");
+        let ocr = tmp.0.join("screenz-134116992000000001-100x80.png.ocr");
+        let busy = tmp.0.join("screenz-134116992000000001-100x80.png.ocr.busy");
+        let ocr_part = tmp
+            .0
+            .join("screenz-134116992000000001-100x80.png.ocr.1234.0.part");
+        let ocr_ver = tmp.0.join("ocr-version.v1");
+        let ocr_ver_part = tmp.0.join("ocr-version.v1.1234.0.part");
+        fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(&ocr, b"SZO\x01secret-capture-text").unwrap();
+        fs::write(&busy, b"1").unwrap();
+        fs::write(&ocr_part, b"SZO\x01part").unwrap();
+        fs::write(&ocr_ver, b"0.16.0").unwrap();
+        fs::write(&ocr_ver_part, b"0.16.0").unwrap();
+
+        assert!(HistoryKey::parse("screenz-134116992000000001-100x80.png.ocr").is_none());
+        assert!(HistoryKey::parse("screenz-134116992000000001-100x80.png.ocr.busy").is_none());
+        assert!(
+            HistoryKey::parse("screenz-134116992000000001-100x80.png.ocr.1234.0.part").is_none()
+        );
+        assert!(HistoryKey::parse("ocr-version.v1").is_none());
+        assert!(HistoryKey::parse("ocr-version.v1.1234.0.part").is_none());
+
+        let items = scan_history(&tmp.0).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].path, png);
+    }
 }

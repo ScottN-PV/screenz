@@ -9,8 +9,9 @@ pub(crate) mod picker;
 mod samples;
 mod saves;
 pub(crate) mod scrollbar;
+pub(crate) mod search;
 mod window;
-pub use window::{CHANGED, DONE, PICK_DONE};
+pub use window::{CHANGED, DONE, OCR_UPDATED, PICK_DONE};
 
 use crate::{
     Result,
@@ -44,6 +45,7 @@ fn claim(shared: &Shared) -> bool {
 
 fn closed(shared: &Shared) -> bool {
     *shared.pinned.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    shared.ocr.set_editor_active(false);
     {
         let deferred = shared.deferred.lock().unwrap();
         let show = shared.show.lock().unwrap();
@@ -695,6 +697,678 @@ mod tests {
             ox0 + 88
         );
     }
+
+    #[test]
+    fn history_search_ctrl_f_filter_esc_match_rects_status_and_unavailable() {
+        use screenz_core::ocr::{OcrDocument, OcrWord, encode};
+
+        let _status = crate::update::set_status_for_test(Default::default());
+        let (_dir, mut s) = make_session(640, 480, 3, 96);
+        let keys: Vec<Key> = s.view.grid.items.iter().map(|i| i.key).collect();
+        let codec = crate::history::codec::Codec::new().unwrap();
+        let img = Bgra8Image::new_zeroed(640, 480).unwrap();
+        for &k in &keys {
+            let _ = s.folder.save(k, &img, &codec, u64::MAX).unwrap();
+        }
+        // Attach synthetic OCR documents to keys[0] and keys[1]; leave keys[2] empty.
+        let doc0 = OcrDocument {
+            width: 640,
+            height: 480,
+            partial: false,
+            failed: false,
+            text: "Monthly Invoice Total".into(),
+            words: vec![
+                OcrWord {
+                    text_off: 0,
+                    text_len: 7,
+                    x: 20,
+                    y: 20,
+                    w: 90,
+                    h: 22,
+                },
+                OcrWord {
+                    text_off: 8,
+                    text_len: 7,
+                    x: 120,
+                    y: 20,
+                    w: 80,
+                    h: 22,
+                },
+                OcrWord {
+                    text_off: 16,
+                    text_len: 5,
+                    x: 210,
+                    y: 20,
+                    w: 60,
+                    h: 22,
+                },
+            ],
+        };
+        let doc1 = OcrDocument {
+            width: 640,
+            height: 480,
+            partial: false,
+            failed: false,
+            text: "Invoice Archive Summary".into(),
+            words: vec![OcrWord {
+                text_off: 0,
+                text_len: 7,
+                x: 30,
+                y: 40,
+                w: 80,
+                h: 22,
+            }],
+        };
+        s.folder
+            .write_ocr(keys[0], &encode(keys[0].ticks, &doc0).unwrap())
+            .unwrap();
+        s.folder
+            .write_ocr(keys[1], &encode(keys[1].ticks, &doc1).unwrap())
+            .unwrap();
+
+        s.shared.ocr.set_enabled(true);
+        s.shared
+            .ocr
+            .set_availability(crate::history::ocr::OcrAvailability::Available);
+        s.shared.ocr.set_progress(12, 340);
+        s.view.search.all_keys = keys.clone();
+        assert!(s.sync_ocr());
+        assert!(s.view.grid.search_bar);
+        assert_eq!(s.view.search.reading, Some((12, 340)));
+        assert!(s.view.search.load_key_text(&s.folder, keys[0], None));
+        assert!(s.view.search.load_key_text(&s.folder, keys[1], None));
+
+        // Ctrl+F focuses search bar.
+        assert!(s.key_with_shift(VK_F, true, false).unwrap());
+        assert!(s.view.search.focused);
+
+        // Typing "invoi tot" (case-insensitive substring, multi-word) filters to keys[0] only.
+        for ch in "invoi tot".chars() {
+            let msg = MSG {
+                message: WM_CHAR,
+                wParam: WPARAM(ch as usize),
+                ..Default::default()
+            };
+            assert!(s.route_with_mods(&msg, false, false).unwrap());
+        }
+        assert_eq!(s.view.grid.items.len(), 1);
+        assert_eq!(s.view.grid.key(), Some(keys[0]));
+
+        // Paste replaces selected-all text cleanly.
+        assert!(s.view.search.select_all());
+        assert!(s.view.search.paste("INVOI"));
+        s.apply_search_filter();
+        assert_eq!(s.view.grid.items.len(), 2);
+
+        // Picture view exposes stored word rects for matched query words.
+        s.view.search.ensure_doc_loaded(&s.folder, keys[0]);
+        let rects = s.view.search.match_rects(keys[0], None);
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0], Area::new(120, 20, 80, 22));
+
+        // First Esc empties query and restores all 3 captures without closing.
+        assert!(s.key_with_shift(VK_ESCAPE, false, false).unwrap());
+        assert!(s.view.search.query.is_empty());
+        assert_eq!(s.view.grid.items.len(), 3);
+
+        // Second Esc posts WM_CLOSE (drain from thread queue so it does not leak to other tests).
+        assert!(s.key_with_shift(VK_ESCAPE, false, false).unwrap());
+        let mut posted = MSG::default();
+        assert!(unsafe {
+            PeekMessageW(&mut posted, None, WM_CLOSE, WM_CLOSE, PM_REMOVE).as_bool()
+        });
+        assert_eq!(posted.message, WM_CLOSE);
+
+        // If OCR becomes unavailable (e.g., NoLanguage), sync_ocr hides the search bar cleanly.
+        s.shared
+            .ocr
+            .set_availability(crate::history::ocr::OcrAvailability::NoLanguage);
+        assert!(s.sync_ocr());
+        assert!(!s.view.grid.search_bar);
+        assert!(!s.view.search.enabled);
+    }
+
+    #[test]
+    fn edits_hide_blurred_text_cropped_words_and_restore_on_reset() {
+        use screenz_core::ocr::{OcrDocument, OcrWord, encode};
+
+        let _status = crate::update::set_status_for_test(Default::default());
+        let (_dir, mut s) = make_session(640, 480, 1, 96);
+        let key = s.view.grid.items[0].key;
+        let codec = crate::history::codec::Codec::new().unwrap();
+        let img = Bgra8Image::new_zeroed(640, 480).unwrap();
+        s.folder.save(key, &img, &codec, u64::MAX).unwrap();
+
+        // Three distinct words at non-overlapping positions.
+        let ocr_doc = OcrDocument {
+            width: 640,
+            height: 480,
+            partial: false,
+            failed: false,
+            text: "SecretToken PublicNote EdgeWord".into(),
+            words: vec![
+                OcrWord {
+                    x: 20,
+                    y: 20,
+                    w: 100,
+                    h: 24,
+                    text_off: 0,
+                    text_len: 11,
+                },
+                OcrWord {
+                    x: 160,
+                    y: 20,
+                    w: 100,
+                    h: 24,
+                    text_off: 12,
+                    text_len: 10,
+                },
+                OcrWord {
+                    x: 500,
+                    y: 20,
+                    w: 90,
+                    h: 24,
+                    text_off: 23,
+                    text_len: 8,
+                },
+            ],
+        };
+        s.folder
+            .write_ocr(key, &encode(key.ticks, &ocr_doc).unwrap())
+            .unwrap();
+        s.shared.ocr.set_enabled(true);
+        s.shared
+            .ocr
+            .set_availability(crate::history::ocr::OcrAvailability::Available);
+        s.view.search.all_keys = vec![key];
+        assert!(s.sync_ocr());
+        assert!(s.view.search.load_key_text(&s.folder, key, None));
+        s.view.search.ensure_doc_loaded(&s.folder, key);
+
+        // 1. Blur AFTER read hides "SecretToken" from search AND match_rects immediately on persist.
+        let style = editor::Style::default_for(key);
+        let blur = editor::Mark::new(Tool::Blur, (15, 15), (125, 50), style);
+        s.view
+            .editor
+            .as_mut()
+            .unwrap()
+            .changes
+            .apply(editor::Doc(vec![blur.clone()]));
+        s.persist().unwrap();
+
+        s.view.search.set_query("secrettoken".into());
+        assert!(
+            s.view.search.filtered_keys().is_empty(),
+            "blurred word must not match"
+        );
+        let edits = &s.view.editor.as_ref().unwrap().changes.doc;
+        assert!(
+            s.view.search.match_rects(key, Some(edits)).is_empty(),
+            "highlight box must never be drawn over a blur"
+        );
+
+        s.view.search.set_query("publicnote".into());
+        assert_eq!(s.view.search.filtered_keys(), vec![key]);
+        assert_eq!(s.view.search.match_rects(key, Some(edits)).len(), 1);
+
+        // 2. Opaque Tool::Text box hides underlying covered word "PublicNote".
+        let mut text_mark = editor::Mark::new(Tool::Text, (155, 15), (270, 50), style);
+        text_mark.text = "Note".into();
+        s.view
+            .editor
+            .as_mut()
+            .unwrap()
+            .changes
+            .apply(editor::Doc(vec![blur.clone(), text_mark]));
+        s.persist().unwrap();
+        let edits = &s.view.editor.as_ref().unwrap().changes.doc;
+        s.view.search.set_query("publicnote".into());
+        assert!(s.view.search.filtered_keys().is_empty());
+        assert!(s.view.search.match_rects(key, Some(edits)).is_empty());
+
+        // 3. Crop hides "EdgeWord" (outside or partially outside crop) while keeping inside word.
+        let crop = editor::Mark::new(Tool::Crop, (0, 0), (540, 200), style);
+        s.view
+            .editor
+            .as_mut()
+            .unwrap()
+            .changes
+            .apply(editor::Doc(vec![crop]));
+        s.persist().unwrap();
+        let edits = &s.view.editor.as_ref().unwrap().changes.doc;
+        // EdgeWord spans x=500..590 -> NOT fully inside crop (0..541) -> must be hidden.
+        s.view.search.set_query("edgeword".into());
+        assert!(s.view.search.filtered_keys().is_empty());
+        assert!(s.view.search.match_rects(key, Some(edits)).is_empty());
+        // PublicNote spans x=160..260 -> fully inside crop -> matched and highlighted.
+        s.view.search.set_query("publicnote".into());
+        assert_eq!(s.view.search.filtered_keys(), vec![key]);
+        assert_eq!(s.view.search.match_rects(key, Some(edits)).len(), 1);
+
+        // 4. Remove all edits (Reset) brings hidden words back immediately without reopening.
+        s.action(Action::Reset).unwrap();
+        s.persist().unwrap();
+        let edits = &s.view.editor.as_ref().unwrap().changes.doc;
+        assert!(edits.0.is_empty());
+        for q in ["secrettoken", "publicnote", "edgeword"] {
+            s.view.search.set_query(q.into());
+            assert_eq!(
+                s.view.search.filtered_keys(),
+                vec![key],
+                "reset must restore {q}"
+            );
+            assert_eq!(s.view.search.match_rects(key, Some(edits)).len(), 1);
+        }
+
+        // 5. Blur BEFORE read: save `.marks` to disk first, then run load_capture_entry -> hidden.
+        editor::save(&s.folder, key, &editor::Doc(vec![blur]), None).unwrap();
+        let entry = search::load_capture_entry(&s.folder, key, None).unwrap();
+        assert!(
+            !entry.text.contains("secrettoken"),
+            "blur saved before OCR load must exclude hidden word: {:?}",
+            entry.text
+        );
+        assert!(entry.text.contains("publicnote"));
+    }
+
+    #[test]
+    fn click_on_empty_space_clears_search_focus_and_requests_repaint() {
+        let _status = crate::update::set_status_for_test(Default::default());
+        let (_dir, mut s) = make_session(640, 480, 1, 96);
+        s.shared.ocr.set_enabled(true);
+        s.shared
+            .ocr
+            .set_availability(crate::history::ocr::OcrAvailability::Available);
+        s.view.search.all_keys = s.view.grid.items.iter().map(|i| i.key).collect();
+        assert!(s.sync_ocr());
+        assert!(s.key_with_shift(VK_F, true, false).unwrap());
+        assert!(s.view.search.focused);
+
+        // Click on empty background area (bottom-right of viewport where there is no card).
+        let empty_pt = (
+            s.view.grid.viewport.right() - 40,
+            s.view.grid.viewport.bottom() - 40,
+        );
+        assert!(s.view.grid.hit(empty_pt).is_none());
+        let repainted = s
+            .route_with_mods(
+                &mouse_msg(WM_LBUTTONDOWN, empty_pt.0, empty_pt.1),
+                false,
+                false,
+            )
+            .unwrap();
+        assert!(
+            !s.view.search.focused,
+            "empty click must clear search focus"
+        );
+        assert!(
+            repainted,
+            "clearing search focus on empty click must return true so UI repaints"
+        );
+    }
+
+    #[test]
+    fn active_filter_does_not_block_open_pending_editor() {
+        let _status = crate::update::set_status_for_test(Default::default());
+        let (_dir, mut s) = make_session(640, 480, 2, 96);
+        let keys: Vec<Key> = s.view.grid.items.iter().map(|i| i.key).collect();
+        let codec = crate::history::codec::Codec::new().unwrap();
+        let img = Bgra8Image::new_zeroed(640, 480).unwrap();
+        for &k in &keys {
+            s.folder.save(k, &img, &codec, u64::MAX).unwrap();
+        }
+        s.shared.ocr.set_enabled(true);
+        s.shared
+            .ocr
+            .set_availability(crate::history::ocr::OcrAvailability::Available);
+        s.view.search.all_keys = keys.clone();
+        assert!(s.sync_ocr());
+
+        // Set a query that matches nothing so grid is empty.
+        s.view.search.set_query("nomatchanywhere".into());
+        s.apply_search_filter();
+        assert!(s.view.grid.items.is_empty());
+
+        // Pending "open editor after capture" must clear filter and open keys[0].
+        *s.shared.show.lock().unwrap() = Some(keys[0]);
+        s.refresh().unwrap();
+        assert!(s.view.search.query.is_empty());
+        assert!(s.view.canvas.is_some());
+        assert_eq!(s.view.grid.key(), Some(keys[0]));
+    }
+
+    #[test]
+    fn search_off_to_on_with_open_window_restarts_index_loader() {
+        use screenz_core::ocr::{OcrDocument, OcrWord, encode};
+
+        let _status = crate::update::set_status_for_test(Default::default());
+        let (_dir, mut s) = make_session(640, 480, 1, 96);
+        let key = s.view.grid.items[0].key;
+        let codec = crate::history::codec::Codec::new().unwrap();
+        let img = Bgra8Image::new_zeroed(640, 480).unwrap();
+        s.folder.save(key, &img, &codec, u64::MAX).unwrap();
+        let doc = OcrDocument {
+            width: 640,
+            height: 480,
+            partial: false,
+            failed: false,
+            text: "ReloadedToken".into(),
+            words: vec![OcrWord {
+                x: 10,
+                y: 10,
+                w: 80,
+                h: 20,
+                text_off: 0,
+                text_len: 13,
+            }],
+        };
+        s.folder
+            .write_ocr(key, &encode(key.ticks, &doc).unwrap())
+            .unwrap();
+        s.view.search.all_keys = vec![key];
+
+        // Start with search OFF.
+        assert!(!s.view.search.enabled);
+        assert!(s.actions.index_loader.is_none());
+
+        // Toggle search ON while window is open -> sync_ocr spawns IndexLoader and loads sidecar.
+        s.shared.ocr.set_enabled(true);
+        s.shared
+            .ocr
+            .set_availability(crate::history::ocr::OcrAvailability::Available);
+        assert!(s.sync_ocr());
+        assert!(s.actions.index_loader.is_some());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !s.view.search.texts.contains_key(&key) {
+            let _ = s.sync_ocr();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            s.view.search.texts.get(&key).map(String::as_str),
+            Some("reloadedtoken")
+        );
+    }
+
+    #[test]
+    fn status_labels_match_rects_cache_and_repeated_delete() {
+        use screenz_core::ocr::{OcrDocument, OcrWord, encode, encode_failed};
+
+        let _status = crate::update::set_status_for_test(Default::default());
+        let (_dir, mut s) = make_session(640, 480, 2, 96);
+        let keys: Vec<Key> = s.view.grid.items.iter().map(|i| i.key).collect();
+        let codec = crate::history::codec::Codec::new().unwrap();
+        let img = Bgra8Image::new_zeroed(640, 480).unwrap();
+        for &k in &keys {
+            s.folder.save(k, &img, &codec, u64::MAX).unwrap();
+        }
+        let partial_doc = OcrDocument {
+            width: 640,
+            height: 480,
+            partial: true,
+            failed: false,
+            text: "PartialWord".into(),
+            words: vec![OcrWord {
+                x: 10,
+                y: 10,
+                w: 90,
+                h: 20,
+                text_off: 0,
+                text_len: 11,
+            }],
+        };
+        s.folder
+            .write_ocr(keys[0], &encode(keys[0].ticks, &partial_doc).unwrap())
+            .unwrap();
+        s.folder
+            .write_ocr(
+                keys[1],
+                &encode_failed(keys[1].ticks, keys[1].width, keys[1].height).unwrap(),
+            )
+            .unwrap();
+
+        s.shared.ocr.set_enabled(true);
+        s.shared
+            .ocr
+            .set_availability(crate::history::ocr::OcrAvailability::Available);
+        s.view.search.all_keys = keys.clone();
+        assert!(s.sync_ocr());
+
+        // Partial and failed picture status labels show even with an empty query.
+        s.view.search.ensure_doc_loaded(&s.folder, keys[0]);
+        assert_eq!(
+            s.view.search.picture_status_label(keys[0]),
+            Some("Text read in part")
+        );
+        s.view.search.ensure_doc_loaded(&s.folder, keys[1]);
+        assert_eq!(
+            s.view.search.picture_status_label(keys[1]),
+            Some("Text not read")
+        );
+
+        // Highlight rectangle cache returns consistent results and invalidates on query/edit change.
+        s.view.search.ensure_doc_loaded(&s.folder, keys[0]);
+        s.view.search.set_query("partial".into());
+        assert_eq!(s.view.search.match_rects(keys[0], None).len(), 1);
+        assert_eq!(s.view.search.match_rects(keys[0], None).len(), 1);
+        s.view.search.set_query("other".into());
+        assert!(s.view.search.match_rects(keys[0], None).is_empty());
+
+        // Repeated VK_DELETE works while search field is focused.
+        s.view.search.focused = true;
+        s.view.search.set_query("abcd".into());
+        s.view.search.move_home();
+        let rep_del = MSG {
+            message: WM_KEYDOWN,
+            wParam: WPARAM(VK_DELETE.0 as usize),
+            lParam: LPARAM(1 << 30), // previous key state = 1 (key repeat)
+            ..Default::default()
+        };
+        assert!(s.route_with_mods(&rep_del, false, false).unwrap());
+        assert_eq!(s.view.search.query, "bcd");
+        assert!(s.route_with_mods(&rep_del, false, false).unwrap());
+        assert_eq!(s.view.search.query, "cd");
+    }
+
+    #[test]
+    fn open_picture_stays_selected_across_refresh_and_ocr_sync() {
+        let _status = crate::update::set_status_for_test(Default::default());
+        let (_dir, mut s) = make_session(640, 480, 2, 96);
+        let codec = crate::history::codec::Codec::new().unwrap();
+        let img = Bgra8Image::new_zeroed(640, 480).unwrap();
+        let keys: Vec<Key> = s.view.grid.items.iter().map(|i| i.key).collect();
+        for &k in &keys {
+            s.folder.save(k, &img, &codec, u64::MAX).unwrap();
+        }
+        let k0 = keys[0];
+        let k1 = keys[1];
+
+        s.shared.ocr.set_enabled(true);
+        s.shared
+            .ocr
+            .set_availability(crate::history::ocr::OcrAvailability::Available);
+        s.view.search.enabled = true;
+        s.view.search.all_keys = vec![k0, k1];
+        s.view.search.texts.insert(k0, "alphaword".into());
+        s.view.search.texts.insert(k1, "alphaword".into());
+        s.view.search.set_query("alpha".into());
+        s.apply_search_filter();
+        assert_eq!(s.view.grid.key(), Some(k0));
+
+        // Open k0 in picture view.
+        s.view.canvas = Some(Canvas::default());
+
+        // Now k0 no longer matches the active query (e.g. after a blur edit or OCR update).
+        s.view.search.texts.insert(k0, String::new());
+        s.apply_search_filter();
+        assert_eq!(
+            s.view.grid.key(),
+            Some(k0),
+            "open picture must stay selected across apply_search_filter"
+        );
+        s.refresh().unwrap();
+        assert_eq!(
+            s.view.grid.key(),
+            Some(k0),
+            "open picture must stay selected across refresh"
+        );
+
+        // Once the user exits picture view (Back), k0 is filtered out leaving k1.
+        s.action(Action::Back).unwrap();
+        assert!(s.view.canvas.is_none());
+        let remaining: Vec<Key> = s.view.grid.items.iter().map(|i| i.key).collect();
+        assert_eq!(remaining, vec![k1]);
+    }
+
+    #[test]
+    fn damaged_marks_and_unreadable_ocr_fail_closed() {
+        use screenz_core::ocr::{OcrDocument, OcrWord, encode};
+
+        let _status = crate::update::set_status_for_test(Default::default());
+        let (_dir, mut s) = make_session(640, 480, 1, 96);
+        let key = s.view.grid.items[0].key;
+        let codec = crate::history::codec::Codec::new().unwrap();
+        let img = Bgra8Image::new_zeroed(640, 480).unwrap();
+        s.folder.save(key, &img, &codec, u64::MAX).unwrap();
+
+        let doc = OcrDocument {
+            width: 640,
+            height: 480,
+            partial: false,
+            failed: false,
+            text: "SecretToken VisibleWord".into(),
+            words: vec![
+                OcrWord {
+                    x: 10,
+                    y: 10,
+                    w: 100,
+                    h: 20,
+                    text_off: 0,
+                    text_len: 11,
+                },
+                OcrWord {
+                    x: 130,
+                    y: 10,
+                    w: 100,
+                    h: 20,
+                    text_off: 12,
+                    text_len: 11,
+                },
+            ],
+        };
+        s.folder
+            .write_ocr(key, &encode(key.ticks, &doc).unwrap())
+            .unwrap();
+
+        // 1. Damaged `.marks` file on disk -> load_capture_entry MUST fail closed (empty text).
+        std::fs::write(s.folder.marks_path(key), b"corrupt-marks-bytes").unwrap();
+        let entry = search::load_capture_entry(&s.folder, key, None).unwrap();
+        assert!(
+            entry.text.is_empty(),
+            "damaged .marks file must fail closed with empty search text"
+        );
+
+        // 2. Unreadable/missing `.ocr` during rebuild_key_with_edits clears stale cached text.
+        std::fs::remove_file(s.folder.marks_path(key)).unwrap();
+        s.view.search.enabled = true;
+        s.view.search.all_keys = vec![key];
+        assert!(s.view.search.load_key_text(&s.folder, key, None));
+        assert!(
+            s.view
+                .search
+                .texts
+                .get(&key)
+                .is_some_and(|t| t.contains("secrettoken"))
+        );
+        std::fs::write(s.folder.ocr_path(key), b"not-a-valid-ocr-sidecar").unwrap();
+        s.view
+            .search
+            .rebuild_key_with_edits(&s.folder, key, &editor::Doc::default());
+        assert_eq!(
+            s.view.search.texts.get(&key).map(String::as_str),
+            Some(""),
+            "unreadable .ocr on rebuild must clear stale text to empty"
+        );
+
+        // 3. Unreadable `.ocr` on load_key_text also clears stale cached text.
+        s.view.search.texts.insert(key, "stale".into());
+        assert!(s.view.search.load_key_text(&s.folder, key, None));
+        assert_eq!(
+            s.view.search.texts.get(&key).map(String::as_str),
+            Some(""),
+            "unreadable .ocr on load_key_text must clear stale text to empty"
+        );
+
+        // 4. Damaged in-memory `view.docs` during `sync_ocr` fails closed even with valid `.ocr`.
+        s.folder
+            .write_ocr(key, &encode(key.ticks, &doc).unwrap())
+            .unwrap();
+        s.view.search.texts.insert(key, "stale".into());
+        s.view.docs.insert(
+            key,
+            editor::Loaded {
+                doc: editor::Doc::default(),
+                damaged: true,
+                ..Default::default()
+            },
+        );
+        s.view.search.set_query("secret".into());
+        s.shared.ocr.set_enabled(true);
+        s.shared
+            .ocr
+            .set_availability(crate::history::ocr::OcrAvailability::Available);
+        s.shared.ocr.notify_indexed(key);
+        assert!(s.sync_ocr());
+        assert_eq!(
+            s.view.search.texts.get(&key).map(String::as_str),
+            Some(""),
+            "damaged live edits must fail closed on sync_ocr"
+        );
+        assert!(s.view.search.filtered_keys().is_empty());
+    }
+
+    #[test]
+    fn deleted_failed_capture_decrements_and_clears_unread_status() {
+        let _status = crate::update::set_status_for_test(Default::default());
+        let (_dir, mut s) = make_session(640, 480, 2, 96);
+        let codec = crate::history::codec::Codec::new().unwrap();
+        let img = Bgra8Image::new_zeroed(640, 480).unwrap();
+        let keys: Vec<Key> = s.view.grid.items.iter().map(|i| i.key).collect();
+        for &k in &keys {
+            s.folder.save(k, &img, &codec, u64::MAX).unwrap();
+        }
+        let k0 = keys[0];
+        let k1 = keys[1];
+
+        s.shared.ocr.set_enabled(true);
+        s.shared
+            .ocr
+            .set_availability(crate::history::ocr::OcrAvailability::Available);
+        s.view.search.enabled = true;
+        s.view.search.all_keys = vec![k0, k1];
+        s.shared.ocr.record_failed_key(k0);
+        s.shared.ocr.record_failed_key(k1);
+        assert!(s.sync_ocr());
+        assert_eq!(s.view.search.unread_errors, 2);
+        assert_eq!(
+            s.view.search.status_text().as_deref(),
+            Some("Text not read for 2 captures")
+        );
+
+        // Delete k0 on disk (user or retention delete) -> refresh decrements count to 1.
+        std::fs::remove_file(s.folder.path(k0, false)).unwrap();
+        s.refresh().unwrap();
+        assert_eq!(s.view.search.unread_errors, 1);
+        assert_eq!(
+            s.view.search.status_text().as_deref(),
+            Some("Text not read for 1 capture")
+        );
+
+        // Delete k1 on disk -> refresh clears status line at 0.
+        std::fs::remove_file(s.folder.path(k1, false)).unwrap();
+        s.refresh().unwrap();
+        assert_eq!(s.view.search.unread_errors, 0);
+        assert_eq!(s.view.search.status_text(), None);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -707,6 +1381,7 @@ pub(super) enum CursorKind {
 struct View {
     saves: saves::Saves,
     grid: Grid,
+    search: search::SearchState,
     canvas: Option<Canvas>,
     scroll_hover: Option<scrollbar::Axis>,
     scroll_drag: Option<scrollbar::ScrollDrag>,
@@ -727,7 +1402,7 @@ struct View {
 
 impl View {
     fn canvas_area(&self) -> Area {
-        let mut r = self.grid.viewport.inset(self.grid.dp(16));
+        let mut r = self.grid.canvas_viewport().inset(self.grid.dp(16));
         let extra = if self.grid.second_row() {
             self.grid.dp(52)
         } else {
@@ -767,13 +1442,14 @@ impl View {
             let (ox, oy) = canvas.offset(area, w, h);
             // Place 100% view scrollbars in the 16 dp gutters outside canvas_area
             // so no picture edge pixels are covered and edge tool clicks stay unobstructed.
+            let cvp = self.grid.canvas_viewport();
             let v_gutter = Area::new(
                 area.right(),
                 area.y,
-                (self.grid.viewport.right() - area.right()).max(0),
+                (cvp.right() - area.right()).max(0),
                 area.h,
             );
-            let footer_y = self.grid.viewport.bottom() - self.grid.dp(52);
+            let footer_y = cvp.bottom() - self.grid.dp(52);
             let h_gutter = Area::new(
                 area.x,
                 area.bottom(),
@@ -903,6 +1579,7 @@ impl View {
     fn sync(&mut self, loader: &mut Loader, shared: &Shared) {
         let key = self.grid.key();
         self.bind();
+        shared.ocr.set_editor_active(self.canvas.is_some());
         *shared.pinned.lock().unwrap_or_else(|e| e.into_inner()) = key;
         if let Some(key) = key
             && self.canvas.is_some()
@@ -1096,6 +1773,7 @@ struct Actions {
     command: Option<Command>,
     response: Option<std::sync::mpsc::Receiver<&'static str>>,
     pick_rx: Option<std::sync::mpsc::Receiver<picker::PickOutcome>>,
+    index_loader: Option<search::IndexLoader>,
 }
 
 struct Session {
@@ -1130,6 +1808,7 @@ impl Session {
         }
         let doc = e.changes.doc.clone();
         v.queue_edit(key);
+        v.search.rebuild_key_with_edits(&self.folder, key, &doc);
         v.docs.insert(
             key,
             editor::Loaded {
@@ -1161,11 +1840,187 @@ impl Session {
         self.view.move_by(delta);
         self.release_capture_if_idle();
     }
+    fn apply_search_filter(&mut self) {
+        let pinned = self
+            .view
+            .canvas
+            .is_some()
+            .then(|| self.view.grid.key())
+            .flatten();
+        let filtered = self.view.search.filtered_keys_preserving(pinned);
+        self.view.grid.update(filtered);
+        if self
+            .view
+            .scroll_drag
+            .is_some_and(|d| self.view.scrollbar(d.axis).is_none())
+        {
+            self.end_scroll_drag(false);
+        }
+    }
+    fn sync_ocr(&mut self) -> bool {
+        let mut changed = false;
+        let active = self.shared.ocr.search_active();
+        let mut force_reload = false;
+        if self.view.search.enabled != active {
+            self.view.search.enabled = active;
+            self.view.grid.search_bar = active;
+            if !active {
+                self.view.search.focused = false;
+                self.view.search.clear();
+                self.view.search.texts.clear();
+                self.view.search.statuses.clear();
+                self.view.search.current_doc = None;
+                self.view.search.reading = None;
+                self.view.search.battery_saver_paused = false;
+                self.view.search.unread_errors = 0;
+                self.actions.index_loader = None;
+            } else {
+                // Search toggled OFF -> ON while window is open: restart IndexLoader without
+                // disturbing the OCR worker's live priority queue or reading progress.
+                force_reload = true;
+            }
+            self.view.grid.layout(
+                self.view.grid.viewport.w,
+                self.view.grid.viewport.bottom(),
+                self.view.grid.dpi.max(96),
+            );
+            self.apply_search_filter();
+            changed = true;
+        }
+        let (done, total) = self.shared.ocr.progress();
+        let next_reading = (active && total > 0 && done < total).then_some((done, total));
+        let next_bs = active && self.shared.ocr.battery_saver_paused();
+        let next_unread = if active {
+            self.shared.ocr.unread_errors_in(&self.view.search.all_keys)
+        } else {
+            0
+        };
+        if self.view.search.reading != next_reading
+            || self.view.search.battery_saver_paused != next_bs
+            || self.view.search.unread_errors != next_unread
+        {
+            self.view.search.reading = next_reading;
+            self.view.search.battery_saver_paused = next_bs;
+            self.view.search.unread_errors = next_unread;
+            changed = true;
+        }
+        let mut text_changed = false;
+        if let Some(loader) = &self.actions.index_loader {
+            while let Ok(batch) = loader.rx.try_recv() {
+                for (key, entry) in batch {
+                    if let Some(loaded) = self.view.docs.get(&key) {
+                        if loaded.damaged {
+                            // Fail closed when edits are damaged.
+                            self.view.search.insert_entry(
+                                key,
+                                search::IndexEntry {
+                                    text: String::new(),
+                                    status: entry.status,
+                                },
+                            );
+                        } else if !loaded.doc.0.is_empty() {
+                            self.view
+                                .search
+                                .rebuild_key_with_edits(&self.folder, key, &loaded.doc);
+                        } else {
+                            self.view.search.insert_entry(key, entry);
+                        }
+                    } else {
+                        self.view.search.insert_entry(key, entry);
+                    }
+                    text_changed = true;
+                }
+            }
+        }
+        let (reset, recent) = self.shared.ocr.take_updates();
+        if reset || force_reload {
+            self.view.search.texts.clear();
+            self.view.search.statuses.clear();
+            self.view.search.current_doc = None;
+            self.view.search.invalidate_rects();
+            self.actions.index_loader = None;
+            if active
+                && let Ok(loader) = search::IndexLoader::spawn(
+                    self.folder.path_root().to_path_buf(),
+                    self.view.search.all_keys.clone(),
+                    self.hwnd,
+                )
+            {
+                self.actions.index_loader = Some(loader);
+            }
+            text_changed = true;
+        } else if active {
+            for key in recent {
+                if self.view.docs.get(&key).is_some_and(|d| d.damaged) {
+                    // Fail closed when edits are damaged.
+                    let had = self
+                        .view
+                        .search
+                        .texts
+                        .insert(key, String::new())
+                        .is_some_and(|old| !old.is_empty());
+                    self.view.search.invalidate_rects();
+                    if had {
+                        text_changed = true;
+                    }
+                    continue;
+                }
+                let live_edits = self.view.docs.get(&key).map(|d| &d.doc);
+                if self
+                    .view
+                    .search
+                    .load_key_text(&self.folder, key, live_edits)
+                {
+                    text_changed = true;
+                }
+            }
+        }
+        if text_changed && (self.view.search.has_query() || self.view.canvas.is_some()) {
+            if self.view.search.has_query() {
+                self.apply_search_filter();
+            }
+            changed = true;
+        }
+        changed
+    }
     fn refresh(&mut self) -> Result<()> {
         self.shared.changed.store(false, Ordering::Release);
         self.view.shared_keys.clear();
         let prev_key = self.view.grid.key();
-        self.view.grid.update(self.folder.scan()?);
+        let scanned = self.folder.scan()?;
+        self.view.search.all_keys = scanned;
+        self.view.search.unread_errors = if self.view.search.enabled {
+            self.shared
+                .ocr
+                .retain_failed_keys(&self.view.search.all_keys)
+        } else {
+            0
+        };
+        self.view
+            .search
+            .texts
+            .retain(|k, _| self.view.search.all_keys.contains(k));
+        self.view
+            .search
+            .statuses
+            .retain(|k, _| self.view.search.all_keys.contains(k));
+        if self
+            .view
+            .search
+            .current_doc
+            .as_ref()
+            .is_some_and(|(k, _)| !self.view.search.all_keys.contains(k))
+        {
+            self.view.search.current_doc = None;
+        }
+        let pinned = self
+            .view
+            .canvas
+            .is_some()
+            .then(|| self.view.grid.key())
+            .flatten();
+        let shown = self.view.search.filtered_keys_preserving(pinned);
+        self.view.grid.update(shown);
         self.view.clear_focus();
         if self.view.grid.key() != prev_key {
             self.end_scroll_drag(true);
@@ -1184,23 +2039,33 @@ impl Session {
         {
             let v = &mut self.view;
             let mut pending = self.shared.show.lock().unwrap();
-            if let Some(key) = *pending
-                && let Some(i) = v.grid.items.iter().position(|item| item.key == key)
-            {
-                pending.take();
-                if v.editor
-                    .as_ref()
-                    .is_some_and(|e| e.draft.is_some() || e.dragging())
+            if let Some(key) = *pending {
+                // If an active search filter hides the newly arrived capture, clear the filter so
+                // "open editor after capture" is never blocked.
+                if !v.grid.items.iter().any(|item| item.key == key)
+                    && v.search.all_keys.contains(&key)
+                    && v.search.clear()
                 {
-                    v.notify("Capture ready. Finish the edit first");
-                } else {
-                    v.grid.select(i);
-                    v.canvas = Some(Canvas::default());
-                    v.reset_scroll_interaction();
-                    v.clear_focus();
-                    opened = true;
-                    if self.shared.session.lock().unwrap().contains_key(&key) {
-                        v.notify("History off. Save as to keep this capture.")
+                    let all = v.search.filtered_keys();
+                    v.grid.update(all);
+                }
+                if let Some(i) = v.grid.items.iter().position(|item| item.key == key) {
+                    pending.take();
+                    if v.editor
+                        .as_ref()
+                        .is_some_and(|e| e.draft.is_some() || e.dragging())
+                    {
+                        v.notify("Capture ready. Finish the edit first");
+                    } else {
+                        v.grid.select(i);
+                        v.canvas = Some(Canvas::default());
+                        v.search.focused = false;
+                        v.reset_scroll_interaction();
+                        v.clear_focus();
+                        opened = true;
+                        if self.shared.session.lock().unwrap().contains_key(&key) {
+                            v.notify("History off. Save as to keep this capture.")
+                        }
                     }
                 }
             }
@@ -1249,6 +2114,9 @@ impl Session {
                 self.view.canvas = None;
                 self.view.clear_focus();
                 self.end_scroll_drag(true);
+                if self.view.search.has_query() {
+                    self.apply_search_filter();
+                }
             }
             Prev => self.move_by(-1),
             Next => self.move_by(1),
@@ -1290,6 +2158,88 @@ impl Session {
     }
     fn key_with_shift(&mut self, vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> Result<bool> {
         let single = self.view.canvas.is_some();
+        if vk == VK_F && ctrl && self.view.search.enabled {
+            let typing_note = single && self.view.editor.as_ref().is_some_and(|e| e.typing);
+            if !typing_note {
+                if single {
+                    self.view.canvas = None;
+                    self.view.clear_focus();
+                    self.end_scroll_drag(true);
+                    if self.view.search.has_query() {
+                        self.apply_search_filter();
+                    }
+                }
+                self.view.search.focus_and_select_all();
+                return Ok(true);
+            }
+        }
+        if !single && self.view.search.enabled && self.view.search.focused {
+            match vk {
+                VK_ESCAPE => {
+                    if self.view.search.clear() {
+                        self.apply_search_filter();
+                        return Ok(true);
+                    }
+                    self.view.search.focused = false;
+                    unsafe {
+                        PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))?;
+                    }
+                    return Ok(true);
+                }
+                VK_BACK => {
+                    if self.view.search.backspace() {
+                        self.apply_search_filter();
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                VK_DELETE => {
+                    if self.view.search.delete_forward() {
+                        self.apply_search_filter();
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                VK_LEFT => return Ok(self.view.search.move_left()),
+                VK_RIGHT => return Ok(self.view.search.move_right()),
+                VK_HOME => return Ok(self.view.search.move_home()),
+                VK_END => return Ok(self.view.search.move_end()),
+                VK_A if ctrl => return Ok(self.view.search.select_all()),
+                VK_V if ctrl => {
+                    #[cfg(not(test))]
+                    if let Some(pasted) = read_clipboard_text_for_search(self.hwnd)
+                        && self.view.search.paste(&pasted)
+                    {
+                        self.apply_search_filter();
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                VK_RETURN => {
+                    self.view.search.focused = false;
+                    if self.view.grid.key().is_some() {
+                        self.view.canvas = Some(Canvas::default());
+                        self.view.clear_focus();
+                        self.end_scroll_drag(true);
+                    }
+                    return Ok(true);
+                }
+                VK_DOWN => {
+                    self.move_by(self.view.grid.cols as isize);
+                    return Ok(true);
+                }
+                VK_UP => {
+                    self.move_by(-(self.view.grid.cols as isize));
+                    return Ok(true);
+                }
+                VK_TAB => {
+                    self.view.search.focused = false;
+                    self.cycle_focus(!shift);
+                    return Ok(true);
+                }
+                _ => return Ok(false),
+            }
+        }
         if single && let Some(e) = &mut self.view.editor {
             if vk == VK_ESCAPE && e.color_panel.is_some() {
                 e.color_panel = None;
@@ -1341,13 +2291,22 @@ impl Session {
             grid.visible().count().max(1) as isize
         };
         match vk {
-            VK_ESCAPE if !single => unsafe {
-                PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))?
-            },
+            VK_ESCAPE if !single => {
+                if self.view.search.enabled && self.view.search.clear() {
+                    self.apply_search_filter();
+                } else {
+                    unsafe {
+                        PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))?;
+                    }
+                }
+            }
             VK_ESCAPE => {
                 self.view.canvas = None;
                 self.view.clear_focus();
                 self.end_scroll_drag(true);
+                if self.view.search.has_query() {
+                    self.apply_search_filter();
+                }
             }
             VK_RETURN if !single && grid.key().is_some() => {
                 self.view.canvas = Some(Canvas::default());
@@ -1409,8 +2368,24 @@ impl Session {
         // Every mouse press, wheel, window focus loss, command, or other handled key clears it;
         // modifier keys alone do not. Repeated Enter/Space are ignored so held keys cannot repeat.
         match msg.message {
+            WM_CHAR => {
+                if self.view.canvas.is_none()
+                    && self.view.search.enabled
+                    && self.view.search.focused
+                    && let Some(ch) = char::from_u32(msg.wParam.0 as u32)
+                    && self.view.search.insert_char(ch)
+                {
+                    self.apply_search_filter();
+                    return Ok(true);
+                }
+                Ok(false)
+            }
             WM_KILLFOCUS => {
                 let mut changed = self.view.clear_focus();
+                if self.view.search.focused {
+                    self.view.search.focused = false;
+                    changed = true;
+                }
                 if self.view.cancel_drag() {
                     changed = true;
                 }
@@ -1435,8 +2410,11 @@ impl Session {
                     return Ok(false);
                 }
                 let repeated = msg.lParam.0 & (1 << 30) != 0;
+                let search_typing = self.view.canvas.is_none()
+                    && self.view.search.enabled
+                    && self.view.search.focused;
                 if repeated
-                    && (matches!(vk, VK_DELETE | VK_RETURN | VK_SPACE)
+                    && ((matches!(vk, VK_RETURN | VK_SPACE) || (vk == VK_DELETE && !search_typing))
                         || (self.view.canvas.is_none() && vk == VK_ESCAPE))
                 {
                     return Ok(false);
@@ -1680,7 +2658,11 @@ impl Session {
                     } else {
                         v.scrollbar_at(point).map(|b| b.axis)
                     };
-                    let hover = if v.canvas.is_none() && scroll_hover.is_none() {
+                    let clear_hover = v.canvas.is_none()
+                        && v.grid.search_bar
+                        && !v.search.query.is_empty()
+                        && v.grid.search_clear_box().contains(point);
+                    let hover = if v.canvas.is_none() && scroll_hover.is_none() && !clear_hover {
                         v.grid.hit(point)
                     } else {
                         None
@@ -1690,12 +2672,14 @@ impl Session {
                         && hover == v.grid.hover
                         && button == v.button
                         && scroll_hover == v.scroll_hover
+                        && clear_hover == v.search.clear_hover
                     {
                         return Ok(false);
                     }
                     v.grid.hover = hover;
                     v.button = button;
                     v.scroll_hover = scroll_hover;
+                    v.search.clear_hover = clear_hover;
                     let mut track = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_LEAVE,
@@ -1720,6 +2704,7 @@ impl Session {
                 v.button = None;
                 v.pressed = None;
                 v.scroll_hover = None;
+                v.search.clear_hover = false;
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONUP => {
                 if msg.message == WM_RBUTTONUP
@@ -1729,6 +2714,22 @@ impl Session {
                     e.popup = false;
                     e.color_panel = None;
                     return Ok(true);
+                }
+                let mut lost_search_focus = false;
+                if msg.message == WM_LBUTTONDOWN && v.canvas.is_none() && v.grid.search_bar {
+                    if !v.search.query.is_empty() && v.grid.search_clear_box().contains(point) {
+                        v.search.clear();
+                        v.search.focused = true;
+                        self.apply_search_filter();
+                        return Ok(true);
+                    }
+                    if v.grid.search_box().contains(point) {
+                        v.search.focused = true;
+                        v.search.selected_all = false;
+                        v.search.cursor = v.search.query.len();
+                        return Ok(true);
+                    }
+                    lost_search_focus = std::mem::replace(&mut v.search.focused, false);
                 }
                 if msg.message == WM_LBUTTONDOWN
                     && let Some(action) = v.button_at(point)
@@ -1774,7 +2775,7 @@ impl Session {
                 let size = v.canvas_size();
                 if v.canvas.is_none() {
                     let Some(i) = v.grid.hit(point) else {
-                        return Ok(false);
+                        return Ok(lost_search_focus);
                     };
                     v.grid.selected = i;
                     if msg.message == WM_LBUTTONDBLCLK {
@@ -1915,6 +2916,42 @@ impl Session {
             return Ok(true);
         }
         Ok(false)
+    }
+}
+
+#[cfg(not(test))]
+fn read_clipboard_text_for_search(owner: HWND) -> Option<String> {
+    use windows::Win32::System::{
+        DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},
+        Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+    };
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(Some(owner)).is_err() {
+            return None;
+        }
+        let result = (|| {
+            let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let hglobal = HGLOBAL(handle.0);
+            let max_u16 = (GlobalSize(hglobal) / 2).min(256);
+            if max_u16 == 0 {
+                return None;
+            }
+            let ptr = GlobalLock(hglobal).cast::<u16>();
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < max_u16 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let s = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(hglobal);
+            Some(s)
+        })();
+        let _ = CloseClipboard();
+        result
     }
 }
 

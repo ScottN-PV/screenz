@@ -67,6 +67,12 @@ impl Key {
     pub fn share(self) -> String {
         format!("{}.share", self.name(false))
     }
+    pub fn ocr(self) -> String {
+        format!("{}.ocr", self.name(false))
+    }
+    pub fn ocr_busy(self) -> String {
+        format!("{}.ocr.busy", self.name(false))
+    }
     fn part(name: &str) -> Option<(Self, usize)> {
         if let Some(raw) = name.strip_suffix(".marks") {
             let (key, false) = Self::parse(raw)? else {
@@ -79,6 +85,18 @@ impl Key {
                 return None;
             };
             return Some((key, 3));
+        }
+        if let Some(raw) = name.strip_suffix(".ocr.busy") {
+            let (key, false) = Self::parse(raw)? else {
+                return None;
+            };
+            return Some((key, 5));
+        }
+        if let Some(raw) = name.strip_suffix(".ocr") {
+            let (key, false) = Self::parse(raw)? else {
+                return None;
+            };
+            return Some((key, 4));
         }
         Self::parse(name).map(|(key, thumb)| (key, usize::from(thumb)))
     }
@@ -115,6 +133,40 @@ fn regular(meta: &fs::Metadata) -> bool {
     meta.is_file() && plain(meta)
 }
 
+pub const OCR_VERSION_FILE: &str = "ocr-version.v1";
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_OCR_RENAME_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_RETAIN_INDEX_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_after_ocr_rename_hook(hook: impl FnOnce() + 'static) {
+    AFTER_OCR_RENAME_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn run_after_ocr_rename_hook() {
+    if let Some(hook) = AFTER_OCR_RENAME_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn set_after_retain_index_hook(hook: impl FnOnce() + 'static) {
+    AFTER_RETAIN_INDEX_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn run_after_retain_index_hook() {
+    if let Some(hook) = AFTER_RETAIN_INDEX_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
 fn store_part(name: &str) -> bool {
     let Some((prefix, seq)) = name.strip_suffix(".part").and_then(|s| s.rsplit_once('.')) else {
         return false;
@@ -125,7 +177,7 @@ fn store_part(name: &str) -> bool {
     pid.parse::<u32>()
         .is_ok_and(|n| n != 0 && n.to_string() == pid)
         && seq.parse::<u64>().is_ok_and(|n| n.to_string() == seq)
-        && (Key::part(base).is_some() || base == "confirmed-limits.v1")
+        && (Key::part(base).is_some() || base == "confirmed-limits.v1" || base == OCR_VERSION_FILE)
 }
 
 pub fn atomic_write(temp: &Path, dest: &Path, bytes: &[u8], replace: bool) -> Result<File> {
@@ -242,9 +294,9 @@ impl Folder {
         Ok(())
     }
 
-    fn index(&self) -> Result<BTreeMap<Key, [Option<u64>; 4]>> {
+    fn index(&self) -> Result<BTreeMap<Key, [Option<u64>; 6]>> {
         self.ensure_dir()?;
-        let mut files = BTreeMap::<Key, [Option<u64>; 4]>::new();
+        let mut files = BTreeMap::<Key, [Option<u64>; 6]>::new();
         for item in fs::read_dir(&self.path)? {
             let item = item?;
             if let Some((key, part)) = item.file_name().to_str().and_then(Key::part) {
@@ -293,6 +345,9 @@ impl Folder {
     pub fn path(&self, key: Key, thumb: bool) -> PathBuf {
         self.path.join(key.name(thumb))
     }
+    pub fn path_root(&self) -> &Path {
+        &self.path
+    }
     pub fn original_png(&self, key: Key) -> Result<std::sync::Arc<Vec<u8>>> {
         if let Some(entry) = self.session.lock().unwrap().get(&key) {
             return Ok(entry.png.clone());
@@ -319,6 +374,253 @@ impl Folder {
     }
     pub fn share_path(&self, key: Key) -> PathBuf {
         self.path.join(key.share())
+    }
+    pub fn ocr_path(&self, key: Key) -> PathBuf {
+        self.path.join(key.ocr())
+    }
+    pub fn ocr_busy_path(&self, key: Key) -> PathBuf {
+        self.path.join(key.ocr_busy())
+    }
+    pub fn ocr_version_path(&self) -> PathBuf {
+        self.path.join(OCR_VERSION_FILE)
+    }
+    pub fn read_ocr_version(&self) -> Result<Option<String>> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+            .open(self.ocr_version_path())
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let meta = file.metadata()?;
+        if !regular(&meta) || meta.len() > 64 {
+            return Err("invalid ocr version file".into());
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(65).read_to_end(&mut bytes)?;
+        if bytes.len() > 64 {
+            return Err("oversize ocr version file".into());
+        }
+        let text = String::from_utf8(bytes).map_err(|_| "invalid ocr version encoding")?;
+        Ok(Some(text.trim().to_string()))
+    }
+    pub fn write_ocr_version(&self, version: &str) -> Result<()> {
+        if version.is_empty() || version.len() > 64 {
+            return Err("invalid ocr version".into());
+        }
+        self.ensure_dir()?;
+        let dest = self.ocr_version_path();
+        if let Ok(meta) = fs::symlink_metadata(&dest)
+            && (!regular(&meta) || meta.permissions().readonly())
+        {
+            return Err("protected ocr version file".into());
+        }
+        drop(atomic_write(
+            &self.part(OCR_VERSION_FILE.into()),
+            &dest,
+            version.as_bytes(),
+            true,
+        )?);
+        Ok(())
+    }
+    pub fn remove_ocr_version(&self) -> Result<()> {
+        let file = OpenOptions::new()
+            .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(self.ocr_version_path());
+        match file {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Ok(f) => {
+                let meta = f.metadata()?;
+                if regular(&meta) && !meta.permissions().readonly() {
+                    Self::remove(&f)
+                } else {
+                    Err("protected ocr version file".into())
+                }
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+    pub fn read_ocr_busy_attempt(&self, key: Key) -> Option<u32> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+            .open(self.ocr_busy_path(key))
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !regular(&meta) || meta.len() > 16 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(17).read_to_end(&mut bytes).ok()?;
+        let s = std::str::from_utf8(&bytes).ok()?.trim();
+        s.parse::<u32>().ok().filter(|&n| n >= 1)
+    }
+    pub fn write_ocr_busy(&self, key: Key, attempt: u32) -> Result<()> {
+        if Key::parse(&key.name(false)) != Some((key, false))
+            || self.session.lock().unwrap().contains_key(&key)
+        {
+            return Ok(());
+        }
+        let attempt = attempt.max(1);
+        let original = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(self.path(key, false))?;
+        if !regular(&original.metadata()?) {
+            return Err("invalid original".into());
+        }
+        let dest = self.ocr_busy_path(key);
+        if let Ok(meta) = fs::symlink_metadata(&dest)
+            && (!regular(&meta) || meta.permissions().readonly())
+        {
+            return Err("protected ocr marker".into());
+        }
+        let payload = attempt.to_string();
+        drop(atomic_write(
+            &self.part(key.ocr_busy()),
+            &dest,
+            payload.as_bytes(),
+            true,
+        )?);
+        drop(original);
+        if matches!(
+            fs::symlink_metadata(self.path(key, false)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound
+        ) {
+            self.remove_ocr_busy(key);
+        }
+        Ok(())
+    }
+    pub fn remove_ocr_busy(&self, key: Key) {
+        if let Ok(file) = self.delete_ocr_busy(key) {
+            let _ = Self::remove(&file);
+        }
+    }
+    pub fn remove_ocr_if_present(&self, key: Key) {
+        if let Ok(file) = self.delete_ocr(key) {
+            let _ = Self::remove(&file);
+        }
+    }
+    pub fn read_ocr(&self, key: Key) -> Result<Option<Vec<u8>>> {
+        if self.session.lock().unwrap().contains_key(&key) {
+            return Ok(None);
+        }
+        let max = screenz_core::ocr::MAX_OCR_FILE_BYTES as u64;
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+            .open(self.ocr_path(key))
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let meta = file.metadata()?;
+        if !regular(&meta) || meta.len() > max {
+            return Err("invalid ocr file".into());
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(max + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max {
+            return Err("oversize ocr file".into());
+        }
+        Ok(Some(bytes))
+    }
+    pub fn write_ocr(&self, key: Key, bytes: &[u8]) -> Result<()> {
+        if Key::parse(&key.name(false)) != Some((key, false))
+            || bytes.len() > screenz_core::ocr::MAX_OCR_FILE_BYTES
+        {
+            return Err("invalid ocr data".into());
+        }
+        if self.session.lock().unwrap().contains_key(&key) {
+            return Ok(());
+        }
+        let original = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(self.path(key, false))?;
+        if !regular(&original.metadata()?) {
+            return Err("invalid original".into());
+        }
+        let dest = self.ocr_path(key);
+        if let Ok(meta) = fs::symlink_metadata(&dest)
+            && (!regular(&meta) || meta.permissions().readonly())
+        {
+            return Err("protected ocr entry".into());
+        }
+        drop(atomic_write(&self.part(key.ocr()), &dest, bytes, true)?);
+        drop(original);
+        #[cfg(test)]
+        run_after_ocr_rename_hook();
+        // If the original capture was deleted concurrently during our write/rename,
+        // remove the newly committed sidecar so no orphan text survives.
+        if matches!(
+            fs::symlink_metadata(self.path(key, false)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound
+        ) {
+            self.remove_ocr_if_present(key);
+        }
+        Ok(())
+    }
+    pub fn delete_all_ocr(&self) -> Result<()> {
+        if !self.path.is_dir() {
+            return Ok(());
+        }
+        let mut first_err: Result<()> = Ok(());
+        for entry in fs::read_dir(&self.path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let is_ocr = name == OCR_VERSION_FILE
+                || Key::part(name).is_some_and(|(_, part)| matches!(part, 4 | 5));
+            let is_ocr_part = store_part(name)
+                && name
+                    .strip_suffix(".part")
+                    .and_then(|s| s.rsplit_once('.'))
+                    .and_then(|(p, _)| p.rsplit_once('.'))
+                    .is_some_and(|(base, _)| {
+                        base == OCR_VERSION_FILE
+                            || Key::part(base).is_some_and(|(_, part)| matches!(part, 4 | 5))
+                    });
+            if !is_ocr && !is_ocr_part {
+                continue;
+            }
+            let file = OpenOptions::new()
+                .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+                .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(entry.path());
+            match file {
+                Ok(f) => {
+                    let meta = f.metadata()?;
+                    if regular(&meta) && !meta.permissions().readonly() {
+                        if let Err(e) = Self::remove(&f)
+                            && first_err.is_ok()
+                        {
+                            first_err = Err(e);
+                        }
+                    } else if first_err.is_ok() {
+                        first_err = Err("protected ocr file".into());
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    if first_err.is_ok() {
+                        first_err = Err(e.into());
+                    }
+                }
+            }
+        }
+        first_err
     }
     pub fn read_share(&self, key: Key) -> Result<Vec<u8>> {
         if let Some(entry) = self.session.lock().unwrap().get(&key) {
@@ -612,6 +914,12 @@ impl Folder {
     pub fn delete_share(&self, key: Key) -> Result<File> {
         self.checked_delete(self.share_path(key), key)
     }
+    pub fn delete_ocr(&self, key: Key) -> Result<File> {
+        self.checked_delete(self.ocr_path(key), key)
+    }
+    pub fn delete_ocr_busy(&self, key: Key) -> Result<File> {
+        self.checked_delete(self.ocr_busy_path(key), key)
+    }
     fn checked_delete(&self, path: PathBuf, key: Key) -> Result<File> {
         if Key::parse(&key.name(false)) != Some((key, false)) {
             return Err("invalid history key".into());
@@ -719,9 +1027,12 @@ impl Folder {
     pub fn forecast(&self, limits: Limits) -> Result<(Limits, Vec<Key>)> {
         let mut total = Limits { items: 0, bytes: 0 };
         let mut remove = Vec::new();
-        for (key, [full, thumb, marks, share]) in self.index()?.into_iter().rev() {
+        for (key, [full, thumb, marks, share, ocr, ocr_busy]) in self.index()?.into_iter().rev() {
             total.items += u64::from(full.is_some());
-            for n in [full, thumb, marks, share].into_iter().flatten() {
+            for n in [full, thumb, marks, share, ocr, ocr_busy]
+                .into_iter()
+                .flatten()
+            {
                 total.bytes = total.bytes.saturating_add(n)
             }
             if full.is_some() && (total.items > limits.items || total.bytes > limits.bytes) {
@@ -742,14 +1053,20 @@ impl Folder {
         self.retain_approved(limits, pinned, saved, None)
     }
     pub fn purge_on_uninstall(&self, pinned: &Mutex<Option<Key>>) -> Result<()> {
-        self.retain_approved_with_ledger(
+        let mut first_err = self.retain_approved_with_ledger(
             Limits { items: 0, bytes: 0 },
             pinned,
             None,
             None,
             None,
             false,
-        )
+        );
+        if let Err(e) = self.remove_ocr_version()
+            && first_err.is_ok()
+        {
+            first_err = Err(e);
+        }
+        first_err
     }
     pub(super) fn retain_approved(
         &self,
@@ -772,7 +1089,10 @@ impl Folder {
     ) -> Result<()> {
         let (mut count, mut size) = (0u64, 0u64);
         let mut failed = false;
-        for (key, [full, thumb, marks, share]) in self.index()?.into_iter().rev() {
+        let indexed = self.index()?;
+        #[cfg(test)]
+        run_after_retain_index_hook();
+        for (key, [full, thumb, marks, share, ocr, ocr_busy]) in indexed.into_iter().rev() {
             if full.is_some() {
                 count += 1;
             }
@@ -780,7 +1100,9 @@ impl Folder {
                 .saturating_add(full.unwrap_or(0))
                 .saturating_add(thumb.unwrap_or(0))
                 .saturating_add(marks.unwrap_or(0))
-                .saturating_add(share.unwrap_or(0));
+                .saturating_add(share.unwrap_or(0))
+                .saturating_add(ocr.unwrap_or(0))
+                .saturating_add(ocr_busy.unwrap_or(0));
             if saved == Some(key)
                 || count <= limits.items && size <= limits.bytes
                 || approved.is_some_and(|keys| {
@@ -797,6 +1119,7 @@ impl Folder {
                 let image = full.map(|_| self.deletable(key, false)).transpose()?;
                 let preview = thumb.map(|_| self.deletable(key, true)).transpose()?;
                 let edits = marks.map(|_| self.delete_marks(key)).transpose()?;
+                let ocr_meta = ocr.map(|_| self.delete_ocr(key)).transpose()?;
                 // Preserve any active share handle in durable share-state.json before
                 // removing the local .share companion during History retention.
                 let mut preserve_share_file = false;
@@ -823,18 +1146,25 @@ impl Folder {
                 if *pin == Some(key) {
                     return Ok(());
                 }
-                if let Some(image) = &image {
-                    Self::remove(image)?;
+                if let Some(image) = image {
+                    Self::remove(&image)?;
                 }
-                if let Some(preview) = &preview {
-                    Self::remove(preview)?;
+                if let Some(preview) = preview {
+                    Self::remove(&preview)?;
                 }
-                if let Some(edits) = &edits {
-                    Self::remove(edits)?;
+                if let Some(edits) = edits {
+                    Self::remove(&edits)?;
                 }
-                if let Some(share_meta) = &share_meta {
-                    Self::remove(share_meta)?;
+                if let Some(ocr_meta) = ocr_meta {
+                    Self::remove(&ocr_meta)?;
                 }
+                if let Some(share_meta) = share_meta {
+                    Self::remove(&share_meta)?;
+                }
+                // After handles are dropped and PNG is gone, remove any .ocr / .ocr.busy best-effort
+                // (marker is not in the `?` chain so a marker that already vanished is never an error).
+                self.remove_ocr_if_present(key);
+                self.remove_ocr_busy(key);
                 if preserve_share_file {
                     return Err("active share handle could not be preserved".into());
                 }
@@ -1283,6 +1613,181 @@ mod tests {
         assert_eq!(fs::read(folder.path(scroll_collide, false))?, cli_bytes);
         assert!(folder.path(saved_scroll, false).is_file());
         assert!(folder.path(saved_scroll, true).is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn ocr_sidecar_atomic_read_write_bounds_and_all_delete_paths() -> Result<()> {
+        let dir = Temp::new();
+        let folder = Folder::open(&dir.0)?;
+        let codec = Codec::new()?;
+        let img = Bgra8Image::new_zeroed(32, 32)?;
+
+        let k1 = folder.save(key(10), &img, &codec, u64::MAX)?;
+        let k2 = folder.save(key(20), &img, &codec, u64::MAX)?;
+        let k3 = folder.save(key(30), &img, &codec, u64::MAX)?;
+
+        // Write & read round-trip + atomic replace.
+        let payload1 = b"SZO\x01payload-one";
+        let payload2 = b"SZO\x01payload-two";
+        folder.write_ocr(k1, payload1)?;
+        folder.write_ocr(k2, payload1)?;
+        folder.write_ocr(k3, payload1)?;
+        assert_eq!(folder.read_ocr(k1)?.as_deref(), Some(payload1.as_slice()));
+        folder.write_ocr(k1, payload2)?;
+        assert_eq!(folder.read_ocr(k1)?.as_deref(), Some(payload2.as_slice()));
+
+        // Missing original is rejected.
+        assert!(folder.write_ocr(key(99), payload1).is_err());
+
+        // Oversized `.ocr` is rejected on both write and read.
+        let oversized = vec![0u8; screenz_core::ocr::MAX_OCR_FILE_BYTES + 1];
+        assert!(folder.write_ocr(k1, &oversized).is_err());
+        fs::write(folder.ocr_path(k2), &oversized)?;
+        assert!(folder.read_ocr(k2).is_err());
+        // Restore normal k2 ocr.
+        folder.write_ocr(k2, payload1)?;
+
+        // Orphan `.ocr`, `.ocr.*.part`, and `ocr-version.v1.*.part` are cleaned by clean_parts.
+        let orphan_key = key(77);
+        let orphan_ocr = folder.ocr_path(orphan_key);
+        let orphan_part = dir.0.join(format!("{}.1234.0.part", orphan_key.ocr()));
+        let ver_part = dir.0.join(format!("{OCR_VERSION_FILE}.1234.0.part"));
+        fs::write(&orphan_ocr, payload1)?;
+        fs::write(&orphan_part, payload1)?;
+        fs::write(&ver_part, b"0.16.0")?;
+        folder.clean_parts()?;
+        assert!(!orphan_ocr.exists(), "orphan .ocr must be removed");
+        assert!(!orphan_part.exists(), "orphan .ocr .part must be removed");
+        assert!(!ver_part.exists(), "ocr-version .part must be removed");
+        assert!(folder.ocr_path(k1).is_file(), "live .ocr must survive");
+
+        // Retention by item limit deletes oldest capture AND its .ocr.
+        let pinned = Mutex::new(None);
+        let limit_2 = Limits {
+            items: 2,
+            bytes: u64::MAX,
+        };
+        let (_, victims) = folder.forecast(limit_2)?;
+        assert_eq!(victims, vec![k1]);
+        folder.retain(limit_2, &pinned)?;
+        assert!(!folder.path(k1, false).exists());
+        assert!(
+            !folder.ocr_path(k1).exists(),
+            "retention by item count must delete .ocr"
+        );
+        assert!(folder.ocr_path(k2).is_file());
+        assert!(folder.ocr_path(k3).is_file());
+
+        // Retention by byte limit counts .ocr size and deletes oldest capture AND its .ocr.
+        let k2_total = fs::metadata(folder.path(k2, false))?.len()
+            + fs::metadata(folder.path(k2, true))?.len()
+            + fs::metadata(folder.ocr_path(k2))?.len();
+        let k3_total = fs::metadata(folder.path(k3, false))?.len()
+            + fs::metadata(folder.path(k3, true))?.len()
+            + fs::metadata(folder.ocr_path(k3))?.len();
+        let limit_bytes = Limits {
+            items: 100,
+            bytes: k3_total + k2_total.saturating_sub(1),
+        };
+        folder.retain(limit_bytes, &pinned)?;
+        assert!(!folder.path(k2, false).exists());
+        assert!(
+            !folder.ocr_path(k2).exists(),
+            "retention by byte limit must delete .ocr"
+        );
+        assert!(folder.ocr_path(k3).is_file());
+
+        // delete_all_ocr removes all .ocr, .ocr.busy, and ocr-version.v1 while keeping .png.
+        folder.write_ocr_version("0.16.0")?;
+        assert!(folder.ocr_version_path().is_file());
+        folder.delete_all_ocr()?;
+        assert!(folder.path(k3, false).is_file());
+        assert!(!folder.ocr_path(k3).exists());
+        assert!(!folder.ocr_version_path().exists());
+
+        // purge_on_uninstall deletes remaining captures AND .ocr / .ocr.busy / ocr-version.v1.
+        folder.write_ocr(k3, payload1)?;
+        folder.write_ocr_busy(k3, 1)?;
+        folder.write_ocr_version("0.16.0")?;
+        assert!(folder.ocr_path(k3).is_file());
+        assert!(folder.ocr_busy_path(k3).is_file());
+        assert!(folder.ocr_version_path().is_file());
+        folder.purge_on_uninstall(&pinned)?;
+        assert!(!folder.path(k3, false).exists());
+        assert!(!folder.ocr_path(k3).exists());
+        assert!(!folder.ocr_busy_path(k3).exists());
+        assert!(!folder.ocr_version_path().exists());
+        Ok(())
+    }
+
+    #[test]
+    fn delete_during_write_ocr_leaves_no_orphan_sidecar() -> Result<()> {
+        let dir = Temp::new();
+        let folder = Folder::open(&dir.0)?;
+        let codec = Codec::new()?;
+        let img = Bgra8Image::new_zeroed(32, 32)?;
+        let k = folder.save(key(55), &img, &codec, u64::MAX)?;
+
+        // Delete original PNG right after atomic rename of `.ocr` and before the post-rename
+        // check inside `write_ocr` using a test hook.
+        let png_path = folder.path(k, false);
+        let ocr_path = folder.ocr_path(k);
+        let hook_saw_ocr = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_clone = hook_saw_ocr.clone();
+        set_after_ocr_rename_hook(move || {
+            if ocr_path.is_file() {
+                saw_clone.store(true, Ordering::Release);
+            }
+            fs::remove_file(&png_path).unwrap();
+        });
+        folder.write_ocr(k, b"SZO\x01raced-after-rename")?;
+        assert!(
+            hook_saw_ocr.load(Ordering::Acquire),
+            "hook must observe renamed .ocr before post-rename check"
+        );
+        assert!(
+            !folder.path(k, false).exists(),
+            "original PNG must be deleted by hook"
+        );
+        assert!(
+            !folder.ocr_path(k).exists(),
+            "post-rename check must remove newly renamed .ocr"
+        );
+
+        // Retention also cleans up any .ocr / .ocr.busy sidecars alongside the PNG.
+        let k2 = folder.save(key(56), &img, &codec, u64::MAX)?;
+        folder.write_ocr(k2, b"SZO\x01live")?;
+        folder.write_ocr_busy(k2, 1)?;
+        let pinned = Mutex::new(None);
+        folder.retain(Limits { items: 0, bytes: 0 }, &pinned)?;
+        assert!(!folder.path(k2, false).exists());
+        assert!(!folder.ocr_path(k2).exists());
+        assert!(!folder.ocr_busy_path(k2).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn retention_ignores_vanished_busy_marker() -> Result<()> {
+        let dir = Temp::new();
+        let folder = Folder::open(&dir.0)?;
+        let codec = Codec::new()?;
+        let img = Bgra8Image::new_zeroed(32, 32)?;
+        let k = folder.save(key(57), &img, &codec, u64::MAX)?;
+        folder.write_ocr(k, b"SZO\x01live")?;
+        folder.write_ocr_busy(k, 1)?;
+        assert!(folder.ocr_busy_path(k).is_file());
+
+        // Remove `.ocr.busy` AFTER `index()` saw it and BEFORE retention deletes the capture.
+        let busy_path = folder.ocr_busy_path(k);
+        set_after_retain_index_hook(move || {
+            fs::remove_file(&busy_path).unwrap();
+        });
+        let pinned = Mutex::new(None);
+        folder.retain(Limits { items: 0, bytes: 0 }, &pinned)?;
+        assert!(!folder.path(k, false).exists());
+        assert!(!folder.ocr_path(k).exists());
+        assert!(!folder.ocr_busy_path(k).exists());
         Ok(())
     }
 }
