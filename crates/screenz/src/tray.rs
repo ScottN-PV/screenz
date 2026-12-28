@@ -331,11 +331,12 @@ mod tests {
     use super::*;
     #[test]
     fn colors_survive_tray_scaling() {
-        for n in [16, 20, 24, 32] {
+        for (n, cyan_y, green_y) in [(16, 3, 12), (20, 4, 15), (24, 5, 18), (32, 8, 23)] {
             assert_eq!(pixel(n, 0, 0), 0);
-            assert_eq!(pixel(n, n / 2, n / 2), 0xff0f2238);
-            assert_eq!(pixel(n, n / 4, n / 2), 0xff5cbcde);
-            assert_eq!(pixel(n, 3 * n / 4, n / 2), 0xff78ac19);
+            assert_eq!(pixel(n, n / 2, cyan_y), 0xff5cbcde);
+            assert_eq!(pixel(n, n / 2, green_y), 0xff78ac19);
+            assert!((0..n).any(|x| pixel(n, x, n / 2) == 0xfff2f7ff));
+            assert_eq!(pixel(n, n / 2, if n == 32 { 1 } else { 0 }), 0xff487bb5);
             unsafe {
                 DestroyIcon(icon(n).unwrap()).unwrap();
             }
