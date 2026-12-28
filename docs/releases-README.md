@@ -15,9 +15,10 @@ Screenz is a fast screenshot tool for Windows.
 
 ## Install
 
-1. Open the [Latest release](https://github.com/ScottN-PV/screenz-releases/releases/latest).
-2. Download the installer (`Screenz-Setup-*.exe`) from that release page.
-3. Run the installer. Screenz installs for your Windows account only and does not require administrator rights. Setup also includes an optional **Add screenz-cli to PATH for this user** task (`HKCU\Environment\Path`).
+1. Select [Download Screenz for Windows](https://screenz.org/download?src=github-releases). The link gives you the newest signed installer (`Screenz-Setup-*.exe`) from the [Latest release](https://github.com/ScottN-PV/screenz-releases/releases/latest). You can also download it from that release page directly.
+2. Run the installer. Screenz installs for your Windows account only and does not require administrator rights. Setup also includes an optional **Add screenz-cli to PATH for this user** task (`HKCU\Environment\Path`).
+
+The download link above goes through the product page at [screenz.org](https://screenz.org) and counts the download. It sets no cookie and does not store your IP address or user agent; the [privacy page](https://screenz.org/privacy) lists what is counted.
 
 ### Verification and code signing
 

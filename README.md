@@ -24,11 +24,12 @@ Built-in quick reference in Settings > Help:
 
 ## Install
 
-1. Open the [latest release page](https://github.com/ScottN-PV/screenz-releases/releases/latest).
-2. Download `Screenz-Setup-<version>.exe`.
-3. Run the installer. Screenz installs for the current Windows user (`%LOCALAPPDATA%\Programs\Screenz`) and does not require administrator rights.
+1. Select [Download Screenz for Windows](https://screenz.org/download?src=github-readme). The link gives you the newest signed installer, `Screenz-Setup-<version>.exe`, from the [latest release page](https://github.com/ScottN-PV/screenz-releases/releases/latest). You can also download it from that page directly.
+2. Run the installer. Screenz installs for the current Windows user (`%LOCALAPPDATA%\Programs\Screenz`) and does not require administrator rights.
 
 Official installers, `screenz.exe`, `screenz-cli.exe`, and the uninstaller are Authenticode-signed with Microsoft Artifact Signing (`Michael Norteman`) and RFC 3161 timestamped. You can also verify the installer SHA-256 hash against the `sha256` field in `latest.json` (signed with ECDSA P-256 in `latest.json.sig`) on the same release page.
+
+The download link above goes through the product page at [screenz.org](https://screenz.org) and counts the download. It sets no cookie and does not store your IP address or user agent; the [privacy page](https://screenz.org/privacy) lists what is counted.
 
 ## Build from source
 
