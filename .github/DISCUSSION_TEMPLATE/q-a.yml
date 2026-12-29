@@ -1,0 +1,20 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Questions about how to use Screenz, its license, or the use of its name and icon go here. For a bug that you can reproduce, use the bug report form under Issues.
+        Do not post captures that show personal information, credentials, or private documents.
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+      description: Say what you want to do and what you tried.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Screenz version (optional)
+      description: Found in Settings > About.
+    validations:
+      required: false

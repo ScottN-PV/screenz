@@ -1,0 +1,27 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search the open ideas first. If your idea is there, select its upvote arrow.
+        Upvotes help to decide what is built next. An open idea is not a promise and has no date.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: Describe the task that you want to do, or the friction that you ran into.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed idea
+      description: Describe how this could work in Screenz.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you do today (optional)
+      description: A workaround, or another tool that does this.
+    validations:
+      required: false

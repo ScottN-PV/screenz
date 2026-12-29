@@ -1,12 +1,20 @@
 name: Bug report
-description: Report a defect or unexpected behavior in Screenz
-labels: ["bug"]
+description: Report a bug in Screenz that you can reproduce
+labels: ["bug", "needs-triage"]
 body:
   - type: markdown
     attributes:
       value: |
         Please do not attach captures with personal information, credentials, or private documents.
         For security vulnerabilities, use **Security > Report a vulnerability** instead of a public issue.
+        Questions and ideas go to **Discussions**. Write the report in your own words and give the exact steps. A report without steps can be closed.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you submit
+      options:
+        - label: I searched the open issues and did not find this bug.
+          required: true
   - type: textarea
     id: summary
     attributes:
@@ -35,15 +43,15 @@ body:
     id: version
     attributes:
       label: Screenz version
-      description: Found in Settings > About (for example, 0.12.0).
-      placeholder: "0.12.0"
+      description: Found in Settings > About (for example, 0.17.1).
+      placeholder: "0.17.1"
     validations:
       required: true
   - type: input
     id: os
     attributes:
       label: Windows version and display setup
-      description: Windows version/build, monitor resolutions, DPI scaling, rotation, or HDR if relevant.
+      description: Windows version (Windows Settings > System > About) and display setup (Windows Settings > System > Display) - resolution, scaling, number of monitors, rotation, or HDR if relevant.
       placeholder: "Windows 11 24H2, 2560x1440 at 125% (SDR)"
     validations:
       required: true

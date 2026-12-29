@@ -2,11 +2,11 @@
 
 ## Supported Versions
 
-Security fixes are provided for the latest `0.12.x` release of Screenz.
+Security fixes are provided only in the latest release of Screenz. Screenz checks for updates by default and installs an update only when you choose to update. Settings > About shows your version.
 
 ## Reporting a Vulnerability
 
-Please **do not** open a public GitHub issue for a security vulnerability.
+Please **do not** open a public GitHub issue or discussion for a security vulnerability.
 
 Report security issues privately using **GitHub Security Advisories**:
 
@@ -20,3 +20,4 @@ Do not attach private captures, personal files, or sensitive logs to a report.
 
 - Reports are reviewed on a best-effort basis and acknowledged through the private GitHub Security Advisory thread.
 - If the report is confirmed, a fix will be developed privately and released with a signed update manifest before public disclosure.
+- The project pays no bounty. A report that shows no real, reproducible effect is closed.

@@ -82,7 +82,8 @@ Screenz is distributed in the hope that it will be useful, but WITHOUT ANY WARRA
 Copyright (C) 2026 Screenz contributors.
 
 - Third-party component notices: [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)
-- Contributions: [CONTRIBUTING.md](CONTRIBUTING.md) and the [Screenz Contributor Agreement](CLA.md)
+- Help, bug reports and ideas: [SUPPORT.md](SUPPORT.md)
+- How to work with the project: [CONTRIBUTING.md](CONTRIBUTING.md) and the [Screenz Contributor Agreement](CLA.md)
 - Name and icon: [TRADEMARKS.md](TRADEMARKS.md)
 
 Source repository: [github.com/ScottN-PV/screenz](https://github.com/ScottN-PV/screenz)  

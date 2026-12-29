@@ -24,4 +24,4 @@ Official builds install an update only when the official release key signed its 
 
 ## Questions
 
-To ask for permission for another use, open an issue in the source repository with the "Question" form.
+To ask for permission for another use, post in the [Discussions, Q&A](https://github.com/ScottN-PV/screenz/discussions/categories/q-a) category of the source repository and describe the use that you plan.
