@@ -115,7 +115,7 @@ pub const MAX_ABANDONED_OCR_WORKERS: usize = 2;
 const MAX_OWNED_POPUPS: usize = 8;
 /// Maximum raw direct children scanned per container using only cheap cached fields
 /// (bounding rectangle, offscreen state, control type, and native HWND scope/protection)
-/// before choosing up to `max_children` (250) children with visible children prioritized.
+/// before choosing up to `max_children` (500) children with visible children prioritized.
 /// Full properties (name, localized type, states, value, range, document text) are read
 /// only for the chosen children.
 const MAX_RAW_CHILDREN_SCAN: usize = 4_000;
@@ -1333,7 +1333,7 @@ pub(crate) fn walk_tree_detailed<B: TreeBackend>(
             // Scan at most `max_raw_children` (4,000) raw children reading ONLY cheap cached
             // fields (bounding rect, offscreen state, control type, and native HWND scope);
             // defer full base properties (name, localized type, states) and value/range/document
-            // reads until after up to `max_children` (250) children are chosen.
+            // reads until after up to `max_children` (500) children are chosen.
             let mut raw_children: Vec<(B::Elem, ChildScanProps, bool, bool)> =
                 Vec::with_capacity(direct.elems.len().min(max_children));
             let mut extra_omitted = direct.omitted_raw;

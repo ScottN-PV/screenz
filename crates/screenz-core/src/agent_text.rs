@@ -17,12 +17,12 @@ pub const COORDS_UNIT: &str = "permille";
 
 /// Default maximum UIA tree traversal depth (root is depth 0).
 pub const DEFAULT_MAX_DEPTH: usize = 24;
-/// Default maximum children retained per container node.
-pub const DEFAULT_MAX_CHILDREN_PER_CONTAINER: usize = 250;
-/// Default maximum raw nodes visited across the snapshot.
-pub const DEFAULT_MAX_VISITED_NODES: usize = 4_000;
 /// Default maximum elements emitted in the formatted output.
 pub const DEFAULT_MAX_EMITTED_ELEMENTS: usize = 500;
+/// Default maximum children retained per container node.
+pub const DEFAULT_MAX_CHILDREN_PER_CONTAINER: usize = DEFAULT_MAX_EMITTED_ELEMENTS;
+/// Default maximum raw nodes visited across the snapshot.
+pub const DEFAULT_MAX_VISITED_NODES: usize = 4_000;
 /// Default maximum sanitized characters kept for a node name or window title.
 pub const DEFAULT_MAX_NAME_CHARS: usize = 200;
 /// Default maximum sanitized characters kept for a control value.
@@ -6118,9 +6118,30 @@ node Window \"Auth\" rect=0,0,1000,600
         assert!(!out_deep.text.contains("Deep Leaf"));
         assert!(out_deep.text.len() <= DEFAULT_MAX_OUTPUT_BYTES);
 
-        // 3. Container with 300 children triggers per-container cap + summary note.
-        let mut wide_list = UiNode::new(ControlType::List, "Files").with_rect(0, 0, 1000, 1000);
+        // 3a. Container with 300 visible children fits under the 500-child cap without truncation.
+        let mut flat_300 = UiNode::new(ControlType::List, "Files300").with_rect(0, 0, 1000, 1000);
         for i in 0..300 {
+            flat_300.children.push(
+                UiNode::new(ControlType::ListItem, format!("file_{i:03}.txt")).with_rect(
+                    10,
+                    (i % 50) * 18,
+                    400,
+                    (i % 50) * 18 + 16,
+                ),
+            );
+        }
+        let snap_300 = TextSnapshot::new(TextSource::Uia, "Flat300", geom, flat_300);
+        let out_300 = format_snapshot(&snap_300);
+        assert!(!out_300.truncated);
+        assert_eq!(out_300.truncation_reason, None);
+        assert_eq!(out_300.elements, 301);
+        assert!(out_300.text.contains("file_299.txt"));
+        assert!(!out_300.text.contains("more items"));
+        assert!(out_300.text.len() <= DEFAULT_MAX_OUTPUT_BYTES);
+
+        // 3b. Container with 600 children triggers per-container cap + summary note and stops at 500 elements.
+        let mut wide_list = UiNode::new(ControlType::List, "Files").with_rect(0, 0, 1000, 1000);
+        for i in 0..600 {
             wide_list.children.push(
                 UiNode::new(ControlType::ListItem, format!("file_{i:03}.txt")).with_rect(
                     10,
@@ -6137,10 +6158,11 @@ node Window \"Auth\" rect=0,0,1000,600
             out_wide.truncation_reason,
             Some(TruncationReason::ChildrenCap)
         );
+        assert_eq!(out_wide.elements, DEFAULT_MAX_EMITTED_ELEMENTS);
         assert!(
             out_wide
                 .text
-                .contains("# ... (+50 more items in \"Files\")")
+                .contains("# ... (+100 more items in \"Files\")")
         );
         assert!(out_wide.text.len() <= DEFAULT_MAX_OUTPUT_BYTES);
 

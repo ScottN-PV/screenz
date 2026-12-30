@@ -2114,7 +2114,7 @@ fn t4_timing_d4_and_d7_benchmarks() {
         );
     }
 
-    // 2. E5 real 500-element benchmarks in nested Pane groups of 200 (so max_children_per_container=250
+    // 2. E5 real 500-element benchmarks in nested Pane groups of 200 (so max_children_per_container=500
     //    keeps all 500 elements and the Document is present in the output).
     //    Names = 200 + 2_048 + 1 = 2_249 chars, Values = 256 + 2_048 + 1 = 2_305 chars,
     //    Document = 8_192 + 8_192 + 1 = 16_385 chars.

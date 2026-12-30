@@ -115,6 +115,7 @@ struct FakeBackend {
     protected_checks: AtomicUsize,
     last_get_text_unit_limit: AtomicUsize,
     use_decode_bounds: bool,
+    delay_per_base_read: Duration,
 }
 
 impl FakeBackend {
@@ -147,11 +148,17 @@ impl FakeBackend {
             protected_checks: AtomicUsize::new(0),
             last_get_text_unit_limit: AtomicUsize::new(0),
             use_decode_bounds: false,
+            delay_per_base_read: Duration::ZERO,
         }
     }
 
     fn with_decode_bounds(mut self) -> Self {
         self.use_decode_bounds = true;
+        self
+    }
+
+    fn with_base_read_delay(mut self, delay: Duration) -> Self {
+        self.delay_per_base_read = delay;
         self
     }
 }
@@ -201,6 +208,9 @@ impl TreeBackend for FakeBackend {
         _scan: Option<&ChildScanProps>,
     ) -> RawElementProps {
         self.base_reads.fetch_add(1, Ordering::Relaxed);
+        if !self.delay_per_base_read.is_zero() {
+            thread::sleep(self.delay_per_base_read);
+        }
         let mut p = self.nodes[*elem].props.clone();
         if self.use_decode_bounds {
             match decode_utf16_kept_str(&p.name, MAX_KEPT_NAME_CHARS, MAX_RAW_BSTR_UNITS, false) {
@@ -424,13 +434,13 @@ fn password_signals_skip_value_doc_and_descendants() {
 fn huge_wide_deep_and_visited_caps_hold_with_onscreen_priority() {
     let geom = CaptureGeometry::new([0, 0], [1000, 800], [1000, 800]);
 
-    // 1. Wide container with 320 children (200 offscreen first, 120 visible last) -> cap 250
-    //    must prefer all 120 visible children ahead of offscreen ones.
-    let mut wide_nodes = Vec::with_capacity(321);
+    // 1. Wide container with 600 children (350 offscreen first, 250 visible last) -> cap 500
+    //    must prefer all 250 visible children ahead of offscreen ones.
+    let mut wide_nodes = Vec::with_capacity(601);
     let mut root = FakeNode::new(ControlType::Window, "Wide Grid").with_rect(0, 0, 1000, 800);
-    root.children = (1..=320).collect();
+    root.children = (1..=600).collect();
     wide_nodes.push(root);
-    for i in 0..200 {
+    for i in 0..350 {
         let mut n = FakeNode::new(ControlType::ListItem, &format!("Off-{i}")).with_rect(
             10,
             2000 + i * 20,
@@ -440,7 +450,7 @@ fn huge_wide_deep_and_visited_caps_hold_with_onscreen_priority() {
         n.props.offscreen = true;
         wide_nodes.push(n);
     }
-    for i in 0..120 {
+    for i in 0..250 {
         wide_nodes.push(
             FakeNode::new(ControlType::ListItem, &format!("Vis-{i}")).with_rect(
                 10,
@@ -465,17 +475,20 @@ fn huge_wide_deep_and_visited_caps_hold_with_onscreen_priority() {
         wide_snap.upstream_truncation_reason,
         Some(TruncationReason::ChildrenCap)
     );
-    assert_eq!(wide_snap.roots[0].children.len(), 250);
+    assert_eq!(wide_snap.roots[0].children.len(), 500);
     assert!(
         wide_snap.roots[0]
             .children
             .iter()
-            .any(|c| c.name == "Vis-119"),
-        "on-screen child Vis-119 must survive ChildrenCap ahead of offscreen siblings"
+            .any(|c| c.name == "Vis-249"),
+        "on-screen child Vis-249 must survive ChildrenCap ahead of offscreen siblings"
     );
     assert!(
-        wide_snap.notes.iter().any(|n| n.contains("+70 more items")),
-        "expected +70 note, got {:?}",
+        wide_snap
+            .notes
+            .iter()
+            .any(|n| n.contains("+100 more items")),
+        "expected +100 note, got {:?}",
         wide_snap.notes
     );
 
@@ -1185,7 +1198,7 @@ fn huge_100k_child_container_bounds_property_reads_and_visited_cap_stops_before_
     let geom = CaptureGeometry::new([0, 0], [1000, 800], [1000, 800]);
 
     // 1. 100,000-child container: cheap scan reads <= 4,001; full/expensive reads (name/states,
-    //    value/range, document text) <= 251.
+    //    value/range, document text) <= 501.
     let mut nodes = Vec::with_capacity(100_001);
     let mut root = FakeNode::new(ControlType::Window, "Giant List").with_rect(0, 0, 1000, 800);
     root.children = (1..=100_000).collect();
@@ -1212,30 +1225,30 @@ fn huge_100k_child_container_bounds_property_reads_and_visited_cap_stops_before_
         snap.upstream_truncation_reason,
         Some(TruncationReason::ChildrenCap)
     );
-    assert_eq!(snap.roots[0].children.len(), 250);
+    assert_eq!(snap.roots[0].children.len(), 500);
     assert!(
         backend.scan_reads.load(Ordering::Relaxed) <= 4_001,
         "scan_reads was {}, expected <= 4001",
         backend.scan_reads.load(Ordering::Relaxed)
     );
     assert!(
-        backend.base_reads.load(Ordering::Relaxed) <= 251,
-        "base_reads was {}, expected <= 251",
+        backend.base_reads.load(Ordering::Relaxed) <= 501,
+        "base_reads was {}, expected <= 501",
         backend.base_reads.load(Ordering::Relaxed)
     );
     assert!(
-        backend.value_reads.load(Ordering::Relaxed) <= 251,
-        "value_reads was {}, expected <= 251",
+        backend.value_reads.load(Ordering::Relaxed) <= 501,
+        "value_reads was {}, expected <= 501",
         backend.value_reads.load(Ordering::Relaxed)
     );
     assert!(
-        backend.doc_reads.load(Ordering::Relaxed) <= 251,
-        "doc_reads was {}, expected <= 251",
+        backend.doc_reads.load(Ordering::Relaxed) <= 501,
+        "doc_reads was {}, expected <= 501",
         backend.doc_reads.load(Ordering::Relaxed)
     );
     assert!(
-        snap.notes.iter().any(|n| n.contains("+99750 more items")),
-        "expected +99750 note, got {:?}",
+        snap.notes.iter().any(|n| n.contains("+99500 more items")),
+        "expected +99500 note, got {:?}",
         snap.notes
     );
 
@@ -2354,13 +2367,13 @@ fn scrolled_2000_row_list_keeps_all_100_visible_tail_rows() {
         backend.scan_reads.load(Ordering::Relaxed)
     );
     assert!(
-        backend.base_reads.load(Ordering::Relaxed) <= 252,
-        "expected full base reads <= 252 (root + list + 250 picked), got {}",
+        backend.base_reads.load(Ordering::Relaxed) <= 502,
+        "expected full base reads <= 502 (root + list + 500 picked), got {}",
         backend.base_reads.load(Ordering::Relaxed)
     );
     assert!(
-        backend.value_reads.load(Ordering::Relaxed) <= 252,
-        "expected value reads <= 252, got {}",
+        backend.value_reads.load(Ordering::Relaxed) <= 502,
+        "expected value reads <= 502, got {}",
         backend.value_reads.load(Ordering::Relaxed)
     );
     for row in 1_901..=2_000usize {
@@ -3139,17 +3152,17 @@ fn masking_f_container_note_parent_with_linebreak_and_secret_is_masked_one_line(
             true,
         ),
     ] {
-        let mut nodes = Vec::with_capacity(301);
+        let mut nodes = Vec::with_capacity(551);
         let mut root = FakeNode::new(ControlType::Window, parent_name).with_rect(0, 0, 800, 600);
-        root.children = (1..=300).collect();
+        root.children = (1..=550).collect();
         nodes.push(root);
-        for i in 1..=300 {
+        for i in 1..=550 {
             nodes.push(
                 FakeNode::new(ControlType::ListItem, &format!("Row {i}")).with_rect(
                     10,
-                    20 + i,
+                    20 + (i % 500),
                     300,
-                    38 + i,
+                    38 + (i % 500),
                 ),
             );
         }
@@ -3491,17 +3504,17 @@ fn masking_k_raw_bstr_safety_limit_1_1m_zwsp_fails_closed_under_20ms() {
     assert_no_8char_window(&out.text, &ghp, "raw-limit-val-1.1m-zwsp");
 
     // Same fail-closed rule for a Name and its container note parent name.
-    let mut nodes = Vec::with_capacity(261);
+    let mut nodes = Vec::with_capacity(551);
     let mut big_root = FakeNode::new(ControlType::Window, &val).with_rect(0, 0, 800, 600);
-    big_root.children = (1..=260).collect();
+    big_root.children = (1..=550).collect();
     nodes.push(big_root);
-    for i in 1..=260 {
+    for i in 1..=550 {
         nodes.push(
             FakeNode::new(ControlType::ListItem, &format!("Item {i}")).with_rect(
                 10,
-                20 + i,
+                20 + (i % 500),
                 200,
-                38 + i,
+                38 + (i % 500),
             ),
         );
     }
@@ -3521,8 +3534,35 @@ fn masking_k_raw_bstr_safety_limit_1_1m_zwsp_fails_closed_under_20ms() {
         name_snap.upstream_truncation_reason,
         Some(TruncationReason::ByteCap)
     );
+    let more_notes: Vec<&str> = name_snap
+        .notes
+        .iter()
+        .map(String::as_str)
+        .filter(|n| n.contains("+50 more items"))
+        .collect();
+    assert_eq!(
+        more_notes.len(),
+        1,
+        "expected one '+50 more items' container note, got {:?}",
+        name_snap.notes
+    );
+    assert!(
+        !more_notes[0].contains(" in \""),
+        "container note for fail-closed parent name must omit parent name, got {:?}",
+        more_notes[0]
+    );
     let name_out = format_snapshot(&name_snap);
     assert!(name_out.truncated);
+    assert!(
+        name_out.text.contains("# ... (+50 more items)"),
+        "expected formatted '+50 more items' note without parent name:\n{}",
+        name_out.text
+    );
+    assert!(
+        !name_out.text.contains("+50 more items in \""),
+        "formatted container note must not carry parent name:\n{}",
+        name_out.text
+    );
     assert_no_8char_window(&name_out.text, &ghp, "raw-limit-name-1.1m-zwsp");
 }
 
@@ -5514,4 +5554,259 @@ fn stub_tree_char_count_skips_title_bar_subtree_so_short_ocr_wins() {
     assert_eq!(res.fallback_reason.as_deref(), Some("uia_stub_tree"));
     assert!(res.formatted.text.contains("HelloWorld"));
     assert!(!res.formatted.text.contains(OCR_LESS_TEXT_KEPT_UIA_NOTE));
+}
+
+#[test]
+fn flat_document_with_300_visible_children_is_complete_without_truncation() {
+    let geom = CaptureGeometry::new([0, 0], [1000, 800], [1000, 800]);
+    let mut nodes = Vec::with_capacity(302);
+    let mut root = FakeNode::new(ControlType::Window, "Flat Browser").with_rect(0, 0, 1000, 800);
+    root.children = vec![1];
+    nodes.push(root);
+
+    let mut doc = FakeNode::new(ControlType::Document, "Long Page")
+        .with_rect(0, 40, 1000, 800)
+        .with_doc("Document summary text preserved when walk completes.");
+    doc.children = (2..=301).collect();
+    nodes.push(doc);
+
+    for i in 1..=300 {
+        nodes.push(
+            FakeNode::new(ControlType::Text, &format!("Section-{i:03}")).with_rect(
+                16,
+                50 + ((i - 1) % 30) * 24,
+                400,
+                70 + ((i - 1) % 30) * 24,
+            ),
+        );
+    }
+
+    let backend = FakeBackend::new(nodes, vec![(0, false)]);
+    let snap = walk_tree(
+        &backend,
+        1,
+        "Flat Browser",
+        geom,
+        FormatCaps::default(),
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    let out = format_snapshot(&snap);
+
+    assert!(!snap.upstream_truncated);
+    assert_eq!(snap.upstream_truncation_reason, None);
+    assert!(!out.truncated);
+    assert_eq!(out.truncation_reason, None);
+    assert_eq!(out.elements, 302);
+    for i in 1..=300 {
+        let needle = format!("\"Section-{i:03}\"");
+        assert!(
+            out.text.contains(&needle),
+            "missing child {needle} in formatted output"
+        );
+    }
+    assert!(
+        !out.text.contains("more items"),
+        "unexpected more-items note:\n{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("document text omitted"),
+        "unexpected document-text-omitted note:\n{}",
+        out.text
+    );
+    assert!(
+        out.text
+            .contains("Document summary text preserved when walk completes."),
+        "expected document text to be kept:\n{}",
+        out.text
+    );
+}
+
+#[test]
+fn flat_container_with_600_children_caps_at_500_with_visible_priority_and_drop_note() {
+    let geom = CaptureGeometry::new([0, 0], [1000, 800], [1000, 800]);
+    let mut nodes = Vec::with_capacity(602);
+    let mut root = FakeNode::new(ControlType::Window, "Large List App").with_rect(0, 0, 1000, 800);
+    root.children = vec![1];
+    nodes.push(root);
+
+    let mut list = FakeNode::new(ControlType::List, "Entries").with_rect(0, 40, 1000, 800);
+    list.children = (2..=601).collect();
+    nodes.push(list);
+
+    for i in 0..200 {
+        let mut n = FakeNode::new(ControlType::ListItem, &format!("Hidden-{i:03}")).with_rect(
+            10,
+            2000 + i * 20,
+            300,
+            2018 + i * 20,
+        );
+        n.props.offscreen = true;
+        nodes.push(n);
+    }
+    for i in 0..400 {
+        nodes.push(
+            FakeNode::new(ControlType::ListItem, &format!("Shown-{i:03}")).with_rect(
+                10,
+                50 + (i % 30) * 22,
+                300,
+                70 + (i % 30) * 22,
+            ),
+        );
+    }
+
+    let backend = FakeBackend::new(nodes, vec![(0, false)]);
+    let snap = walk_tree(
+        &backend,
+        1,
+        "Large List App",
+        geom,
+        FormatCaps::default(),
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    let out = format_snapshot(&snap);
+
+    assert!(snap.upstream_truncated);
+    assert_eq!(
+        snap.upstream_truncation_reason,
+        Some(TruncationReason::ChildrenCap)
+    );
+    assert_eq!(snap.roots[0].children[0].children.len(), 500);
+    assert!(out.truncated);
+    assert_eq!(out.elements, 500);
+    assert!(
+        out.text.contains("# ... (+100 more items in \"Entries\")"),
+        "expected +100 drop note:\n{}",
+        out.text
+    );
+    let offscreen_pos = out
+        .text
+        .find("--- Offscreen ---")
+        .expect("expected Offscreen section for remaining picked offscreen rows");
+    for i in 0..400 {
+        let needle = format!("\"Shown-{i:03}\"");
+        let pos = out
+            .text
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing visible child {needle}"));
+        assert!(
+            pos < offscreen_pos,
+            "visible child {needle} must appear ahead of Offscreen section"
+        );
+    }
+}
+
+#[test]
+fn password_field_between_children_251_and_300_stays_redacted_without_reading_children() {
+    let geom = CaptureGeometry::new([0, 0], [1000, 800], [1000, 800]);
+    let mut nodes = Vec::with_capacity(303);
+    let mut root = FakeNode::new(ControlType::Window, "Vault Page").with_rect(0, 0, 1000, 800);
+    root.children = vec![1];
+    nodes.push(root);
+
+    let mut doc = FakeNode::new(ControlType::Document, "Form")
+        .with_rect(0, 40, 1000, 800)
+        .with_doc("Document body that must be omitted because a password exists");
+    doc.children = (2..=301).collect();
+    nodes.push(doc);
+
+    let hidden_child_idx = 302;
+    for i in 1..=300i32 {
+        if i == 275 {
+            let mut pwd = FakeNode::new(ControlType::Edit, "API Passphrase")
+                .with_rect(20, 300, 400, 330)
+                .with_value("TopSecretPass275");
+            pwd.props.uia_is_password = true;
+            pwd.children = vec![hidden_child_idx];
+            nodes.push(pwd);
+        } else {
+            nodes.push(
+                FakeNode::new(ControlType::Text, &format!("Row-{i:03}")).with_rect(
+                    16,
+                    50 + ((i - 1) % 30) * 24,
+                    400,
+                    70 + ((i - 1) % 30) * 24,
+                ),
+            );
+        }
+    }
+    nodes.push(
+        FakeNode::new(ControlType::Text, "HiddenPwdChild")
+            .with_rect(22, 302, 390, 326)
+            .with_value("InnerSecretValue"),
+    );
+
+    let backend = FakeBackend::new(nodes, vec![(0, false)]);
+    let snap = walk_tree(
+        &backend,
+        1,
+        "Vault Page",
+        geom,
+        FormatCaps::default(),
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    let out = format_snapshot(&snap);
+
+    assert!(
+        out.text
+            .contains("edt \"API Passphrase\" = <redacted> (password)"),
+        "expected redacted password field at child 275:\n{}",
+        out.text
+    );
+    assert!(!out.text.contains("TopSecretPass275"));
+    assert!(!out.text.contains("HiddenPwdChild"));
+    assert!(!out.text.contains("InnerSecretValue"));
+    assert!(!out.text.contains("Document body that must be omitted"));
+    // Children of the password field must never be queried: only root + doc are expanded.
+    assert_eq!(backend.children_reads.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn walk_deadline_stops_large_container_traversal() {
+    let geom = CaptureGeometry::new([0, 0], [1000, 800], [1000, 800]);
+    let mut nodes = Vec::with_capacity(452);
+    let mut root = FakeNode::new(ControlType::Window, "Slow App").with_rect(0, 0, 1000, 800);
+    root.children = vec![1];
+    nodes.push(root);
+
+    let mut list = FakeNode::new(ControlType::List, "Slow List").with_rect(0, 40, 1000, 800);
+    list.children = (2..=451).collect();
+    nodes.push(list);
+
+    for i in 1..=450 {
+        nodes.push(
+            FakeNode::new(ControlType::ListItem, &format!("Slow-{i:03}")).with_rect(
+                10,
+                50 + ((i - 1) % 30) * 22,
+                300,
+                70 + ((i - 1) % 30) * 22,
+            ),
+        );
+    }
+
+    let backend =
+        FakeBackend::new(nodes, vec![(0, false)]).with_base_read_delay(Duration::from_millis(2));
+    let snap = walk_tree(
+        &backend,
+        1,
+        "Slow App",
+        geom,
+        FormatCaps::default(),
+        Instant::now() + Duration::from_millis(40),
+    )
+    .unwrap();
+
+    assert!(snap.upstream_truncated);
+    assert_eq!(
+        snap.upstream_truncation_reason,
+        Some(TruncationReason::Timeout)
+    );
+    let reads = backend.base_reads.load(Ordering::Relaxed);
+    assert!(
+        reads < 450,
+        "deadline must stop traversal before reading all 450 children, got {reads} base reads"
+    );
 }
