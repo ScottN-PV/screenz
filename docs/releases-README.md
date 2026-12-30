@@ -46,7 +46,7 @@ After the first install, Screenz opens a short Welcome window once to show where
 
 - Captures stay on your computer unless you explicitly configure and share them to your own S3 / R2 bucket (off by default; zero network traffic from the resident app).
 - The optional local MCP server (off by default) gives screenshots and captures from History to the AI client that you connect. That client can send them to its AI service. Screenz itself uploads nothing for this function.
-- The window text that an agent asks for goes to that agent only. Screenz does not store it. A password field shows `<redacted>`, and text that Screenz recognizes as a secret (keys, tokens, passwords) is replaced by a marker. This filter cannot find every secret.
+- The window text that an agent asks for goes to that agent only. Screenz does not store it. When Screenz reads a window through Windows UI Automation, a password field shows `<redacted>`. Text recognition on the picture cannot identify password fields. Text that Screenz recognizes as a secret (keys, tokens, passwords) is replaced by a marker. This filter cannot find every secret.
 - The text search stores the recognized text of each capture in a small file beside that capture, on your computer only. Screenz sends this text nowhere. When you turn off **Settings > History > Find captures by their text**, Screenz deletes these files.
 - Screenz sends no telemetry and no personal data.
 - The update check reads two small files (`latest.json` and `latest.json.sig`) from GitHub over HTTPS with cookies and authentication disabled, and sends nothing else. When a verified newer release is found, Screenz downloads the installer (verified by SHA-256) and installs it only when you choose to update.
