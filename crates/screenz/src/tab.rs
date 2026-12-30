@@ -93,8 +93,9 @@ pub const APPLY: u32 = WM_APP + 102;
 pub const WELCOME: u32 = WM_APP + 103;
 pub const SHARE_NOTICE: u32 = WM_APP + 104;
 pub const SHARE_CONFIRM: u32 = WM_APP + 105;
+pub const POLICY_CHANGED: u32 = WM_APP + 106;
 const COMMANDS: [Command; 3] = [Command::Region, Command::Scroll, Command::History];
-const SHARE_HOTKEY_ID: i32 = 38;
+pub(crate) const SHARE_HOTKEY_ID: i32 = 38;
 const ESC: i32 = 2;
 const MOD_MASK: u32 = MOD_ALT.0 | MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_WIN.0;
 
@@ -711,6 +712,7 @@ pub enum Event {
     Apply,
     ShareNotice,
     ShareConfirm,
+    PolicyChanged,
     SignOutCancelled,
     TrayMenu(Point),
     Locate,
@@ -1087,6 +1089,8 @@ impl OpenCache {
 struct State {
     ids: Cell<[i32; 3]>,
     share_id: Cell<i32>,
+    #[cfg(test)]
+    share_hotkey_syncs: Cell<usize>,
     click: Cell<usize>,
     taskbar: Cell<u32>,
     tray_dirty: Cell<bool>,
@@ -1164,6 +1168,7 @@ pub struct Tab {
     motion: Motion,
     timer_active: bool,
     pressed: Option<Zone>,
+    smoke: bool,
 }
 
 fn escapes(c: &Config) -> Vec<HOT_KEY_MODIFIERS> {
@@ -1453,6 +1458,8 @@ impl Tab {
         let state = Box::new(State {
             ids: Cell::default(),
             share_id: Cell::new(0),
+            #[cfg(test)]
+            share_hotkey_syncs: Cell::new(0),
             click: Cell::new(config.tray_click),
             taskbar: Default::default(),
             tray_dirty: Default::default(),
@@ -1517,14 +1524,24 @@ impl Tab {
                 motion,
                 timer_active: false,
                 pressed: None,
+                smoke,
             };
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const *tab.state) as isize);
             let _ = screenz_win::exclude_window_from_capture(hwnd)?;
             if !smoke {
-                for (index, text) in config_keys(&tab.config).enumerate() {
-                    if let Some((mods, key)) = text {
-                        let id = 32 + index as i32;
-                        let ok = RegisterHotKey(Some(hwnd), id, mods, key).is_ok();
+                let policy = crate::policy::cached();
+                for (id, mods, key) in planned_hotkeys(&tab.config, &policy) {
+                    let ok = RegisterHotKey(Some(hwnd), id, mods, key).is_ok();
+                    if id == SHARE_HOTKEY_ID {
+                        if ok {
+                            tab.state.share_id.set(SHARE_HOTKEY_ID);
+                        }
+                        crate::log::record(format!(
+                            "share_hotkey={} registered={ok}",
+                            tab.config.share.capture_share_key
+                        ));
+                    } else if (32..35).contains(&id) {
+                        let index = (id - 32) as usize;
                         if ok {
                             let mut ids = tab.state.ids.get();
                             ids[index] = id;
@@ -1536,23 +1553,39 @@ impl Tab {
                         ));
                     }
                 }
-                tab.sync_share_hotkey(&tab.config);
             }
             Ok(tab)
         }
     }
+    pub(crate) fn is_smoke(&self) -> bool {
+        self.smoke
+    }
+    #[cfg(test)]
+    pub(crate) fn share_hotkey_sync_count_for_test(&self) -> usize {
+        self.state.share_hotkey_syncs.get()
+    }
+    #[cfg(test)]
+    pub(crate) fn push_event_for_test(&self, event: Event) {
+        self.state.events.borrow_mut().push_back(event);
+    }
+    pub fn refresh_share_hotkey(&self) {
+        self.sync_share_hotkey(&self.config);
+    }
     fn sync_share_hotkey(&self, c: &Config) {
+        #[cfg(test)]
+        self.state
+            .share_hotkey_syncs
+            .set(self.state.share_hotkey_syncs.get() + 1);
+        if self.smoke {
+            return;
+        }
         let old = self.state.share_id.replace(0);
         if old != 0 {
             unsafe {
                 let _ = UnregisterHotKey(Some(self.hwnd), old);
             }
         }
-        if c.hotkeys
-            && c.share.enabled
-            && !c.share.capture_share_key.is_empty()
-            && let Some((mods, vk)) = shortcut(&c.share.capture_share_key)
-        {
+        if let Some((mods, vk)) = planned_share_hotkey(c, &crate::policy::cached()) {
             let ok = unsafe { RegisterHotKey(Some(self.hwnd), SHARE_HOTKEY_ID, mods, vk).is_ok() };
             if ok {
                 self.state.share_id.set(SHARE_HOTKEY_ID);
@@ -2611,6 +2644,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_SETTINGCHANGE if wp.0 == SPI_SETCLIENTAREAANIMATION.0 as usize => {
                 Some(Event::AnimChanged)
             }
+            WM_SETTINGCHANGE => Some(Event::PolicyChanged),
+            POLICY_CHANGED => Some(Event::PolicyChanged),
             WM_DPICHANGED | WM_DISPLAYCHANGE => {
                 s.tray_dirty.set(true);
                 Some(Event::Resize)
@@ -2641,6 +2676,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     (Event::Drag(_), Some(Event::Drag(_)))
                         | (Event::History, Some(Event::History))
                         | (Event::Tick, Some(Event::Tick))
+                        | (Event::PolicyChanged, Some(Event::PolicyChanged))
                 ) || msg == tray::CALLBACK
                     && matches!(
                         (&event, events.back()),
@@ -3308,6 +3344,37 @@ fn tab_pixel(view: View, vis_pt: Point) -> [u8; 4] {
     }
 
     premul_bgra(rgb, alpha)
+}
+
+pub(crate) fn planned_share_hotkey(
+    c: &Config,
+    policy: &crate::policy::Policy,
+) -> Option<(HOT_KEY_MODIFIERS, u32)> {
+    if !policy.disable_sharing
+        && c.hotkeys
+        && c.share.enabled
+        && !c.share.capture_share_key.is_empty()
+    {
+        shortcut(&c.share.capture_share_key)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn planned_hotkeys(
+    c: &Config,
+    policy: &crate::policy::Policy,
+) -> Vec<(i32, HOT_KEY_MODIFIERS, u32)> {
+    let mut out = Vec::new();
+    for (index, text) in config_keys(c).enumerate() {
+        if let Some((mods, key)) = text {
+            out.push((32 + index as i32, mods, key));
+        }
+    }
+    if let Some((mods, vk)) = planned_share_hotkey(c, policy) {
+        out.push((SHARE_HOTKEY_ID, mods, vk));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -5396,5 +5463,61 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn share_hotkey_decision_respects_policy_cache_and_returns_after_refresh() {
+        use crate::policy::{PolicyHive, test_support::TestPolicyGuard};
+
+        let guard = TestPolicyGuard::new();
+        let cfg = Config {
+            hotkeys: true,
+            share: crate::share::ShareConfig {
+                enabled: true,
+                endpoint: "https://example.com".into(),
+                bucket: "bucket".into(),
+                capture_share_key: "Ctrl+Shift+Alt+F12".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 1. Policy off -> capture-and-share hotkey is in the planned registration list.
+        let _ = crate::policy::refresh();
+        let list_allowed = planned_hotkeys(&cfg, &crate::policy::cached());
+        assert!(
+            list_allowed.iter().any(|&(id, _, _)| id == SHARE_HOTKEY_ID),
+            "capture-and-share hotkey must be planned when DisableSharing=0"
+        );
+        assert!(
+            list_allowed.iter().any(|&(id, _, _)| id == 32),
+            "normal capture hotkey must remain planned"
+        );
+
+        // 2. Policy DisableSharing=1 + refresh -> capture-and-share entry is absent.
+        guard.set_dword(PolicyHive::Hklm, "DisableSharing", 1);
+        let (_, changed) = crate::policy::refresh();
+        assert!(changed);
+        let list_blocked = planned_hotkeys(&cfg, &crate::policy::cached());
+        assert!(
+            !list_blocked.iter().any(|&(id, _, _)| id == SHARE_HOTKEY_ID),
+            "capture-and-share hotkey must be omitted when DisableSharing=1"
+        );
+        assert!(
+            list_blocked.iter().any(|&(id, _, _)| id == 32),
+            "normal capture hotkey must still be planned when DisableSharing=1"
+        );
+
+        // 3. Policy lifted (DisableSharing=0) + refresh -> capture-and-share entry returns.
+        guard.set_dword(PolicyHive::Hklm, "DisableSharing", 0);
+        let (_, changed2) = crate::policy::refresh();
+        assert!(changed2);
+        let list_restored = planned_hotkeys(&cfg, &crate::policy::cached());
+        assert!(
+            list_restored
+                .iter()
+                .any(|&(id, _, _)| id == SHARE_HOTKEY_ID),
+            "capture-and-share hotkey must return after DisableSharing is lifted and cache refreshed"
+        );
     }
 }

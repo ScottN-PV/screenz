@@ -89,24 +89,54 @@ pub fn load(folder: &Folder, key: Key) -> Loaded {
         ..Default::default()
     }
 }
-// The save worker and the preview decoder write edits. Serialize the revision
+#[cfg(test)]
+pub fn encode_marks(key: Key, doc: &Doc, thumb: u64) -> Result<Vec<u8>> {
+    encode(key, doc, thumb)
+}
+pub fn decode_validated(key: Key, bytes: &[u8]) -> Option<Loaded> {
+    decode(key, bytes)
+}
+pub fn with_edit_write_lock<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = EDIT_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+// The save worker, preview decoder, and flat-file rename gate serialize the revision
 // check with the commit, never with image decoding or rendering.
 static EDIT_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-pub fn cache_preview(folder: &Folder, key: Key, data: &Loaded, thumb: &[u8]) -> Result<()> {
-    if data.damaged || data.thumbnail.is_none() {
-        return Ok(());
+pub fn cache_preview(
+    folder: &Folder,
+    key: Key,
+    data: &Loaded,
+    thumb: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    if data.damaged || data.thumbnail.is_none() || data.doc.0.is_empty() {
+        return Ok(None);
     }
     let bytes = encode(key, &data.doc, hash(thumb))?;
     let _guard = EDIT_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    if folder.has_permanent_pending(key.ticks) {
+        return Ok(None);
+    }
     let Some(current) = folder.read_marks(key)? else {
-        return Ok(());
+        return Ok(None);
     };
     if decode(key, &current).is_some_and(|d| d.doc == data.doc && d.thumbnail == data.thumbnail) {
         folder.write_edits(key, &bytes, Some(thumb))?;
+        return Ok(Some(bytes));
     }
+    Ok(None)
+}
+#[cfg(test)]
+pub fn save(folder: &Folder, key: Key, doc: &Doc, image: Option<&Bgra8Image>) -> Result<()> {
+    let _ = save_returning_marks(folder, key, doc, image)?;
     Ok(())
 }
-pub fn save(folder: &Folder, key: Key, doc: &Doc, image: Option<&Bgra8Image>) -> Result<()> {
+pub fn save_returning_marks(
+    folder: &Folder,
+    key: Key,
+    doc: &Doc,
+    image: Option<&Bgra8Image>,
+) -> Result<Option<Vec<u8>>> {
     if !doc.valid(bounds(key)) {
         return Err("invalid edit".into());
     }
@@ -120,13 +150,26 @@ pub fn save(folder: &Folder, key: Key, doc: &Doc, image: Option<&Bgra8Image>) ->
     } else {
         None
     };
+    if doc.0.is_empty() {
+        for wait in [10, 25, 50, 0] {
+            match commit_clear(folder, key, thumb.as_deref()) {
+                Err(err) if wait != 0 && busy(err.as_ref()) => {
+                    std::thread::sleep(std::time::Duration::from_millis(wait));
+                }
+                Ok(()) => return Ok(None),
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!()
+    }
     let bytes = encode(key, doc, thumb.as_deref().map_or(0, hash))?;
     for wait in [10, 25, 50, 0] {
         match commit(folder, key, &bytes, thumb.as_deref()) {
             Err(err) if wait != 0 && busy(err.as_ref()) => {
                 std::thread::sleep(std::time::Duration::from_millis(wait));
             }
-            r => return r,
+            Ok(()) => return Ok(Some(bytes)),
+            Err(err) => return Err(err),
         }
     }
     unreachable!()
@@ -143,12 +186,27 @@ fn busy(err: &(dyn std::error::Error + 'static)) -> bool {
 }
 fn commit(folder: &Folder, key: Key, bytes: &[u8], thumb: Option<&[u8]>) -> Result<()> {
     let _guard = EDIT_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    if folder.has_permanent_pending(key.ticks) {
+        return Err("permanent edit in progress".into());
+    }
     if let Some(previous) = folder.read_marks(key)?
         && decode(key, &previous).is_none()
     {
         return Err("unsupported marks file".into());
     }
     folder.write_edits(key, bytes, thumb)
+}
+fn commit_clear(folder: &Folder, key: Key, thumb: Option<&[u8]>) -> Result<()> {
+    let _guard = EDIT_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    if folder.has_permanent_pending(key.ticks) {
+        return Err("permanent edit in progress".into());
+    }
+    if let Some(previous) = folder.read_marks(key)?
+        && decode(key, &previous).is_none()
+    {
+        return Err("unsupported marks file".into());
+    }
+    folder.clear_edits(key, thumb)
 }
 impl Loaded {
     pub fn matches_thumbnail(&self, bytes: &[u8]) -> bool {

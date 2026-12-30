@@ -20,12 +20,15 @@ pub struct Item {
     pub area: Area,
     label: String,
     pub(super) style: Style,
+    pub disabled: bool,
 }
 struct Row {
     top: i32,
     height: i32,
     x: i32,
     right: i32,
+    title_right: i32,
+    header_buttons: bool,
     title: String,
     detail: String,
 }
@@ -83,7 +86,13 @@ impl Page {
             area,
             label: label.into(),
             style,
+            disabled: false,
         })
+    }
+    pub fn lock_from(&mut self, start: usize) {
+        for item in &mut self.items[start..] {
+            item.disabled = true;
+        }
     }
     pub fn row(&mut self, title: &str, detail: &str, h: i32, switch: Option<(Action, bool)>) {
         let y = self.y;
@@ -92,6 +101,8 @@ impl Page {
             height: h,
             x: if switch.is_some() { 214 } else { 168 },
             right: W - 20,
+            title_right: W - 20,
+            header_buttons: false,
             title: title.into(),
             detail: detail.into(),
         });
@@ -110,21 +121,36 @@ impl Page {
         let mut x = W - 20 - total;
         let row = self.rows.last_mut().unwrap();
         row.right = x - 10;
+        row.title_right = row.right;
         let y = row.top + row.height / 2 - 14;
         for &(action, label, w, on) in items {
             self.add(action, label, Area::new(x, y, w, 28), Style::Chip(on));
             x += w + 6;
         }
     }
+    pub fn header_buttons(&mut self, items: &[(Action, &str, i32)]) {
+        let total = items.iter().map(|a| a.2 + 6).sum::<i32>() - 6;
+        let mut x = W - 20 - total;
+        let row = self.rows.last_mut().unwrap();
+        row.title_right = x - 10;
+        row.header_buttons = true;
+        let y = row.top + 4;
+        for &(action, label, w) in items {
+            self.add(action, label, Area::new(x, y, w, 26), Style::Button);
+            x += w + 6;
+        }
+    }
     pub fn field(&mut self, a: Action, s: &str, x: i32, off: i32, w: i32) {
         let row = self.rows.last_mut().unwrap();
         row.right = row.right.min(x - 10);
+        row.title_right = row.right;
         let y = row.top + row.height / 2 - 14 + off;
         self.add(a, s, Area::new(x, y, w, 28), Style::Field)
     }
     pub fn button(&mut self, a: Action, s: &str, w: i32) {
         let row = self.rows.last_mut().unwrap();
         row.right = W - w - 30;
+        row.title_right = row.right;
         let y = row.top + row.height / 2 - 14;
         self.add(a, s, Area::new(W - w - 20, y, w, 28), Style::Button)
     }
@@ -240,9 +266,14 @@ impl Page {
         for r in &self.rows {
             s.fill(rect(168, r.top, 596, 1), CARD, 0);
             let lines = r.detail.lines().count() as i32;
-            let y = r.top + (r.height - 21 - lines * 18) / 2;
+            let (title_y, detail_y) = if r.header_buttons {
+                (r.top + 7, r.top + 31)
+            } else {
+                let y = r.top + (r.height - 21 - lines * 18) / 2;
+                (y, y + 21)
+            };
             s.text(
-                rect(r.x, y, r.right - r.x, 21),
+                rect(r.x, title_y, r.title_right - r.x, 21),
                 &r.title,
                 d(14),
                 WHITE,
@@ -251,7 +282,7 @@ impl Page {
             );
             for (i, line) in r.detail.lines().enumerate() {
                 s.text(
-                    rect(r.x, y + 21 + i as i32 * 18, r.right - r.x, 18),
+                    rect(r.x, detail_y + i as i32 * 18, r.right - r.x, 18),
                     line,
                     d(12),
                     DIM,
@@ -266,15 +297,23 @@ impl Page {
             let editing = m.editing.as_ref().filter(|(id, _)| *id == item.action);
             let (fill, ink, weight, align, radius) = match item.style {
                 Style::Toggle(on) => {
-                    s.fill(r, if on { 0x0f8a8a } else { 0x314d69 }, d(6));
+                    let track = if item.disabled {
+                        0x314d69
+                    } else if on {
+                        0x0f8a8a
+                    } else {
+                        0x314d69
+                    };
+                    let knob = if item.disabled { DIM } else { 0xffffff };
+                    s.fill(r, track, d(6));
                     let knob_r = d(14) as f32 * 0.5;
-                    let kx = if on {
+                    let kx = if on && !item.disabled {
                         r.right() as f32 - d(3) as f32 - knob_r
                     } else {
                         r.x as f32 + d(3) as f32 + knob_r
                     };
                     let ky = r.y as f32 + r.h as f32 * 0.5;
-                    s.fill_circle(kx, ky, knob_r, 0xffffff);
+                    s.fill_circle(kx, ky, knob_r, knob);
                     continue;
                 }
                 Style::Dot([red, g, b]) => {
@@ -298,13 +337,14 @@ impl Page {
                     DT_LEFT,
                     d(8),
                 ),
+                Style::Button if item.disabled => (CARD, DIM, 600, DT_CENTER, d(8)),
                 Style::Button if item.action == Install => (0xffb020, BG, 600, DT_CENTER, d(8)),
                 Style::Button => (0x24538f, WHITE, 600, DT_CENTER, d(8)),
                 Style::Field => {
                     s.fill(r, 0x0a192a, d(6));
                     s.stroke_rect(
                         r,
-                        if editing.is_some() {
+                        if editing.is_some() && !item.disabled {
                             0x7fb0ff
                         } else {
                             0x314d69
@@ -339,12 +379,19 @@ impl Page {
                     } else {
                         r
                     };
-                    s.text(inset_r, text, d(13), WHITE, 400, field_align);
+                    s.text(
+                        inset_r,
+                        text,
+                        d(13),
+                        if item.disabled { DIM } else { WHITE },
+                        400,
+                        field_align,
+                    );
                     continue;
                 }
                 Style::Chip(on) => (
-                    if on { 0x24538f } else { CARD },
-                    if on { WHITE } else { DIM },
+                    if on && !item.disabled { 0x24538f } else { CARD },
+                    if on && !item.disabled { WHITE } else { DIM },
                     400,
                     DT_CENTER,
                     d(8),

@@ -38,6 +38,9 @@ pub struct Status {
 }
 impl Status {
     pub fn button(&self) -> Option<String> {
+        if crate::policy::cached().disable_update_check {
+            return None;
+        }
         (!self.version.is_empty()).then(|| format!("Update to {}", self.version))
     }
     pub fn is_global_notice(&self) -> bool {
@@ -92,7 +95,9 @@ fn snapshot(consume_failed: bool) -> Result<Status> {
     if let Ok(time) = store.read("checked", 32) {
         status.last = String::from_utf8(time)?;
     }
-    if let Ok((r, _)) = store.ready() {
+    if !crate::policy::current().disable_update_check
+        && let Ok((r, _)) = store.ready()
+    {
         status.version = r.version;
         status.notes = r.notes;
     }
@@ -149,6 +154,10 @@ pub struct Client {
     mta_failed: bool,
     auto: bool,
     check_due: bool,
+    #[cfg(test)]
+    last_timer_ms: Option<u32>,
+    #[cfg(test)]
+    schedule_calls: usize,
 }
 const FIRST_CHECK_MS: u32 = 60_000;
 const PERIODIC_CHECK_MS: u32 = 6 * 3600 * 1000;
@@ -188,13 +197,58 @@ impl Client {
     }
     fn schedule(&mut self, tab: &crate::Tab, delay_ms: u32) {
         self.auto = tab.config.updates;
+        let blocked = crate::policy::cached().disable_update_check;
+        #[cfg(test)]
+        {
+            self.schedule_calls += 1;
+            self.last_timer_ms = (self.auto && !blocked).then_some(delay_ms);
+        }
         unsafe {
-            if self.auto {
+            if self.auto && !blocked {
                 SetTimer(Some(tab.hwnd), TIMER, delay_ms, None);
             } else {
                 let _ = KillTimer(Some(tab.hwnd), TIMER);
                 self.check_due = false;
             }
+        }
+    }
+    pub fn sync_policy(&mut self, tab: &mut crate::Tab) -> Result<()> {
+        if self.enabled {
+            self.schedule(tab, FIRST_CHECK_MS);
+            if self.active.is_none() && !crate::policy::cached().disable_update_check {
+                let _ = self.start(Work::Load);
+            }
+        }
+        tab.update_icon()?;
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn configure_for_policy_test(
+        &mut self,
+        tab: &crate::Tab,
+        delay_ms: u32,
+        notice_until: Option<Instant>,
+    ) {
+        self.enabled = true;
+        self.schedule(tab, delay_ms);
+        self.notice_until = notice_until;
+    }
+    #[cfg(test)]
+    pub(crate) fn last_timer_ms_for_test(&self) -> Option<u32> {
+        self.last_timer_ms
+    }
+    #[cfg(test)]
+    pub(crate) fn schedule_calls_for_test(&self) -> usize {
+        self.schedule_calls
+    }
+    #[cfg(test)]
+    pub(crate) fn notice_until_for_test(&self) -> Option<Instant> {
+        self.notice_until
+    }
+    #[cfg(test)]
+    pub(crate) fn join_active_for_test(&mut self) {
+        if let Some((_, job)) = self.active.take() {
+            let _ = job.join();
         }
     }
     fn begin_action(&mut self, work: Work) -> Status {
@@ -215,12 +269,17 @@ impl Client {
     fn start(&mut self, work: Work) -> Result<()> {
         let next = self.begin_action(work);
         let version = next.version.clone();
+        let policy_inherit = crate::policy::capture_for_worker();
         let job = thread::Builder::new()
             .name("Update status".into())
             .spawn(move || {
+                let _policy_guard = crate::policy::install_for_worker(policy_inherit);
                 let result = (|| -> Result<Status> {
                     match work {
                         Work::Check { manual } => {
+                            if crate::policy::current().disable_update_check {
+                                return Err(crate::policy::UPDATES_MANAGED_MESSAGE.into());
+                            }
                             let exe = installed_path()?;
                             let mut cmd = std::process::Command::new(&exe);
                             cmd.arg("--update-check")
@@ -243,6 +302,9 @@ impl Client {
                         Work::Install => {
                             if ENDING.load(Ordering::Acquire) {
                                 return Err("sign-out".into());
+                            }
+                            if crate::policy::current().disable_update_check {
+                                return Err(crate::policy::UPDATES_MANAGED_MESSAGE.into());
                             }
                             let store = Store::open()?;
                             store.remove("failed");
@@ -303,6 +365,18 @@ impl Client {
                 return self.fail(why, from_window, tab);
             }
             return Ok(());
+        }
+        if crate::policy::current().disable_update_check {
+            if msg == WM_TIMER {
+                unsafe {
+                    let _ = KillTimer(Some(tab.hwnd), TIMER);
+                }
+                self.check_due = false;
+                return Ok(());
+            }
+            if matches!(msg, CHECK | INSTALL) {
+                return self.fail(crate::policy::UPDATES_MANAGED_MESSAGE, param != 0, tab);
+            }
         }
         if !self.enabled {
             if msg == WM_TIMER {
@@ -450,6 +524,10 @@ impl Client {
                 {
                     return self.fail("Save your captures first.", from_window, tab);
                 }
+                if crate::policy::current().disable_update_check {
+                    self.check_due = false;
+                    return self.fail(crate::policy::UPDATES_MANAGED_MESSAGE, from_window, tab);
+                }
                 self.start(Work::Install)?;
             } else if Instant::now() >= end {
                 let from_window = self.closing_from_window;
@@ -490,7 +568,12 @@ impl Client {
                 Err(e) => {
                     crate::log::record(format!("update: {e}"));
                     if work != Work::Confirm && !ENDING.load(Ordering::Acquire) {
-                        self.fail("Update failed. Try again.", false, tab)?;
+                        let msg = if e.contains(crate::policy::UPDATES_MANAGED_MESSAGE) {
+                            crate::policy::UPDATES_MANAGED_MESSAGE
+                        } else {
+                            "Update failed. Try again."
+                        };
+                        self.fail(msg, false, tab)?;
                     }
                 }
             }
@@ -503,7 +586,13 @@ impl Client {
         {
             self.check_due = false;
             if self.auto {
-                self.start(Work::Check { manual: false })?;
+                if crate::policy::current().disable_update_check {
+                    unsafe {
+                        let _ = KillTimer(Some(tab.hwnd), TIMER);
+                    }
+                } else {
+                    self.start(Work::Check { manual: false })?;
+                }
             }
         }
         Ok(())
@@ -811,6 +900,116 @@ mod tests {
             "start_deferred_ocr must run at most once"
         );
         history.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn update_policy_blocks_network_requests_and_waiting_update_install() -> Result<()> {
+        use crate::policy::{PolicyHive, UPDATES_MANAGED_MESSAGE, test_support::TestPolicyGuard};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize},
+        };
+
+        let guard = TestPolicyGuard::new();
+
+        // Start a local fake update HTTP server counting incoming connections.
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        listener.set_nonblocking(true)?;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let r = Arc::clone(&requests);
+        let s = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            while !s.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf);
+                        r.fetch_add(1, Ordering::AcqRel);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        );
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Policy off: loopback request reaches the fake server.
+        let ok = super::http::get_from_loopback(port, "latest.json", 64)?;
+        assert_eq!(ok, b"ok");
+        assert_eq!(requests.load(Ordering::Acquire), 1);
+
+        // Policy on: zero network requests, and waiting downloaded updates are never applied.
+        guard.set_dword(PolicyHive::Hklm, "DisableUpdateCheck", 1);
+        requests.store(0, Ordering::Release);
+
+        let http_err = super::http::get_from_loopback(port, "latest.json", 64)
+            .expect_err("http::get must refuse under DisableUpdateCheck");
+        assert!(http_err.to_string().contains(UPDATES_MANAGED_MESSAGE));
+
+        let check_err = crate::update::check().expect_err("update::check must refuse");
+        assert!(check_err.to_string().contains(UPDATES_MANAGED_MESSAGE));
+
+        let apply_err = super::apply::run("9.9.9").expect_err("apply::run must refuse");
+        assert!(apply_err.to_string().contains(UPDATES_MANAGED_MESSAGE));
+
+        // Status::button hides any waiting update in tray and settings (uses cache).
+        let _ = crate::policy::refresh();
+        let waiting = Status {
+            version: "9.9.9".into(),
+            notes: "Ready".into(),
+            ..Default::default()
+        };
+        assert_eq!(waiting.button(), None);
+
+        let mut tab = crate::Tab::new(QpcClock::new()?, Config::default(), true)?;
+        let shared = crate::history::Shared::default();
+        let _status = set_status_for_test(waiting);
+        let mut client = Client {
+            enabled: true,
+            auto: true,
+            ..Default::default()
+        };
+
+        // Manual check, manual install, timer check, and queued install after closing all refuse.
+        client.action(CHECK, 1, &mut tab, &shared)?;
+        assert!(client.active.is_none());
+        assert_eq!(status().notice, UPDATES_MANAGED_MESSAGE);
+
+        client.action(INSTALL, 1, &mut tab, &shared)?;
+        assert!(client.active.is_none());
+        assert!(client.closing.is_none());
+        assert_eq!(status().notice, UPDATES_MANAGED_MESSAGE);
+
+        client.action(WM_TIMER, 0, &mut tab, &shared)?;
+        assert!(!client.check_due);
+        assert!(client.active.is_none());
+
+        client.check_due = true;
+        client.closing = Some(Instant::now() + Duration::from_secs(6));
+        client.tick(&mut tab, &shared, true)?;
+        assert!(client.active.is_none());
+        assert!(client.closing.is_none());
+        assert!(!client.check_due);
+        assert_eq!(status().notice, UPDATES_MANAGED_MESSAGE);
+
+        assert_eq!(
+            requests.load(Ordering::Acquire),
+            0,
+            "zero HTTP requests may reach the update endpoint when DisableUpdateCheck=1"
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
         Ok(())
     }
 }

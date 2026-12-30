@@ -6,6 +6,3 @@ contact_links:
   - name: Suggest an idea
     url: https://github.com/ScottN-PV/screenz/discussions/categories/ideas
     about: Ideas and requests go to Discussions. Look for your idea there first and upvote it
-  - name: Report a security vulnerability
-    url: https://github.com/ScottN-PV/screenz/security/advisories/new
-    about: Privately report a security issue through GitHub Security Advisories

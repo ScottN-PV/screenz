@@ -264,6 +264,8 @@ pub struct ResolvedInput {
     pub scale: Option<f64>,
     pub origin: Option<[i32; 2]>,
     pub strict: bool,
+    pub edited: bool,
+    pub preloaded_png: Option<Vec<u8>>,
 }
 
 fn looks_like_file_path(raw: &str) -> bool {
@@ -302,18 +304,84 @@ pub(crate) fn resolve_agent_full_res(
         scale: entry.meta.scale,
         origin: entry.meta.origin,
         strict: true,
+        edited: false,
+        preloaded_png: None,
     })
 }
 
-fn is_direct_child_of_canonical_dir(file_path: &Path, dir: &Path) -> bool {
-    let Some(parent) = file_path.parent() else {
-        return false;
+fn parse_internal_history_part_key(
+    lower_name: &str,
+) -> Option<screenz_core::history_edits::CaptureKey> {
+    use screenz_core::history_edits::CaptureKey;
+    // Strip trailing `.<pid>.<seq>.part` if present.
+    let base = if let Some(stem) = lower_name.strip_suffix(".part")
+        && let Some((rest, seq)) = stem.rsplit_once('.')
+        && let Some((base, pid)) = rest.rsplit_once('.')
+        && !pid.is_empty()
+        && !seq.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && seq.bytes().all(|b| b.is_ascii_digit())
+    {
+        if let Some((key, _)) = CaptureKey::parse_png_name(base) {
+            return Some(key);
+        }
+        base
+    } else {
+        lower_name
     };
-    let (Ok(canon_parent), Ok(canon_dir)) = (fs::canonicalize(parent), fs::canonicalize(dir))
-    else {
-        return false;
-    };
-    canon_parent == canon_dir
+    if let Some(ticks) = screenz_core::history_edits::parse_permanent_pending_name(base) {
+        return Some(CaptureKey {
+            ticks,
+            width: 1,
+            height: 1,
+        });
+    }
+    if let Some(prefix) = base.strip_suffix(".thumb.png") {
+        let png_name = format!("{prefix}.png");
+        if let Some((key, false)) = CaptureKey::parse_png_name(&png_name) {
+            return Some(key);
+        }
+    }
+    for suffix in [".marks", ".ocr", ".ocr.busy", ".share"] {
+        if let Some(png_name) = base.strip_suffix(suffix)
+            && let Some((key, false)) = CaptureKey::parse_png_name(png_name)
+        {
+            return Some(key);
+        }
+    }
+    None
+}
+
+fn path_exists_or_error(path: &Path) -> bool {
+    !matches!(
+        fs::symlink_metadata(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+fn resolve_history_for_ops(
+    hdir: &Path,
+    core_key: screenz_core::history_edits::CaptureKey,
+    requested_flat: bool,
+) -> Result<ResolvedInput, (u8, String)> {
+    match history::resolve_history_capture_with_bytes(hdir, core_key, MAX_PNG_FILE_BYTES) {
+        Ok(resolved) => {
+            if !resolved.edited && requested_flat {
+                return Err((1, history::edits_not_ready_text()));
+            }
+            Ok(ResolvedInput {
+                label: resolved.path.to_string_lossy().into_owned(),
+                path: resolved.path,
+                source_id: None,
+                scale: None,
+                origin: None,
+                strict: true,
+                edited: resolved.edited,
+                preloaded_png: resolved.png_bytes,
+            })
+        }
+        Err(reason) => Err((1, history::edits_refusal_text(reason))),
+    }
 }
 
 /// Resolves `<id-or-file>` to the full-resolution source PNG without pruning or modifying any
@@ -328,6 +396,9 @@ pub fn resolve_input(
     if raw.is_empty() {
         return Err((2, "Input <id-or-file> cannot be empty.".into()));
     }
+    if history::has_stream_suffix(raw) {
+        return Err((1, "Alternate data stream paths are not supported.".into()));
+    }
     if !looks_like_file_path(raw) && !Path::new(raw).is_file() {
         match resolve_agent_full_res(agent_dir, raw, now_ticks, 0) {
             Ok(resolved) => return Ok(resolved),
@@ -335,18 +406,16 @@ pub fn resolve_input(
                 if raw.starts_with("screenz-")
                     && let Some(hdir) = history_dir
                 {
-                    let candidate = hdir.join(format!("{raw}.png"));
-                    if let Ok(meta) = fs::symlink_metadata(&candidate)
-                        && history::is_regular(&meta)
+                    let fname = format!("{raw}.png");
+                    if let Some((core_key, is_flat)) =
+                        screenz_core::history_edits::CaptureKey::parse_png_name(&fname)
                     {
-                        return Ok(ResolvedInput {
-                            label: candidate.to_string_lossy().into_owned(),
-                            path: candidate,
-                            source_id: None,
-                            scale: None,
-                            origin: None,
-                            strict: true,
-                        });
+                        let orig = hdir.join(core_key.original_name());
+                        if let Ok(meta) = fs::symlink_metadata(&orig)
+                            && history::is_regular(&meta)
+                        {
+                            return resolve_history_for_ops(hdir, core_key, is_flat);
+                        }
                     }
                 }
                 return Err((3, msg));
@@ -356,18 +425,159 @@ pub fn resolve_input(
     }
 
     let abs = history::resolve_full_path(Path::new(raw)).map_err(|e| (1, e))?;
-    let meta = fs::metadata(&abs).map_err(|e| {
+
+    // Open the target first, then ask Windows for its normalized final path on the open handle
+    // (resolving uppercase spelling, 8.3 short names, trailing dots/spaces, junctions, and symlinks).
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .open(Path::new(raw))
+    {
+        Ok(f) => f,
+        Err(e) => {
+            if let Some(raw_name) = abs.file_name().and_then(|n| n.to_str()) {
+                let cleaned = raw_name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+                if let Some((core_key, is_flat)) =
+                    screenz_core::history_edits::CaptureKey::parse_png_name(&cleaned)
+                {
+                    let in_history_dir = history_dir
+                        .and_then(|hdir| history::final_path_for_dir(hdir).ok())
+                        .is_some_and(|canon_hdir| {
+                            abs.parent()
+                                .and_then(|p| history::final_path_for_dir(p).ok())
+                                .is_some_and(|p| {
+                                    history::same_win_path_ignore_case(&p, &canon_hdir)
+                                })
+                        });
+                    if is_flat {
+                        // Missing `.flat.png` inside History while `.marks` or original exists ->
+                        // return `edits_not_ready` instead of a generic open error.
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            && in_history_dir
+                            && let Some(hdir) = history_dir
+                        {
+                            let orig = hdir.join(core_key.original_name());
+                            if history::verify_regular_file_handle(&orig).is_ok() {
+                                return resolve_history_for_ops(hdir, core_key, true);
+                            }
+                            return Err((1, history::edits_not_ready_text()));
+                        }
+                    } else if in_history_dir {
+                        if let Some(hdir) = history_dir {
+                            return resolve_history_for_ops(hdir, core_key, false);
+                        }
+                    } else if let Some(parent) = abs.parent()
+                        && (path_exists_or_error(&parent.join(core_key.marks_name()))
+                            || path_exists_or_error(
+                                &parent.join(core_key.permanent_pending_name()),
+                            ))
+                    {
+                        return resolve_history_for_ops(parent, core_key, false);
+                    }
+                }
+            }
+            return Err((
+                1,
+                format!("Cannot open input image '{}': {e}", abs.display()),
+            ));
+        }
+    };
+
+    let meta = file.metadata().map_err(|e| {
         (
             1,
-            format!("Cannot open input image '{}': {e}", abs.display()),
+            format!("Cannot read metadata for '{}': {e}", abs.display()),
         )
     })?;
     if !meta.is_file() {
         return Err((1, format!("Input path '{}' is not a file.", abs.display())));
     }
 
-    // Only inspect a sibling sidecar if `abs` is directly inside the real canonical `agent_dir`.
-    if let Some(sidecar) = agent::read_agent_sidecar_if_in_store(&abs, agent_dir) {
+    let final_path = history::final_path_for_file(&file).map_err(|e| {
+        (
+            1,
+            format!("Cannot resolve final path for '{}': {e}", abs.display()),
+        )
+    })?;
+    if history::has_stream_suffix(&final_path.to_string_lossy()) {
+        return Err((1, "Alternate data stream paths are not supported.".into()));
+    }
+
+    if let Some(hdir) = history_dir
+        && let Ok(canon_hdir) = history::final_path_for_dir(hdir)
+        && history::is_inside_win_dir_ignore_case(&final_path, &canon_hdir)
+    {
+        drop(file);
+        let direct_child = final_path
+            .parent()
+            .is_some_and(|p| history::same_win_path_ignore_case(p, &canon_hdir));
+        if direct_child
+            && let Some(file_name) = final_path.file_name().and_then(|n| n.to_str())
+            && let Some((core_key, is_flat)) =
+                screenz_core::history_edits::CaptureKey::parse_png_name(
+                    &file_name.to_ascii_lowercase(),
+                )
+        {
+            return resolve_history_for_ops(hdir, core_key, is_flat);
+        }
+        return Err((
+            1,
+            format!(
+                "Cannot read internal Screenz History file '{}'. Pass a History capture ID or capture PNG path.",
+                abs.display()
+            ),
+        ));
+    }
+
+    // Enforce edited-capture and internal-part rules regardless of how the History folder was
+    // reached (for example through a UNC share, `\\localhost\C$\...`, or a mapped drive letter):
+    // inspect the final filename and its sibling files in `final_path.parent()`.
+    #[cfg(test)]
+    run_after_open_alias_hook(&final_path);
+    let mut capture_sibling_check: Option<(
+        PathBuf,
+        String,
+        screenz_core::history_edits::CaptureKey,
+    )> = None;
+    if let Some(final_parent) = final_path.parent()
+        && let Some(raw_name) = final_path.file_name().and_then(|n| n.to_str())
+    {
+        let lower_name = raw_name.to_ascii_lowercase();
+        if let Some((core_key, is_flat)) =
+            screenz_core::history_edits::CaptureKey::parse_png_name(&lower_name)
+        {
+            if path_exists_or_error(&final_parent.join(core_key.marks_name()))
+                || path_exists_or_error(&final_parent.join(core_key.permanent_pending_name()))
+            {
+                drop(file);
+                return resolve_history_for_ops(final_parent, core_key, is_flat);
+            }
+            capture_sibling_check =
+                Some((final_parent.to_path_buf(), raw_name.to_owned(), core_key));
+        } else if let Some(core_key) = parse_internal_history_part_key(&lower_name)
+            && (path_exists_or_error(&final_parent.join(core_key.original_name()))
+                || path_exists_or_error(&final_parent.join(core_key.marks_name()))
+                || path_exists_or_error(&final_parent.join(core_key.permanent_pending_name())))
+        {
+            drop(file);
+            return Err((
+                1,
+                format!(
+                    "Cannot read internal Screenz History file '{}'. Pass a History capture ID or capture PNG path.",
+                    abs.display()
+                ),
+            ));
+        }
+    }
+
+    // Only inspect a sibling sidecar if the resolved file is directly inside the canonical `agent_dir`.
+    let display_final = history::strip_extended_prefix(&final_path);
+    if let Some(sidecar) = agent::read_agent_sidecar_if_in_store(&display_final, agent_dir) {
+        drop(file);
         if let Some(full_id) = &sidecar.source_id {
             return resolve_agent_full_res(agent_dir, full_id, now_ticks, 0);
         }
@@ -378,10 +588,64 @@ pub fn resolve_input(
             scale: sidecar.scale,
             origin: sidecar.origin,
             strict: true,
+            edited: false,
+            preloaded_png: None,
         });
     }
 
-    let strict = history_dir.is_some_and(|hdir| is_direct_child_of_canonical_dir(&abs, hdir));
+    // Decode from the exact already-open handle verified above.
+    // For capture-named files read via an alias/share path, re-verify handle identity + sibling
+    // marks/marker AFTER reading so a pre-opened FILE_SHARE_DELETE handle can never serve an old
+    // unredacted original after an overlapping permanent-edit job replaces or deletes it.
+    let mut file = file;
+    let bytes = history::read_open_file_ref_bounded(&mut file, meta.len(), MAX_PNG_FILE_BYTES)
+        .map_err(|e| (1, format!("Cannot read PNG file '{}': {e}", abs.display())))?;
+
+    if let Some((final_parent, raw_name, core_key)) = capture_sibling_check {
+        if path_exists_or_error(&final_parent.join(core_key.marks_name()))
+            || path_exists_or_error(&final_parent.join(core_key.permanent_pending_name()))
+        {
+            return Err((
+                1,
+                format!(
+                    "{} ({})",
+                    screenz_core::history_edits::EDITS_NOT_READY_MESSAGE,
+                    screenz_core::history_edits::EDITS_NOT_READY_CODE
+                ),
+            ));
+        }
+        let handle_id = history::file_identity(&file).map_err(|_| {
+            (
+                1,
+                format!(
+                    "{} ({})",
+                    screenz_core::history_edits::CAPTURE_UNREADABLE_MESSAGE,
+                    screenz_core::history_edits::CAPTURE_UNREADABLE_CODE
+                ),
+            )
+        })?;
+        let fresh_id =
+            history::open_path_identity(&final_parent.join(&raw_name)).map_err(|_| {
+                (
+                    1,
+                    format!(
+                        "{} ({})",
+                        screenz_core::history_edits::CAPTURE_UNREADABLE_MESSAGE,
+                        screenz_core::history_edits::CAPTURE_UNREADABLE_CODE
+                    ),
+                )
+            })?;
+        if handle_id.link_count == 0 || fresh_id.link_count == 0 || !handle_id.same_file(fresh_id) {
+            return Err((
+                1,
+                format!(
+                    "{} ({})",
+                    screenz_core::history_edits::CAPTURE_UNREADABLE_MESSAGE,
+                    screenz_core::history_edits::CAPTURE_UNREADABLE_CODE
+                ),
+            ));
+        }
+    }
 
     Ok(ResolvedInput {
         label: abs.to_string_lossy().into_owned(),
@@ -389,11 +653,13 @@ pub fn resolve_input(
         source_id: None,
         scale: None,
         origin: None,
-        strict,
+        strict: false,
+        edited: false,
+        preloaded_png: Some(bytes),
     })
 }
 
-const MAX_PNG_FILE_BYTES: u64 = 400 << 20;
+pub(crate) const MAX_PNG_FILE_BYTES: u64 = 400 << 20;
 
 fn decode_png_bytes(path: &Path, bytes: &[u8]) -> Result<Bgra8Image, (u8, String)> {
     png::decode_png_bgra(bytes).map_err(|e| {
@@ -437,6 +703,7 @@ pub struct SavedCapture {
 
 impl SavedCapture {
     pub fn to_json(&self) -> String {
+        let masked_source = crate::mask_secret_text(&self.source);
         let mut s = format!(
             "{{\"id\":{},\"path\":{},\"width\":{},\"height\":{},\"scale\":{},\"origin\":{},\"source\":{},\"time\":{},\"expires\":{}",
             json::format_opt_str(self.id.as_deref()),
@@ -445,7 +712,7 @@ impl SavedCapture {
             self.height,
             json::format_scale(Some(self.scale)),
             json::format_origin(self.origin),
-            json::escape(&self.source),
+            json::escape(&masked_source),
             json::escape(&self.time),
             json::format_opt_str(self.expires.as_deref()),
         );
@@ -887,7 +1154,9 @@ fn execute_crop_resolved_inner(
         )?;
     }
 
-    let full = if is_mcp || resolved.strict {
+    let full = if let Some(bytes) = &resolved.preloaded_png {
+        decode_png_bytes(&resolved.path, bytes)?
+    } else if is_mcp || resolved.strict {
         load_png_image_strict(&resolved.path)?
     } else {
         load_png_image_user(&resolved.path)?
@@ -1025,6 +1294,7 @@ fn execute_crop_resolved_inner(
 
         plain_paths.push(path.to_string_lossy().into_owned());
         if json_out {
+            let masked_label = crate::mask_secret_text(&resolved.label);
             let mut item = format!(
                 "{{\"id\":{},\"path\":{},\"width\":{},\"height\":{},\"x\":{},\"y\":{},\"origin\":{},\"source\":{},\"source_width\":{},\"source_height\":{},\"time\":{},\"expires\":{}",
                 json::format_opt_str(id.as_deref()),
@@ -1034,7 +1304,7 @@ fn execute_crop_resolved_inner(
                 rect.x,
                 rect.y,
                 json::format_origin(crop_origin),
-                json::escape(&resolved.label),
+                json::escape(&masked_label),
                 src_w,
                 src_h,
                 json::escape(&time),
@@ -1049,6 +1319,9 @@ fn execute_crop_resolved_inner(
             if is_mcp {
                 item.push_str(&format!(",\"inline\":{is_inline}"));
             }
+            if resolved.edited {
+                item.push_str(",\"edited\":true");
+            }
             item.push('}');
             json_items.push(item);
         }
@@ -1060,9 +1333,15 @@ fn execute_crop_resolved_inner(
     let text = if json_items.len() == 1 {
         json_items.pop().unwrap()
     } else {
+        let edited_field = if resolved.edited {
+            ",\"edited\":true"
+        } else {
+            ""
+        };
+        let masked_label = crate::mask_secret_text(&resolved.label);
         format!(
-            "{{\"source\":{},\"width\":{},\"height\":{},\"items\":[{}]}}",
-            json::escape(&resolved.label),
+            "{{\"source\":{},\"width\":{},\"height\":{}{edited_field},\"items\":[{}]}}",
+            json::escape(&masked_label),
             src_w,
             src_h,
             json_items.join(","),
@@ -1224,7 +1503,9 @@ fn execute_pages_resolved_inner(
     inline_max_total_bytes: usize,
     is_mcp: bool,
 ) -> Result<(String, Vec<OutputPng>), (u8, String)> {
-    let full = if is_mcp || resolved.strict {
+    let full = if let Some(bytes) = &resolved.preloaded_png {
+        decode_png_bytes(&resolved.path, bytes)?
+    } else if is_mcp || resolved.strict {
         load_png_image_strict(&resolved.path)?
     } else {
         load_png_image_user(&resolved.path)?
@@ -1380,10 +1661,16 @@ fn execute_pages_resolved_inner(
     if !json_out {
         return Ok((plain_paths.join("\n"), outputs));
     }
+    let edited_field = if resolved.edited {
+        ",\"edited\":true"
+    } else {
+        ""
+    };
+    let masked_label = crate::mask_secret_text(&resolved.label);
     Ok((
         format!(
-            "{{\"source\":{},\"width\":{src_w},\"height\":{src_h},\"pages\":[{}]}}",
-            json::escape(&resolved.label),
+            "{{\"source\":{},\"width\":{src_w},\"height\":{src_h}{edited_field},\"pages\":[{}]}}",
+            json::escape(&masked_label),
             json_pages.join(","),
         ),
         outputs,
@@ -1996,6 +2283,8 @@ mod tests {
             scale: Some(1.0),
             origin: Some([0, 0]),
             strict: true,
+            edited: false,
+            preloaded_png: None,
         };
 
         // MCP pages count cap error must NOT mention --out-dir.
@@ -2237,4 +2526,875 @@ mod tests {
         assert_eq!(writer_obj.as_object().unwrap()["height"].as_u32(), Some(60));
         drop(writer_handle);
     }
+
+    #[test]
+    fn cli_crop_and_pages_enforce_history_edits_on_uppercase_8_3_dot_ads_symlink_and_thumb() {
+        use screenz_core::history_edits::{
+            CaptureKey, MARKS_MAGIC, fnv1a_64, insert_png_marks_chunk, sha256,
+        };
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        let tmp = TempDir::new();
+        let history_dir = tmp.0.join("history");
+        let agent_dir = tmp.0.join("agent");
+        let out_dir = tmp.0.join("out");
+        let outside_dir = tmp.0.join("outside");
+        fs::create_dir_all(&history_dir).unwrap();
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let make_img_with_block = |w: u32, h: u32, block_bgra: [u8; 4]| -> Vec<u8> {
+            let mut img = Bgra8Image::new_zeroed(w, h).unwrap();
+            let stride = img.stride() as usize;
+            let data = img.pixels_mut();
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let px = if (8..28).contains(&x) && (8..28).contains(&y) {
+                        block_bgra
+                    } else {
+                        [220, 40, 20, 255]
+                    };
+                    let off = y * stride + x * 4;
+                    data[off..off + 4].copy_from_slice(&px);
+                }
+            }
+            png::encode_png_straight(&img).unwrap()
+        };
+
+        let has_red_pixel = |png_bytes: &[u8]| -> bool {
+            let img = png::decode_png_bgra(png_bytes).unwrap();
+            let stride = img.stride() as usize;
+            let data = img.pixels();
+            for y in 0..img.height() as usize {
+                for x in 0..img.width() as usize {
+                    let off = y * stride + x * 4;
+                    if data[off + 2] > 200 && data[off + 1] < 30 && data[off] < 30 {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        let key = CaptureKey {
+            ticks: 133_870_000_000_000_000,
+            width: 48,
+            height: 64,
+        };
+        let orig_png = make_img_with_block(48, 64, [0, 0, 255, 255]); // bright red secret
+        assert!(has_red_pixel(&orig_png));
+        let orig_path = history_dir.join(key.original_name());
+        fs::write(&orig_path, &orig_png).unwrap();
+
+        // Also write a .thumb.png containing the red block (simulating stale/unredacted thumb).
+        let thumb_path = history_dir.join(key.original_name().replace(".png", ".thumb.png"));
+        fs::write(&thumb_path, &orig_png).unwrap();
+
+        // Write blur mark + matching bound flat PNG (grey block, no red pixels).
+        let mut marks = MARKS_MAGIC.to_vec();
+        marks.extend(key.ticks.to_le_bytes());
+        marks.extend(0u64.to_le_bytes());
+        marks.extend(key.width.to_le_bytes());
+        marks.extend(key.height.to_le_bytes());
+        marks.extend(1u32.to_le_bytes());
+        marks.extend([5u8, 0, 1]);
+        for n in [8i32, 8, 28, 28, 0] {
+            marks.extend(n.to_le_bytes());
+        }
+        marks.extend(fnv1a_64(&marks).to_le_bytes());
+        fs::write(history_dir.join(key.marks_name()), &marks).unwrap();
+
+        let flat_raw = make_img_with_block(48, 64, [128, 128, 128, 255]);
+        assert!(!has_red_pixel(&flat_raw));
+        let flat_bound = insert_png_marks_chunk(&flat_raw, &sha256(&marks)).unwrap();
+        fs::write(history_dir.join(key.flat_name()), &flat_bound).unwrap();
+
+        let check_no_red_crop_and_pages = |label: &str, input: &str, must_refuse: bool| {
+            let crop_out = out_dir.join(format!("crop-{label}.png"));
+            let crop_res = execute_crop(
+                input,
+                &[BoxSpec {
+                    top: 0.0,
+                    left: 0.0,
+                    bottom: 1.0,
+                    right: 1.0,
+                }],
+                Units::Unit,
+                None,
+                Some(&crop_out),
+                true,
+                &agent_dir,
+                Some(&history_dir),
+                key.ticks + 100,
+            );
+            if must_refuse {
+                assert!(crop_res.is_err(), "{label}: crop must refuse {input}");
+                assert!(!crop_out.exists(), "{label}: refused crop wrote output");
+            } else {
+                let j = crop_res
+                    .unwrap_or_else(|e| panic!("{label}: crop must succeed on {input}, got {e:?}"));
+                assert!(
+                    j.contains("\"edited\":true"),
+                    "{label}: expected edited=true"
+                );
+                let bytes = fs::read(&crop_out).unwrap();
+                assert!(!has_red_pixel(&bytes), "{label}: crop leaked red pixel");
+            }
+
+            let pages_sub = out_dir.join(format!("pages-{label}"));
+            fs::create_dir_all(&pages_sub).unwrap();
+            let pages_res = execute_pages(
+                input,
+                32,
+                0,
+                None,
+                Some(&pages_sub),
+                true,
+                &agent_dir,
+                Some(&history_dir),
+                key.ticks + 101,
+            );
+            if must_refuse {
+                assert!(pages_res.is_err(), "{label}: pages must refuse {input}");
+            } else {
+                let j = pages_res.unwrap_or_else(|e| {
+                    panic!("{label}: pages must succeed on {input}, got {e:?}")
+                });
+                assert!(
+                    j.contains("\"edited\":true"),
+                    "{label}: expected edited=true"
+                );
+                for name in ["page-001.png", "page-002.png"] {
+                    let bytes = fs::read(pages_sub.join(name)).unwrap();
+                    assert!(!has_red_pixel(&bytes), "{label}: {name} leaked red pixel");
+                }
+            }
+        };
+
+        let orig_str = orig_path.to_string_lossy().into_owned();
+
+        // 1. Upper-case spelling -> serves flat pixels (never red).
+        check_no_red_crop_and_pages("upper", &orig_str.to_uppercase(), false);
+
+        // 2. Trailing dot -> serves flat pixels or refuses (never red).
+        check_no_red_crop_and_pages("trailing-dot", &format!("{orig_str}."), false);
+
+        // 3. ::$DATA alternate data stream -> refused (never red).
+        check_no_red_crop_and_pages("ads-data", &format!("{orig_str}::$DATA"), true);
+
+        // 4. .thumb.png inside History -> refused (never red).
+        check_no_red_crop_and_pages("thumb", &thumb_path.to_string_lossy(), true);
+
+        // 5. .marks inside History -> refused.
+        check_no_red_crop_and_pages(
+            "marks",
+            &history_dir.join(key.marks_name()).to_string_lossy(),
+            true,
+        );
+
+        // 6. 8.3 short name (skip explicitly if short names are disabled on this volume).
+        let wide: Vec<u16> = orig_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut short_buf = vec![0u16; 512];
+        let short_len = unsafe {
+            GetShortPathNameW(windows::core::PCWSTR(wide.as_ptr()), Some(&mut short_buf))
+        } as usize;
+        if short_len > 0 && short_len < short_buf.len() {
+            let short_path = OsString::from_wide(&short_buf[..short_len])
+                .to_string_lossy()
+                .into_owned();
+            if !short_path.eq_ignore_ascii_case(&orig_str) {
+                check_no_red_crop_and_pages("short-8-3", &short_path, false);
+            } else {
+                eprintln!(
+                    "SKIP 8.3 short-name subcase: 8.3 name generation is disabled on this volume"
+                );
+            }
+        } else {
+            eprintln!("SKIP 8.3 short-name subcase: GetShortPathNameW unavailable");
+        }
+
+        // 7. Symbolic link from outside folder -> serves flat pixels (skip explicitly if no privilege).
+        let link_path = outside_dir.join("outside-link.png");
+        match std::os::windows::fs::symlink_file(&orig_path, &link_path) {
+            Ok(()) => {
+                check_no_red_crop_and_pages("symlink", &link_path.to_string_lossy(), false);
+            }
+            Err(e) => {
+                eprintln!("SKIP symlink subcase: cannot create file symlink ({e})");
+            }
+        }
+    }
+
+    #[test]
+    fn cli_crop_and_pages_enforce_sibling_marks_outside_history_dir_and_via_localhost_share() {
+        use screenz_core::history_edits::{
+            CaptureKey, EDITS_NOT_READY_CODE, MARKS_MAGIC, fnv1a_64, insert_png_marks_chunk, sha256,
+        };
+
+        let tmp = TempDir::new();
+        let other_history_dir = tmp.0.join("other-history");
+        let capture_dir = tmp.0.join("unmatched-folder");
+        let agent_dir = tmp.0.join("agent");
+        let out_dir = tmp.0.join("out");
+        fs::create_dir_all(&other_history_dir).unwrap();
+        fs::create_dir_all(&capture_dir).unwrap();
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let make_img_with_block = |w: u32, h: u32, block_bgra: [u8; 4]| -> Vec<u8> {
+            let mut img = Bgra8Image::new_zeroed(w, h).unwrap();
+            let stride = img.stride() as usize;
+            let data = img.pixels_mut();
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let px = if (8..28).contains(&x) && (8..28).contains(&y) {
+                        block_bgra
+                    } else {
+                        [220, 40, 20, 255]
+                    };
+                    let off = y * stride + x * 4;
+                    data[off..off + 4].copy_from_slice(&px);
+                }
+            }
+            png::encode_png_straight(&img).unwrap()
+        };
+
+        let has_red_pixel = |png_bytes: &[u8]| -> bool {
+            let img = png::decode_png_bgra(png_bytes).unwrap();
+            let stride = img.stride() as usize;
+            let data = img.pixels();
+            for y in 0..img.height() as usize {
+                for x in 0..img.width() as usize {
+                    let off = y * stride + x * 4;
+                    if data[off + 2] > 200 && data[off + 1] < 30 && data[off] < 30 {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        let make_blur_marks = |k: CaptureKey, x2: i32| -> Vec<u8> {
+            let mut marks = MARKS_MAGIC.to_vec();
+            marks.extend(k.ticks.to_le_bytes());
+            marks.extend(0u64.to_le_bytes());
+            marks.extend(k.width.to_le_bytes());
+            marks.extend(k.height.to_le_bytes());
+            marks.extend(1u32.to_le_bytes());
+            marks.extend([5u8, 0, 1]);
+            for n in [8i32, 8, x2, 28, 0] {
+                marks.extend(n.to_le_bytes());
+            }
+            marks.extend(fnv1a_64(&marks).to_le_bytes());
+            marks
+        };
+
+        let key = CaptureKey {
+            ticks: 133_880_000_000_000_001,
+            width: 48,
+            height: 64,
+        };
+        let orig_png = make_img_with_block(48, 64, [0, 0, 255, 255]); // red block
+        let flat_raw = make_img_with_block(48, 64, [128, 128, 128, 255]); // grey block
+        assert!(has_red_pixel(&orig_png));
+        assert!(!has_red_pixel(&flat_raw));
+
+        let marks = make_blur_marks(key, 28);
+        let flat_bound = insert_png_marks_chunk(&flat_raw, &sha256(&marks)).unwrap();
+
+        let orig_path = capture_dir.join(key.original_name());
+        let flat_path = capture_dir.join(key.flat_name());
+        let thumb_path = capture_dir.join(key.original_name().replace(".png", ".thumb.png"));
+        let marks_path = capture_dir.join(key.marks_name());
+        fs::write(&orig_path, &orig_png).unwrap();
+        fs::write(&flat_path, &flat_bound).unwrap();
+        fs::write(&thumb_path, &orig_png).unwrap();
+        fs::write(&marks_path, &marks).unwrap();
+
+        // Plain capture-named PNG in the same folder with NO sibling .marks file stays a plain file.
+        let plain_key = CaptureKey {
+            ticks: 133_880_000_000_000_002,
+            width: 48,
+            height: 64,
+        };
+        let plain_path = capture_dir.join(plain_key.original_name());
+        fs::write(&plain_path, &orig_png).unwrap();
+
+        let full_box = BoxSpec {
+            top: 0.0,
+            left: 0.0,
+            bottom: 1.0,
+            right: 1.0,
+        };
+
+        for (mode_label, hdir_opt) in [
+            ("other-history", Some(other_history_dir.as_path())),
+            ("no-history", None),
+        ] {
+            // 1. Original path -> Ok, edited=true, zero red pixels.
+            for (kind, path) in [("orig", &orig_path), ("flat", &flat_path)] {
+                let crop_out = out_dir.join(format!("crop-{mode_label}-{kind}.png"));
+                let crop_json = execute_crop(
+                    &path.to_string_lossy(),
+                    &[full_box],
+                    Units::Unit,
+                    None,
+                    Some(&crop_out),
+                    true,
+                    &agent_dir,
+                    hdir_opt,
+                    key.ticks + 10,
+                )
+                .unwrap_or_else(|e| panic!("{mode_label}/{kind}: crop failed: {e:?}"));
+                assert!(crop_json.contains("\"edited\":true"));
+                assert!(!has_red_pixel(&fs::read(&crop_out).unwrap()));
+
+                let pages_sub = out_dir.join(format!("pages-{mode_label}-{kind}"));
+                fs::create_dir_all(&pages_sub).unwrap();
+                let pages_json = execute_pages(
+                    &path.to_string_lossy(),
+                    32,
+                    0,
+                    None,
+                    Some(&pages_sub),
+                    true,
+                    &agent_dir,
+                    hdir_opt,
+                    key.ticks + 11,
+                )
+                .unwrap_or_else(|e| panic!("{mode_label}/{kind}: pages failed: {e:?}"));
+                assert!(pages_json.contains("\"edited\":true"));
+                for name in ["page-001.png", "page-002.png"] {
+                    assert!(!has_red_pixel(&fs::read(pages_sub.join(name)).unwrap()));
+                }
+            }
+
+            // 2. Thumb path -> refusal and no output file.
+            let thumb_crop_out = out_dir.join(format!("crop-{mode_label}-thumb.png"));
+            let thumb_crop_err = execute_crop(
+                &thumb_path.to_string_lossy(),
+                &[full_box],
+                Units::Unit,
+                None,
+                Some(&thumb_crop_out),
+                true,
+                &agent_dir,
+                hdir_opt,
+                key.ticks + 12,
+            )
+            .expect_err("thumb path with sibling original/marks must be refused");
+            assert!(thumb_crop_err.1.contains("internal Screenz History file"));
+            assert!(!thumb_crop_out.exists());
+
+            let thumb_pages_dir = out_dir.join(format!("pages-{mode_label}-thumb"));
+            let thumb_pages_err = execute_pages(
+                &thumb_path.to_string_lossy(),
+                32,
+                0,
+                None,
+                Some(&thumb_pages_dir),
+                true,
+                &agent_dir,
+                hdir_opt,
+                key.ticks + 13,
+            )
+            .expect_err("thumb path pages must be refused");
+            assert!(thumb_pages_err.1.contains("internal Screenz History file"));
+            assert!(
+                !thumb_pages_dir.exists()
+                    || fs::read_dir(&thumb_pages_dir).unwrap().next().is_none(),
+                "refused thumb pages must write no output file"
+            );
+
+            // 3. Plain capture-named PNG without sibling .marks -> read as plain file (red preserved, no edited=true).
+            let plain_crop_out = out_dir.join(format!("crop-{mode_label}-plain.png"));
+            let plain_json = execute_crop(
+                &plain_path.to_string_lossy(),
+                &[full_box],
+                Units::Unit,
+                None,
+                Some(&plain_crop_out),
+                true,
+                &agent_dir,
+                hdir_opt,
+                key.ticks + 14,
+            )
+            .expect("plain capture-named PNG without sibling marks must succeed");
+            assert!(!plain_json.contains("\"edited\":true"));
+            assert!(has_red_pixel(&fs::read(&plain_crop_out).unwrap()));
+        }
+
+        // 4. Localhost administrative share subcase (\\localhost\<drive>$\<temp path>).
+        //    Skip with printed reason only if opening the share fails with access denied or share not found.
+        let mut share_subcase_ran = false;
+        let mut share_skip_reason: Option<String> = None;
+        let orig_str = orig_path.to_string_lossy().into_owned();
+        let bytes = orig_str.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            let drive = (bytes[0] as char).to_ascii_uppercase();
+            let make_unc = |p: &Path| -> String {
+                let s = p.to_string_lossy();
+                format!(r"\\localhost\{drive}$\{}", &s[3..])
+            };
+            let unc_orig = make_unc(&orig_path);
+            let unc_thumb = make_unc(&thumb_path);
+            match fs::File::open(&unc_orig) {
+                Ok(f) => {
+                    drop(f);
+                    let unc_crop_out = out_dir.join("crop-unc-orig.png");
+                    let unc_json = execute_crop(
+                        &unc_orig,
+                        &[full_box],
+                        Units::Unit,
+                        None,
+                        Some(&unc_crop_out),
+                        true,
+                        &agent_dir,
+                        Some(&other_history_dir),
+                        key.ticks + 20,
+                    )
+                    .expect("crop via localhost admin share must return edited flat image");
+                    assert!(unc_json.contains("\"edited\":true"));
+                    assert!(!has_red_pixel(&fs::read(&unc_crop_out).unwrap()));
+
+                    let unc_pages_dir = out_dir.join("pages-unc-orig");
+                    fs::create_dir_all(&unc_pages_dir).unwrap();
+                    let unc_pages_json = execute_pages(
+                        &unc_orig,
+                        32,
+                        0,
+                        None,
+                        Some(&unc_pages_dir),
+                        true,
+                        &agent_dir,
+                        Some(&other_history_dir),
+                        key.ticks + 22,
+                    )
+                    .expect("pages via localhost admin share must return edited flat image");
+                    assert!(unc_pages_json.contains("\"edited\":true"));
+                    for name in ["page-001.png", "page-002.png"] {
+                        assert!(!has_red_pixel(&fs::read(unc_pages_dir.join(name)).unwrap()));
+                    }
+
+                    let unc_thumb_out = out_dir.join("crop-unc-thumb.png");
+                    let unc_thumb_err = execute_crop(
+                        &unc_thumb,
+                        &[full_box],
+                        Units::Unit,
+                        None,
+                        Some(&unc_thumb_out),
+                        true,
+                        &agent_dir,
+                        Some(&other_history_dir),
+                        key.ticks + 21,
+                    )
+                    .expect_err("thumb via localhost admin share must be refused");
+                    assert!(unc_thumb_err.1.contains("internal Screenz History file"));
+                    assert!(!unc_thumb_out.exists());
+
+                    share_subcase_ran = true;
+                    println!("localhost_share_subcase: RAN ({unc_orig})");
+                }
+                Err(e) => {
+                    let code = e.raw_os_error().unwrap_or(0);
+                    // 5 = ERROR_ACCESS_DENIED, 53 = ERROR_BAD_NETPATH, 67 = ERROR_BAD_NET_NAME, 1203 = ERROR_NO_NET_OR_BAD_PATH
+                    if e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(code, 5 | 53 | 67 | 1203)
+                    {
+                        let reason = format!("open failed with os error {code} ({e})");
+                        println!("localhost_share_subcase: SKIPPED ({reason})");
+                        share_skip_reason = Some(reason);
+                    } else {
+                        panic!("unexpected error opening localhost share {unc_orig}: {e}");
+                    }
+                }
+            }
+        } else {
+            let reason = format!("temp path is not a local drive path ({orig_str})");
+            println!("localhost_share_subcase: SKIPPED ({reason})");
+            share_skip_reason = Some(reason);
+        }
+        if std::env::var("SCREENZ_REQUIRE_SHARE_TEST").as_deref() == Ok("1") && !share_subcase_ran {
+            panic!(
+                "SCREENZ_REQUIRE_SHARE_TEST=1 requires localhost share subcase to run, but it was skipped: {}",
+                share_skip_reason.as_deref().unwrap_or("unknown reason")
+            );
+        }
+
+        // 5. Stale flat (marks changed) -> refusal with edits_not_ready and no output written.
+        let marks2 = make_blur_marks(key, 30);
+        fs::write(&marks_path, &marks2).unwrap();
+        for (mode_label, hdir_opt) in [
+            ("other-history", Some(other_history_dir.as_path())),
+            ("no-history", None),
+        ] {
+            let stale_crop_out = out_dir.join(format!("crop-{mode_label}-stale.png"));
+            let err = execute_crop(
+                &orig_path.to_string_lossy(),
+                &[full_box],
+                Units::Unit,
+                None,
+                Some(&stale_crop_out),
+                true,
+                &agent_dir,
+                hdir_opt,
+                key.ticks + 30,
+            )
+            .expect_err("stale flat outside history_dir must refuse");
+            assert!(
+                err.1.contains(EDITS_NOT_READY_CODE),
+                "{mode_label}: expected edits_not_ready, got {}",
+                err.1
+            );
+            assert!(!stale_crop_out.exists());
+
+            let stale_pages_dir = out_dir.join(format!("pages-{mode_label}-stale"));
+            let perr = execute_pages(
+                &orig_path.to_string_lossy(),
+                32,
+                0,
+                None,
+                Some(&stale_pages_dir),
+                true,
+                &agent_dir,
+                hdir_opt,
+                key.ticks + 31,
+            )
+            .expect_err("stale flat pages outside history_dir must refuse");
+            assert!(
+                perr.1.contains(EDITS_NOT_READY_CODE),
+                "{mode_label}: expected edits_not_ready, got {}",
+                perr.1
+            );
+            assert!(
+                !stale_pages_dir.exists()
+                    || fs::read_dir(&stale_pages_dir).unwrap().next().is_none(),
+                "refused stale pages must write no output file"
+            );
+        }
+    }
+
+    #[test]
+    fn permanent_pending_marker_blocks_cli_by_id_path_and_share_alias_even_without_marks() {
+        use screenz_core::history_edits::{
+            CaptureKey, EDITS_NOT_READY_CODE, PermanentPendingRecord,
+        };
+
+        let root =
+            std::env::temp_dir().join(format!("screenz_ops_perm_pending_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let hist_dir = root.join("history");
+        let other_hist = root.join("other_history");
+        let agent_dir = root.join("agent");
+        let out_dir = root.join("out");
+        fs::create_dir_all(&hist_dir).unwrap();
+        fs::create_dir_all(&other_hist).unwrap();
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let old_key = CaptureKey {
+            ticks: 133_900_000_000_099_001,
+            width: 40,
+            height: 40,
+        };
+        let new_key = CaptureKey {
+            ticks: old_key.ticks,
+            width: 24,
+            height: 24,
+        };
+        let make_solid = |w: u32, h: u32, bgra: [u8; 4]| {
+            let mut img = Bgra8Image::new_zeroed(w, h).unwrap();
+            for px in img.pixels_mut().as_chunks_mut::<4>().0 {
+                px.copy_from_slice(&bgra);
+            }
+            img
+        };
+        let old_img = make_solid(old_key.width, old_key.height, [20, 20, 200, 255]);
+        let new_img = make_solid(new_key.width, new_key.height, [120, 120, 120, 255]);
+        let old_png = crate::png::encode_png_straight(&old_img).unwrap();
+        let new_png = crate::png::encode_png_straight(&new_img).unwrap();
+
+        let old_path = hist_dir.join(old_key.original_name());
+        let new_path = hist_dir.join(new_key.original_name());
+        let pending_path = hist_dir.join(old_key.permanent_pending_name());
+        fs::write(&old_path, &old_png).unwrap();
+        fs::write(&new_path, &new_png).unwrap();
+        // Deliberately NO `.marks` file (already deleted mid-cleanup), ONLY `permanent-pending-*.v1`.
+        let rec = PermanentPendingRecord {
+            old_key,
+            new_key,
+            part_name: None,
+            new_len: 128,
+            new_sha256: [0x11; 32],
+            needs_thumb: false,
+            needs_agent_cleanup: false,
+            needs_share_rebind: false,
+        };
+        fs::write(&pending_path, rec.encode()).unwrap();
+
+        let crop_box = vec![BoxSpec {
+            top: 0.0,
+            left: 0.0,
+            bottom: 10.0,
+            right: 10.0,
+        }];
+        let old_id = old_key
+            .original_name()
+            .strip_suffix(".png")
+            .unwrap()
+            .to_owned();
+        let new_id = new_key
+            .original_name()
+            .strip_suffix(".png")
+            .unwrap()
+            .to_owned();
+
+        // 1. By ID (old and new) -> refused with edits_not_ready.
+        for id in [&old_id, &new_id] {
+            let out = out_dir.join(format!("by-id-{id}.png"));
+            let err = execute_crop(
+                id,
+                &crop_box,
+                Units::Px,
+                None,
+                Some(&out),
+                true,
+                &agent_dir,
+                Some(&hist_dir),
+                old_key.ticks + 10,
+            )
+            .expect_err("pending permanent edit must refuse by ID");
+            assert!(err.1.contains(EDITS_NOT_READY_CODE), "got {}", err.1);
+            assert!(!out.exists());
+        }
+
+        // 2. By local path AND by share/alias path (history_dir = None or other_hist) -> refused with edits_not_ready.
+        for (label, hdir_opt) in [
+            ("known_hist", Some(hist_dir.as_path())),
+            ("other_hist", Some(other_hist.as_path())),
+            ("none_hist", None),
+        ] {
+            for target in [&old_path, &new_path] {
+                let out = out_dir.join(format!("crop-{label}.png"));
+                let err = execute_crop(
+                    &target.to_string_lossy(),
+                    &crop_box,
+                    Units::Px,
+                    None,
+                    Some(&out),
+                    true,
+                    &agent_dir,
+                    hdir_opt,
+                    old_key.ticks + 20,
+                )
+                .expect_err("pending permanent edit must refuse by path");
+                assert!(
+                    err.1.contains(EDITS_NOT_READY_CODE),
+                    "{label}: got {}",
+                    err.1
+                );
+                assert!(!out.exists());
+
+                let pdir = out_dir.join(format!("pages-{label}"));
+                let perr = execute_pages(
+                    &target.to_string_lossy(),
+                    16,
+                    0,
+                    None,
+                    Some(&pdir),
+                    true,
+                    &agent_dir,
+                    hdir_opt,
+                    old_key.ticks + 21,
+                )
+                .expect_err("pending permanent edit must refuse pages");
+                assert!(
+                    perr.1.contains(EDITS_NOT_READY_CODE),
+                    "{label}: got {}",
+                    perr.1
+                );
+            }
+        }
+
+        // 3. Passing the pending file itself as input is refused as an internal file.
+        let pending_err = execute_crop(
+            &pending_path.to_string_lossy(),
+            &crop_box,
+            Units::Px,
+            None,
+            Some(&out_dir.join("pending-raw.png")),
+            true,
+            &agent_dir,
+            None,
+            old_key.ticks + 25,
+        )
+        .expect_err("pending file itself must be refused");
+        assert!(
+            pending_err.1.contains("internal Screenz History file"),
+            "got {}",
+            pending_err.1
+        );
+
+        // 4. Once cleanup finishes (old_path + pending_path removed), new_key serves as an UNEDITED capture.
+        fs::remove_file(&old_path).unwrap();
+        fs::remove_file(&pending_path).unwrap();
+        let done_out = out_dir.join("done.png");
+        let ok = execute_crop(
+            &new_id,
+            &crop_box,
+            Units::Px,
+            None,
+            Some(&done_out),
+            true,
+            &agent_dir,
+            Some(&hist_dir),
+            old_key.ticks + 30,
+        )
+        .expect("completed permanent edit must succeed as unedited capture");
+        assert!(done_out.is_file());
+        assert!(
+            !ok.contains("\"edited\":true"),
+            "permanent edit must be served as unedited capture: {ok}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn t_g_cli_alias_handle_opened_before_permanent_job_is_refused_after_completion() {
+        use screenz_core::history_edits::{CAPTURE_UNREADABLE_CODE, CaptureKey};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "screenz_cli_tg_alias_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let hist_dir = root.join("history");
+        let agent_dir = root.join("agent");
+        let out_dir = root.join("out");
+        fs::create_dir_all(&hist_dir).unwrap();
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let make_solid_png = |r: u8, g: u8, b: u8, w: u32, h: u32| -> Vec<u8> {
+            let mut img = Bgra8Image::new_zeroed(w, h).unwrap();
+            for px in img.pixels_mut().as_chunks_mut::<4>().0 {
+                *px = [b, g, r, 255];
+            }
+            png::encode_png(&img, false).unwrap()
+        };
+
+        let crop_box = vec![BoxSpec {
+            top: 0.0,
+            left: 0.0,
+            bottom: 10.0,
+            right: 10.0,
+        }];
+
+        // Case 1 (new-key crop): handle opened via alias path BEFORE permanent job deletes old_key
+        // and removes marks + pending marker -> post-read handle identity check MUST refuse!
+        let old_key = CaptureKey {
+            ticks: 133_900_000_000_077_001,
+            width: 32,
+            height: 32,
+        };
+        let old_path = hist_dir.join(old_key.original_name());
+        fs::write(&old_path, make_solid_png(220, 20, 20, 32, 32)).unwrap();
+        let old_path_for_hook = old_path.clone();
+        set_after_open_alias_hook(Some(Box::new(move |_final_path| {
+            fs::remove_file(&old_path_for_hook).unwrap();
+        })));
+        let out1 = out_dir.join("alias-deleted.png");
+        let err1 = execute_crop(
+            &old_path.to_string_lossy(),
+            &crop_box,
+            Units::Px,
+            None,
+            Some(&out1),
+            true,
+            &agent_dir,
+            None,
+            old_key.ticks + 10,
+        )
+        .expect_err("pre-opened handle to deleted old original must be refused");
+        set_after_open_alias_hook(None);
+        assert!(err1.1.contains(CAPTURE_UNREADABLE_CODE), "got {}", err1.1);
+        assert!(!out1.exists());
+
+        // Case 2 (same-key replace): handle opened BEFORE permanent job replaces K.png with a new
+        // file (new NTFS file index) -> post-read handle identity mismatch MUST refuse!
+        let same_key = CaptureKey {
+            ticks: 133_900_000_000_077_002,
+            width: 32,
+            height: 32,
+        };
+        let same_path = hist_dir.join(same_key.original_name());
+        fs::write(&same_path, make_solid_png(220, 20, 20, 32, 32)).unwrap();
+        let replacement_png = make_solid_png(80, 80, 80, 32, 32);
+        let same_path_for_hook = same_path.clone();
+        let tmp_repl = hist_dir.join("replacement.tmp");
+        set_after_open_alias_hook(Some(Box::new(move |_final_path| {
+            // Unlink the old file (succeeds via FILE_SHARE_DELETE) and place a new file with a
+            // different NTFS file index at the exact same path, simulating a replacement while
+            // the alias reader holds the old handle.
+            fs::write(&tmp_repl, &replacement_png).unwrap();
+            fs::remove_file(&same_path_for_hook).unwrap();
+            fs::rename(&tmp_repl, &same_path_for_hook).unwrap();
+        })));
+        let out2 = out_dir.join("alias-replaced.png");
+        let err2 = execute_crop(
+            &same_path.to_string_lossy(),
+            &crop_box,
+            Units::Px,
+            None,
+            Some(&out2),
+            true,
+            &agent_dir,
+            None,
+            same_key.ticks + 10,
+        )
+        .expect_err("pre-opened handle to replaced same-key original must be refused");
+        set_after_open_alias_hook(None);
+        assert!(err2.1.contains(CAPTURE_UNREADABLE_CODE), "got {}", err2.1);
+        assert!(!out2.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+type AliasHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_OPEN_ALIAS_HOOK: std::cell::RefCell<Option<AliasHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn set_after_open_alias_hook(hook: Option<AliasHook>) {
+    AFTER_OPEN_ALIAS_HOOK.with(|h| *h.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+fn run_after_open_alias_hook(final_path: &Path) {
+    AFTER_OPEN_ALIAS_HOOK.with(|h| {
+        if let Some(cb) = h.borrow_mut().as_mut() {
+            cb(final_path);
+        }
+    });
 }

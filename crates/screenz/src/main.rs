@@ -15,6 +15,7 @@ mod history;
 mod identity;
 mod library;
 mod log;
+mod policy;
 mod restart;
 mod safety;
 mod scroll;
@@ -434,6 +435,7 @@ struct App {
     watchdog: Watchdog,
     sound: sound::Player,
     history: history::History,
+    applied_policy: policy::Policy,
     share_next_capture: bool,
     quit: bool,
     epoch: u64,
@@ -518,6 +520,16 @@ impl App {
         } else {
             sound::Player::new(config.sound, config.sound_volume, clock)
         };
+        if !smoke {
+            let _ = policy::refresh();
+        }
+        let tab = {
+            share::set_active_config(config.share.clone());
+            Tab::new(clock, config.clone(), smoke)?
+        };
+        if !smoke {
+            policy::set_notify_hwnd(tab.hwnd);
+        }
         Ok(Self {
             launch: None,
             updater: Default::default(),
@@ -534,10 +546,8 @@ impl App {
                 log::end(format_args!("WM_QUIT"));
             }),
             history: history::History::start(&config, smoke, maintenance),
-            tab: {
-                share::set_active_config(config.share.clone());
-                Tab::new(clock, config, smoke)?
-            },
+            applied_policy: policy::cached(),
+            tab,
             overlays: Vec::new(),
             clock,
             watchdog: Watchdog::new()?,
@@ -844,6 +854,10 @@ impl App {
                     }
                     continue;
                 }
+                Event::PolicyChanged => {
+                    let _ = self.handle_policy_changed()?;
+                    continue;
+                }
                 Event::Locate if self.tab.inaccessible() => {
                     self.open_settings()?;
                     continue;
@@ -884,6 +898,11 @@ impl App {
                 Some(Event::Trigger(time)) if !self.overlays.is_empty() => {
                     self.share_next_capture = false;
                     return self.capture(time, false);
+                }
+                Some(Event::TriggerShare(_)) if policy::cached().disable_sharing => {
+                    self.tab.refresh_share_hotkey();
+                    self.tab.share_notice(policy::SHARING_DISABLED_MESSAGE)?;
+                    continue;
                 }
                 Some(Event::TriggerShare(time)) if !self.overlays.is_empty() => {
                     self.share_next_capture = true;
@@ -1000,6 +1019,29 @@ impl App {
         Ok(())
     }
 
+    fn handle_policy_changed(&mut self) -> Result<bool> {
+        let (fresh, _) = policy::refresh();
+        if fresh == self.applied_policy {
+            return Ok(false);
+        }
+        let prev = std::mem::replace(&mut self.applied_policy, fresh.clone());
+        if prev.disable_sharing != fresh.disable_sharing {
+            self.tab.refresh_share_hotkey();
+        }
+        if prev.disable_update_check != fresh.disable_update_check {
+            self.updater.sync_policy(&mut self.tab)?;
+        }
+        if let Some(host) = &self.settings {
+            let h = host.hwnd_raw();
+            if h != 0 {
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(h as _)), update::REDRAW, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn capture(&mut self, trigger: i64, scrolling: bool) -> Result<()> {
         let _ocr_pause = self.history.shared.pause_ocr_for_capture();
         // Discard the low bit from presses before this trigger.
@@ -1016,8 +1058,11 @@ impl App {
         });
         let mut escape_guard = None;
         let wants_share = !scrolling
-            && self.tab.config.share.configured()
-            && (self.share_next_capture || self.tab.config.share.capture_and_share);
+            && capture_wants_share(
+                &self.tab.config.share,
+                self.share_next_capture,
+                &policy::cached(),
+            );
         let defer_publish = !scrolling
             && (self.tab.config.after.copy_path || wants_share)
             && self.tab.config.history
@@ -1063,7 +1108,7 @@ impl App {
             if self.overlays.iter().any(|o| o.hwnd == mouse) {
                 let _ = ReleaseCapture();
             }
-            if !cfg!(feature = "setup-test") {
+            if !cfg!(feature = "setup-test") && !self.tab.is_smoke() {
                 SetCursor(Some(self.arrow));
             }
         }
@@ -1111,8 +1156,7 @@ impl App {
         let mut publish_error = None;
         let force_share = std::mem::take(&mut self.share_next_capture);
         let auto_share = !scrolling
-            && self.tab.config.share.configured()
-            && (force_share || self.tab.config.share.capture_and_share);
+            && capture_wants_share(&self.tab.config.share, force_share, &policy::cached());
         let mut share_target: Option<(std::path::PathBuf, u32, u32)> = None;
         let outcome_err = match outcome {
             Ok(Some((overlay, rect, deferred))) => {
@@ -1206,6 +1250,10 @@ impl App {
         height: u32,
         from_auto_mode: bool,
     ) {
+        if policy::current().disable_sharing {
+            share::post_notice(self.tab.hwnd, policy::SHARING_DISABLED_MESSAGE);
+            return;
+        }
         let mut cfg = self.tab.config.share.clone();
         if !cfg.configured() {
             return;
@@ -1242,6 +1290,10 @@ impl App {
             .name("Screenz capture share".into())
             .spawn(move || {
                 let tab_hwnd = HWND(owner as _);
+                if policy::current().disable_sharing {
+                    share::post_notice(tab_hwnd, policy::SHARING_DISABLED_MESSAGE);
+                    return;
+                }
                 match share::worker::client_upload(&cfg, &png_path, width, height) {
                     Ok(res) => {
                         let record = share::ShareRecord {
@@ -1305,7 +1357,9 @@ impl App {
                     Err(e) => {
                         let text = e.to_string();
                         log::recovered(format!("capture auto-share failed: {text}"));
-                        let notice = if text.contains("25 MiB") {
+                        let notice = if text.contains(policy::SHARING_DISABLED_MESSAGE) {
+                            policy::SHARING_DISABLED_MESSAGE
+                        } else if text.contains("25 MiB") {
                             "Too large (>25 MiB) · use Save as"
                         } else {
                             "Share failed · check Settings"
@@ -1391,16 +1445,17 @@ impl App {
                     {
                         break;
                     }
-                    trace.present = self
-                        .engine
-                        .overlay_last_present_qpc(overlay.id)?
-                        .ok_or("missing present time")?;
+                    trace.present = match self.engine.overlay_last_present_qpc(overlay.id)? {
+                        Some(qpc) => qpc,
+                        None if self.tab.is_smoke() => self.clock.now(),
+                        None => return Err("missing present time".into()),
+                    };
                     overlay.stage_deadline = Instant::now() + overlay.budget;
                     staged += 1;
                 }
                 if first {
                     self.tab.hide();
-                    if !cfg!(feature = "setup-test") {
+                    if !cfg!(feature = "setup-test") && !self.tab.is_smoke() {
                         *escape_guard = Some(self.tab.register_escape());
                     }
                     first = false;
@@ -1993,7 +2048,7 @@ impl App {
             if self.overlays.iter().any(|o| o.hwnd == mouse) {
                 let _ = ReleaseCapture();
             }
-            if !cfg!(feature = "setup-test") {
+            if !cfg!(feature = "setup-test") && !self.tab.is_smoke() {
                 SetCursor(Some(self.arrow));
             }
         }
@@ -2050,6 +2105,14 @@ fn button_for_wait(primary: bool, swapped: bool) -> VIRTUAL_KEY {
     } else {
         VK_RBUTTON
     }
+}
+
+fn capture_wants_share(
+    cfg: &share::ShareConfig,
+    force_share: bool,
+    policy: &policy::Policy,
+) -> bool {
+    cfg.configured() && (force_share || (!policy.disable_sharing && cfg.capture_and_share))
 }
 
 #[cfg(test)]
@@ -2319,5 +2382,297 @@ mod tests {
         assert!(!publish_called);
         assert_eq!(app.history.shared.capture_number(), before);
         assert!(app.engine.capture_status(id3).is_err());
+    }
+
+    #[test]
+    fn cached_drawing_and_capture_paths_perform_zero_registry_reads() -> Result<()> {
+        use crate::policy::{Policy, PolicyHive, test_support};
+
+        let guard = test_support::TestPolicyGuard::new();
+        guard.set_dword(PolicyHive::Hklm, "DisableSharing", 1);
+        guard.set_dword(PolicyHive::Hklm, "DisableUpdateCheck", 1);
+        guard.set_dword(PolicyHive::Hklm, "HistoryMaxItems", 50);
+        let _ = crate::policy::refresh();
+
+        // Reset counters after the startup refresh.
+        test_support::reset_fresh_read_count();
+        settings::reset_system_info_read_count_for_test();
+
+        let cached_policy = crate::policy::cached();
+        assert!(cached_policy.disable_sharing);
+        assert!(cached_policy.disable_update_check);
+
+        let cfg = config::Config {
+            hotkeys: true,
+            share: share::ShareConfig {
+                enabled: true,
+                endpoint: "https://example.com".into(),
+                bucket: "bucket".into(),
+                capture_and_share: true,
+                capture_share_key: "Ctrl+Shift+Alt+F12".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 1. N renders of widget preview, Settings pages, Status::button(), hotkey planning -> 0 reads.
+        let waiting = update::Status {
+            version: "9.9.9".into(),
+            ..Default::default()
+        };
+        for _ in 0..20 {
+            assert_eq!(waiting.button(), None);
+            let _ = tab::planned_hotkeys(&cfg, &crate::policy::cached());
+            let _ = tab::paint_preview(cfg.size, cfg.colors, [true, true], 96, true)?;
+            let _ = tab::paint_preview(cfg.size, cfg.colors, [true, true], 96, false)?;
+            assert!(
+                !capture_wants_share(&cfg.share, false, &crate::policy::cached()),
+                "auto-share must behave as off (no notice) when cached policy blocks sharing"
+            );
+            assert!(
+                capture_wants_share(&cfg.share, true, &crate::policy::cached()),
+                "explicit capture-and-share still enters gate check when invoked"
+            );
+        }
+        // Render all 10 Settings pages 2 times using cached policy.
+        for _ in 0..2 {
+            for page_idx in 0..10 {
+                let mut m = settings::test_model(page_idx, crate::policy::cached());
+                m.set_policy(crate::policy::cached());
+                m.paint_96()?;
+            }
+        }
+        assert_eq!(
+            test_support::fresh_read_count(),
+            0,
+            "drawing, Status::button(), widget preview, and auto-share checks must perform 0 registry reads"
+        );
+
+        // 2. History window layout and paint (grid + editor at 96/144 DPI) -> 0 registry reads.
+        library::paint::test_paint_history_window_grid_and_editor()?;
+        assert_eq!(
+            test_support::fresh_read_count(),
+            0,
+            "History window layout and paint must perform 0 registry reads"
+        );
+
+        // 3. Real App::capture (offscreen overlay + pre-queued Cancel) and finish_region_capture
+        //    (plain and capture-and-share) -> 0 registry reads.
+        let mut app = App::new(QpcClock::new()?, true)?;
+        {
+            use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+            let cloak = 1i32;
+            unsafe {
+                DwmSetWindowAttribute(app.tab.hwnd, DWMWA_CLOAK, (&raw const cloak).cast(), 4)?;
+            }
+        }
+        app.tab.config.share = cfg.share.clone();
+        let wait_end = Instant::now() + Duration::from_secs(5);
+        while !app.engine.all_displays_ready() {
+            assert!(Instant::now() < wait_end);
+            let _ = app.pump.step(&mut app.engine, Duration::from_micros(250))?;
+        }
+        let display = app
+            .engine
+            .displays()
+            .into_iter()
+            .find(|d| d.is_primary)
+            .ok_or("no primary display")?;
+        let offscreen_id = app.engine.create_overlay(
+            &display.device_name,
+            OverlayConfig {
+                surface: screenz_win::OverlaySurface::Offscreen,
+                measure_draw_completion: true,
+                ..OverlayConfig::default()
+            },
+        )?;
+        let offscreen_hwnd = app.engine.overlay_hwnd(offscreen_id)?.unwrap_or_default();
+        app.tab.screens = vec![App::screen(display.device_name.clone(), display.bounds)];
+        app.overlays.push(Overlay {
+            id: offscreen_id,
+            hwnd: offscreen_hwnd,
+            budget: stage_budget(display.refresh_hz),
+            stage_deadline: Instant::now(),
+        });
+
+        for force_share in [false, true] {
+            app.share_next_capture = force_share;
+            app.tab.push_event_for_test(Event::Cancel);
+            app.capture(app.clock.now(), false)?;
+        }
+        // Also exercise finish_region_capture with auto-share configured while DisableSharing=1 is cached.
+        let cap_id = app.engine.trigger_desktop(&display.device_name)?;
+        let img = std::sync::Arc::new(screenz_core::Bgra8Image::new_zeroed(8, 8).unwrap());
+        let item = Publication::from_image(&img)?;
+        app.share_next_capture = false;
+        app.finish_region_capture(
+            cap_id,
+            false,
+            None,
+            Ok(Some((
+                offscreen_id,
+                screenz_core::Rect::new(0, 0, 8, 8),
+                Some((item, img)),
+            ))),
+            None,
+            |_app, _item| Ok(true),
+        )?;
+        assert_eq!(
+            test_support::fresh_read_count(),
+            0,
+            "App::capture (offscreen) and finish_region_capture must perform 0 registry reads"
+        );
+        assert_eq!(
+            settings::system_info_read_count_for_test(),
+            0,
+            "startup, drawing, Settings painting, History painting, and capture must perform 0 bug-report system-info reads"
+        );
+
+        // 4. Policy-changed event handler itself reads at most once per event.
+        for expected in 1..=4usize {
+            let changed = app.handle_policy_changed()?;
+            assert!(!changed, "unchanged policy must not trigger re-sync");
+            assert_eq!(
+                test_support::fresh_read_count(),
+                expected,
+                "Event::PolicyChanged handler must read at most once per event"
+            );
+        }
+
+        // 5. Stale cache (says allowed) -> fresh gate read detects DisableSharing=1 and updates cache.
+        test_support::reset_fresh_read_count();
+        test_support::set_cached_for_test(Policy::default());
+        assert!(capture_wants_share(
+            &cfg.share,
+            false,
+            &crate::policy::cached()
+        ));
+        let fresh = crate::policy::current();
+        assert!(fresh.disable_sharing);
+        assert_eq!(test_support::fresh_read_count(), 1);
+        assert!(
+            crate::policy::cached().disable_sharing,
+            "fresh gate read must update cache so subsequent captures are silent"
+        );
+        assert!(!capture_wants_share(
+            &cfg.share,
+            false,
+            &crate::policy::cached()
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn settings_change_with_unchanged_policy_preserves_timer_notice_and_hotkeys() -> Result<()> {
+        use crate::policy::{PolicyHive, test_support};
+
+        let guard = test_support::TestPolicyGuard::new();
+        let _ = crate::policy::refresh();
+
+        let _status_guard = update::set_status_for_test(update::Status {
+            notice: "Screenz is up to date.".into(),
+            notice_global: false,
+            ..Default::default()
+        });
+        let mut app = App::new(QpcClock::new()?, true)?;
+        let six_hours_ms = 6 * 3600 * 1000;
+        let notice_deadline = Instant::now() + Duration::from_secs(30);
+        app.updater
+            .configure_for_policy_test(&app.tab, six_hours_ms, Some(notice_deadline));
+        assert_eq!(app.updater.schedule_calls_for_test(), 1);
+        assert_eq!(app.updater.last_timer_ms_for_test(), Some(six_hours_ms));
+        assert_eq!(app.tab.share_hotkey_sync_count_for_test(), 0);
+
+        test_support::reset_fresh_read_count();
+
+        // 1. N general WM_SETTINGCHANGE events with unchanged policy: zero timer, notice, or hotkey changes.
+        for i in 1..=5usize {
+            unsafe {
+                SendMessageW(
+                    app.tab.hwnd,
+                    WM_SETTINGCHANGE,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(0)),
+                );
+            }
+            app.idle_step(false)?;
+            assert_eq!(
+                test_support::fresh_read_count(),
+                i,
+                "each PolicyChanged event must read policy at most once"
+            );
+            assert_eq!(
+                app.updater.schedule_calls_for_test(),
+                1,
+                "unchanged WM_SETTINGCHANGE must not re-schedule update timer"
+            );
+            assert_eq!(
+                app.updater.last_timer_ms_for_test(),
+                Some(six_hours_ms),
+                "6-hour update timer period must be preserved"
+            );
+            assert_eq!(
+                app.updater.notice_until_for_test(),
+                Some(notice_deadline),
+                "update notice deadline must be preserved"
+            );
+            assert_eq!(update::status().notice, "Screenz is up to date.");
+            assert_eq!(
+                app.tab.share_hotkey_sync_count_for_test(),
+                0,
+                "unchanged WM_SETTINGCHANGE must perform zero hotkey re-registrations"
+            );
+        }
+
+        // 2. Policy changes AND a gate read already refreshed the cache before WM_SETTINGCHANGE:
+        //    applied_policy still differs, so the next PolicyChanged triggers exactly one sync.
+        guard.set_dword(PolicyHive::Hklm, "DisableSharing", 1);
+        guard.set_dword(PolicyHive::Hklm, "DisableUpdateCheck", 1);
+        let gate_read = crate::policy::current();
+        assert!(gate_read.disable_sharing && gate_read.disable_update_check);
+        test_support::reset_fresh_read_count();
+
+        unsafe {
+            SendMessageW(
+                app.tab.hwnd,
+                WM_SETTINGCHANGE,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
+        }
+        app.idle_step(false)?;
+        assert_eq!(test_support::fresh_read_count(), 1);
+        assert_eq!(
+            app.updater.schedule_calls_for_test(),
+            2,
+            "policy change must sync update timer once"
+        );
+        assert_eq!(
+            app.updater.last_timer_ms_for_test(),
+            None,
+            "DisableUpdateCheck=1 must stop the update timer"
+        );
+        assert_eq!(
+            app.tab.share_hotkey_sync_count_for_test(),
+            1,
+            "DisableSharing change must sync share hotkey once"
+        );
+
+        // 3. A subsequent WM_SETTINGCHANGE with the same new policy triggers zero additional syncs.
+        unsafe {
+            SendMessageW(
+                app.tab.hwnd,
+                WM_SETTINGCHANGE,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
+        }
+        app.idle_step(false)?;
+        assert_eq!(test_support::fresh_read_count(), 2);
+        assert_eq!(app.updater.schedule_calls_for_test(), 2);
+        assert_eq!(app.tab.share_hotkey_sync_count_for_test(), 1);
+
+        app.updater.join_active_for_test();
+        Ok(())
     }
 }

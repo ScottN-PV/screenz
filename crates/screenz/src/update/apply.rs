@@ -40,6 +40,9 @@ impl Drop for HandleGuard {
 }
 
 pub(super) fn start(store: &Store, version: &str) -> Result<Child> {
+    if crate::policy::current().disable_update_check {
+        return Err(crate::policy::UPDATES_MANAGED_MESSAGE.into());
+    }
     let binary = installed_path()?;
     let (_lock, prior) = locked(&binary, MAX_EXE)?;
     let path = store.path.join("runner.exe");
@@ -599,6 +602,9 @@ fn rollback_files(
 
 pub(super) fn run(version: &str) -> Result<()> {
     crate::log::attach();
+    if crate::policy::current().disable_update_check {
+        return Err(crate::policy::UPDATES_MANAGED_MESSAGE.into());
+    }
     let Some(_guard) = try_update_mutex()? else {
         return Err("update already running".into());
     };

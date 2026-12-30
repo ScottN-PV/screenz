@@ -5,20 +5,43 @@ const RETRY: Duration = Duration::from_secs(2);
 const NOTICE: &str = "Edits not saved. Retrying…";
 const DISCARD: &str = "Edits not saved. Close again to discard.";
 
-fn save_existing(
+fn save_existing_with_flat(
+    shared: &Arc<Shared>,
     folder: &Folder,
     key: Key,
     doc: &editor::Doc,
-    image: Option<&Bgra8Image>,
+    image: Option<&Arc<Bgra8Image>>,
 ) -> Result<()> {
-    let result = editor::save(folder, key, doc, image);
-    if result.is_err()
-        && std::fs::symlink_metadata(folder.path(key, false))
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-    {
+    if shared.permanent.is_active(key.ticks) || folder.has_permanent_pending(key.ticks) {
+        shared.flat.cancel_live(key);
         return Ok(());
     }
-    result
+    let result = editor::save_returning_marks(folder, key, doc, image.map(Arc::as_ref));
+    match result {
+        Ok(Some(_marks_bytes)) => {
+            if !folder.has_session(key) {
+                shared.flat.enqueue_live(
+                    shared,
+                    folder.path_root().to_path_buf(),
+                    key,
+                    image.cloned(),
+                );
+            }
+            Ok(())
+        }
+        Ok(None) => {
+            shared.flat.cancel_live(key);
+            Ok(())
+        }
+        Err(_)
+            if std::fs::symlink_metadata(folder.path(key, false))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            shared.flat.cancel_live(key);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[derive(Default)]
@@ -159,6 +182,18 @@ impl Session {
         if self.shared.stopping.load(Ordering::Acquire) {
             return redraw;
         }
+        // Drop any pending edit save for a capture whose permanent-edit job is in flight or pending.
+        let blocked: Vec<Key> = self
+            .view
+            .saves
+            .pending
+            .keys()
+            .copied()
+            .filter(|&k| self.permanent_blocking_key(k))
+            .collect();
+        for k in blocked {
+            self.view.saves.pending.remove(&k);
+        }
         let Some((&key, _)) = self.view.saves.pending.iter().min_by_key(|(_, t)| **t) else {
             if self.view.saves.close.take().is_some() {
                 unsafe {
@@ -178,12 +213,13 @@ impl Session {
             .filter(|(k, _)| *k == key)
             .and_then(|(_, img)| img.clone());
         let folder = self.folder.clone();
+        let shared = self.shared.clone();
         let hwnd = self.hwnd.0 as isize;
         let (tx, result) = mpsc::channel();
         let revision = doc.clone();
         let started = Instant::now();
         if let Err(err) = self.shared.spawn("Screenz edit save", move || {
-            let r = save_existing(&folder, key, &revision, image.as_deref());
+            let r = save_existing_with_flat(&shared, &folder, key, &revision, image.as_ref());
             if let Err(e) = &r {
                 crate::log::recovered(format!("cannot save edits: {e}"));
             }
@@ -229,8 +265,14 @@ impl Session {
                 .large
                 .as_ref()
                 .filter(|(k, _)| *k == key)
-                .and_then(|(_, i)| i.as_deref());
-            if let Err(err) = save_existing(&self.folder, key, &self.view.docs[&key].doc, img) {
+                .and_then(|(_, i)| i.as_ref());
+            if let Err(err) = save_existing_with_flat(
+                &self.shared,
+                &self.folder,
+                key,
+                &self.view.docs[&key].doc,
+                img,
+            ) {
                 failure = Some(err);
             } else {
                 self.view.saves.pending.remove(&key);

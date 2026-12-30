@@ -73,7 +73,27 @@ impl Key {
     pub fn ocr_busy(self) -> String {
         format!("{}.ocr.busy", self.name(false))
     }
+    pub fn flat(self) -> String {
+        format!(
+            "screenz-{:018}-{}x{}.flat.png",
+            self.ticks, self.width, self.height
+        )
+    }
+    pub fn core_key(self) -> screenz_core::history_edits::CaptureKey {
+        screenz_core::history_edits::CaptureKey {
+            ticks: self.ticks,
+            width: self.width,
+            height: self.height,
+        }
+    }
     fn part(name: &str) -> Option<(Self, usize)> {
+        if let Some(prefix) = name.strip_suffix(".flat.png") {
+            let full = format!("{prefix}.png");
+            let (key, false) = Self::parse(&full)? else {
+                return None;
+            };
+            return Some((key, 6));
+        }
         if let Some(raw) = name.strip_suffix(".marks") {
             let (key, false) = Self::parse(raw)? else {
                 return None;
@@ -177,7 +197,10 @@ fn store_part(name: &str) -> bool {
     pid.parse::<u32>()
         .is_ok_and(|n| n != 0 && n.to_string() == pid)
         && seq.parse::<u64>().is_ok_and(|n| n.to_string() == seq)
-        && (Key::part(base).is_some() || base == "confirmed-limits.v1" || base == OCR_VERSION_FILE)
+        && (Key::part(base).is_some()
+            || base == "confirmed-limits.v1"
+            || base == OCR_VERSION_FILE
+            || screenz_core::history_edits::parse_permanent_pending_name(base).is_some())
 }
 
 pub fn atomic_write(temp: &Path, dest: &Path, bytes: &[u8], replace: bool) -> Result<File> {
@@ -294,9 +317,9 @@ impl Folder {
         Ok(())
     }
 
-    fn index(&self) -> Result<BTreeMap<Key, [Option<u64>; 6]>> {
+    fn index(&self) -> Result<BTreeMap<Key, [Option<u64>; 7]>> {
         self.ensure_dir()?;
-        let mut files = BTreeMap::<Key, [Option<u64>; 6]>::new();
+        let mut files = BTreeMap::<Key, [Option<u64>; 7]>::new();
         for item in fs::read_dir(&self.path)? {
             let item = item?;
             if let Some((key, part)) = item.file_name().to_str().and_then(Key::part) {
@@ -380,6 +403,159 @@ impl Folder {
     }
     pub fn ocr_busy_path(&self, key: Key) -> PathBuf {
         self.path.join(key.ocr_busy())
+    }
+    pub fn flat_path(&self, key: Key) -> PathBuf {
+        self.path.join(key.flat())
+    }
+    pub fn permanent_pending_path(&self, ticks: u64) -> PathBuf {
+        self.path
+            .join(screenz_core::history_edits::permanent_pending_file_name(
+                ticks,
+            ))
+    }
+    /// Fail-closed probe for `permanent-pending-<ticks>.v1`: returns `true` whenever the
+    /// marker exists OR cannot be probed (any error other than positive `NotFound`).
+    pub fn has_permanent_pending(&self, ticks: u64) -> bool {
+        !matches!(
+            fs::symlink_metadata(self.permanent_pending_path(ticks)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound
+        )
+    }
+    pub fn read_permanent_pending(&self, ticks: u64) -> Result<Option<Vec<u8>>> {
+        let path = self.permanent_pending_path(ticks);
+        match self.read_file(
+            &path,
+            screenz_core::history_edits::MAX_PERMANENT_PENDING_BYTES,
+        ) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e)
+                if e.downcast_ref::<io::Error>()
+                    .is_some_and(|ioe| ioe.kind() == io::ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    /// Writes a brand-new `permanent-pending-<ticks>.v1` using create-new semantics
+    /// (`replace = false`), failing if a marker already exists for these ticks.
+    pub fn write_permanent_pending_create_new(&self, ticks: u64, bytes: &[u8]) -> Result<()> {
+        self.ensure_dir()?;
+        let name = screenz_core::history_edits::permanent_pending_file_name(ticks);
+        let temp = self.part(name.clone());
+        let dest = self.path.join(name);
+        atomic_write(&temp, &dest, bytes, false)?;
+        Ok(())
+    }
+    /// Atomically updates an existing `permanent-pending-<ticks>.v1` after commit.
+    pub fn write_permanent_pending_replace(&self, ticks: u64, bytes: &[u8]) -> Result<()> {
+        self.ensure_dir()?;
+        let name = screenz_core::history_edits::permanent_pending_file_name(ticks);
+        let temp = self.part(name.clone());
+        let dest = self.path.join(name);
+        atomic_write(&temp, &dest, bytes, true)?;
+        Ok(())
+    }
+    pub fn list_permanent_pending_ticks(&self) -> Result<Vec<u64>> {
+        if !self.path.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&self.path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(s) = name.to_str()
+                && let Some(ticks) = screenz_core::history_edits::parse_permanent_pending_name(s)
+            {
+                out.push(ticks);
+            }
+        }
+        out.sort_unstable();
+        Ok(out)
+    }
+    pub fn open_permanent_part(&self, key: Key) -> Result<(PathBuf, File)> {
+        self.ensure_dir()?;
+        if Key::parse(&key.name(false)) != Some((key, false)) {
+            return Err("invalid permanent capture key".into());
+        }
+        let temp = self.part(key.name(false));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .access_mode(FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0 | DELETE.0)
+            .create_new(true)
+            .share_mode(FILE_SHARE_DELETE.0)
+            .open(&temp)?;
+        Ok((temp, file))
+    }
+    pub fn rename_replace_permanent(&self, temp: &Path, dest: &Path, replace: bool) -> Result<()> {
+        if let Ok(meta) = fs::symlink_metadata(dest)
+            && (!regular(&meta) || meta.permissions().readonly())
+        {
+            return Err("protected history entry".into());
+        }
+        let mut flags = MOVEFILE_WRITE_THROUGH;
+        if replace {
+            flags |= MOVEFILE_REPLACE_EXISTING;
+        }
+        unsafe {
+            MoveFileExW(
+                &HSTRING::from(temp.as_os_str()),
+                &HSTRING::from(dest.as_os_str()),
+                flags,
+            )?;
+        }
+        Ok(())
+    }
+    pub fn write_thumbnail(&self, key: Key, thumb_png: &[u8]) -> Result<()> {
+        self.ensure_dir()?;
+        let dest = self.path(key, true);
+        if let Ok(meta) = fs::symlink_metadata(&dest)
+            && (!regular(&meta) || meta.permissions().readonly())
+        {
+            return Err("protected thumbnail entry".into());
+        }
+        let temp = self.part(key.name(true));
+        atomic_write(&temp, &dest, thumb_png, true)?;
+        Ok(())
+    }
+    pub fn delete_path_permanently(&self, path: &Path) -> Result<()> {
+        let file = match OpenOptions::new()
+            .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let meta = file.metadata()?;
+        if !regular(&meta) || meta.permissions().readonly() {
+            return Err("history item protected".into());
+        }
+        Self::remove(&file)
+    }
+    pub fn list_capture_part_names(&self, ticks: u64) -> Result<Vec<String>> {
+        if !self.path.is_dir() {
+            return Ok(Vec::new());
+        }
+        let prefix = format!("screenz-{ticks:018}-");
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&self.path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(s) = name.to_str()
+                && s.starts_with(&prefix)
+                && store_part(s)
+            {
+                out.push(s.to_owned());
+            }
+        }
+        Ok(out)
+    }
+    pub fn has_session(&self, key: Key) -> bool {
+        self.session.lock().unwrap().contains_key(&key)
     }
     pub fn ocr_version_path(&self) -> PathBuf {
         self.path.join(OCR_VERSION_FILE)
@@ -507,6 +683,108 @@ impl Folder {
         if let Ok(file) = self.delete_ocr(key) {
             let _ = Self::remove(&file);
         }
+    }
+    pub fn remove_flat_if_present(&self, key: Key) {
+        if let Ok(file) = self.delete_flat(key) {
+            let _ = Self::remove(&file);
+        }
+    }
+    /// Stages a rendered flat PNG with its `szMk` chunk to a temporary `.part` file, then
+    /// runs `commit_with_gate` to atomically rename it into place only if the caller's
+    /// serialized marks check confirms the `.marks` bytes on disk still match.
+    pub fn write_flat_committed(
+        &self,
+        key: Key,
+        write_final: impl FnOnce(&mut File) -> Result<()>,
+        commit_gate: impl FnOnce(u64, &dyn Fn() -> Result<()>) -> Result<bool>,
+    ) -> Result<bool> {
+        if Key::parse(&key.name(false)) != Some((key, false)) {
+            return Err("invalid flat key".into());
+        }
+        if self.has_session(key) {
+            return Ok(false);
+        }
+        let original = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(self.path(key, false))?;
+        if !regular(&original.metadata()?) {
+            return Err("invalid original".into());
+        }
+        let dest = self.flat_path(key);
+        if let Ok(meta) = fs::symlink_metadata(&dest)
+            && (!regular(&meta) || meta.permissions().readonly())
+        {
+            return Err("protected flat entry".into());
+        }
+        let temp = self.part(key.flat());
+        let mut file = OpenOptions::new()
+            .write(true)
+            .access_mode(FILE_GENERIC_WRITE.0 | DELETE.0)
+            .create_new(true)
+            .share_mode(FILE_SHARE_DELETE.0)
+            .open(&temp)?;
+        let staged = (|| -> Result<u64> {
+            write_final(&mut file)?;
+            file.sync_all()?;
+            Ok(file.metadata()?.len())
+        })();
+        let staged_len = match staged {
+            Ok(len) => len,
+            Err(e) => {
+                let _ = Self::remove(&file);
+                return Err(e);
+            }
+        };
+        let renamed = commit_gate(staged_len, &|| {
+            unsafe {
+                MoveFileExW(
+                    &HSTRING::from(temp.as_os_str()),
+                    &HSTRING::from(dest.as_os_str()),
+                    MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING,
+                )?;
+            }
+            Ok(())
+        });
+        let committed = match renamed {
+            Ok(true) => true,
+            Ok(false) => {
+                let _ = Self::remove(&file);
+                false
+            }
+            Err(e) => {
+                let _ = Self::remove(&file);
+                return Err(e);
+            }
+        };
+        drop(file);
+        drop(original);
+        if committed
+            && matches!(
+                fs::symlink_metadata(self.path(key, false)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound
+            )
+        {
+            self.remove_flat_if_present(key);
+            return Ok(false);
+        }
+        Ok(committed)
+    }
+    pub fn open_temp_part(&self, key: Key) -> Result<(PathBuf, File)> {
+        self.ensure_dir()?;
+        let temp = self.part(key.flat());
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .access_mode(FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0 | DELETE.0)
+            .create_new(true)
+            .share_mode(FILE_SHARE_DELETE.0)
+            .open(&temp)?;
+        Ok((temp, file))
+    }
+    pub fn discard_temp_part(file: &File) {
+        let _ = Self::remove(file);
     }
     pub fn read_ocr(&self, key: Key) -> Result<Option<Vec<u8>>> {
         if self.session.lock().unwrap().contains_key(&key) {
@@ -645,16 +923,24 @@ impl Folder {
         if let Some(entry) = self.session.lock().unwrap().get(&key) {
             return Ok(entry.marks.clone());
         }
-        match self.read_file(&self.marks_path(key), 1 << 20) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e)
-                if e.downcast_ref::<io::Error>()
-                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
-            {
-                Ok(None)
-            }
-            Err(e) => Err(e),
+        let max = 1 << 20;
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+            .open(self.marks_path(key))
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let meta = file.metadata()?;
+        if !regular(&meta) || meta.len() > max {
+            return Err("invalid history file".into());
         }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(max).read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
     }
     fn read_file(&self, path: &Path, max: u64) -> Result<Vec<u8>> {
         let file = OpenOptions::new()
@@ -673,12 +959,28 @@ impl Folder {
 
     pub fn clean_parts(&self) -> Result<()> {
         self.ensure_dir()?;
+        let pending_ticks: std::collections::HashSet<u64> =
+            self.list_permanent_pending_ticks()?.into_iter().collect();
         for entry in fs::read_dir(&self.path)? {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             let orphan = Key::part(name).and_then(|(key, part)| (part != 0).then_some(key));
             if orphan.is_none() && !store_part(name) {
+                continue;
+            }
+            // Do not touch files belonging to a capture with an active permanent-edit pending marker.
+            if let Some((key, _)) = Key::part(name)
+                && pending_ticks.contains(&key.ticks)
+            {
+                continue;
+            }
+            if let Some(rest) = name.strip_prefix("screenz-")
+                && let Some((stamp, _)) = rest.split_once('-')
+                && stamp.len() == 18
+                && let Ok(ticks) = stamp.parse::<u64>()
+                && pending_ticks.contains(&ticks)
+            {
                 continue;
             }
             let file = OpenOptions::new()
@@ -719,11 +1021,28 @@ impl Folder {
             return Err("invalid original".into());
         }
         let dest = self.marks_path(key);
-        for path in [&dest, &self.path(key, true)] {
+        for path in [&dest, &self.flat_path(key), &self.path(key, true)] {
             if let Ok(meta) = fs::symlink_metadata(path)
                 && (!regular(&meta) || meta.permissions().readonly())
             {
                 return Err("protected history entry".into());
+            }
+        }
+        // Remove any existing flat PNG before committing new marks so a pasted flat
+        // path never shows a picture older than the new marks. If removal fails,
+        // still commit the new marks so the old flat fails its hash binding; the
+        // flat writer will replace it once the lock clears.
+        match self.delete_flat(key) {
+            Ok(file) => {
+                if let Err(e) = Self::remove(&file) {
+                    crate::log::recovered(format!("remove old flat png before marks commit: {e}"));
+                }
+            }
+            Err(e)
+                if e.downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => {}
+            Err(e) => {
+                crate::log::recovered(format!("open old flat png before marks commit: {e}"));
             }
         }
         // Remove the old thumbnail first. If another handle prevents removal,
@@ -741,6 +1060,63 @@ impl Folder {
         };
         drop(atomic_write(&self.part(key.marks()), &dest, bytes, true)?);
         removed?;
+        if let Some(data) = thumb {
+            drop(atomic_write(
+                &self.temp(key, true),
+                &self.path(key, true),
+                data,
+                true,
+            )?);
+        }
+        Ok(())
+    }
+
+    /// Removes `.marks` and `.flat.png` when edits are cleared (empty document or "Remove all edits"),
+    /// and updates or clears `.thumb.png`.
+    pub fn clear_edits(&self, key: Key, thumb: Option<&[u8]>) -> Result<()> {
+        if Key::parse(&key.name(false)) != Some((key, false)) {
+            return Err("invalid edit".into());
+        }
+        if let Some(entry) = self.session.lock().unwrap().get_mut(&key) {
+            entry.marks = None;
+            entry.thumb = thumb.map(Into::into);
+            return Ok(());
+        }
+        let original = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(self.path(key, false))?;
+        if !regular(&original.metadata()?) {
+            return Err("invalid original".into());
+        }
+        for path in [
+            &self.marks_path(key),
+            &self.flat_path(key),
+            &self.path(key, true),
+        ] {
+            if let Ok(meta) = fs::symlink_metadata(path)
+                && (!regular(&meta) || meta.permissions().readonly())
+            {
+                return Err("protected history entry".into());
+            }
+        }
+        let remove_if_found = |res: Result<File>| -> Result<()> {
+            match res {
+                Ok(file) => Self::remove(&file),
+                Err(e)
+                    if e.downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+                {
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        };
+        remove_if_found(self.delete_flat(key))?;
+        remove_if_found(self.delete_marks(key))?;
+        let removed_thumb = remove_if_found(self.deletable(key, true));
+        removed_thumb?;
         if let Some(data) = thumb {
             drop(atomic_write(
                 &self.temp(key, true),
@@ -920,6 +1296,9 @@ impl Folder {
     pub fn delete_ocr_busy(&self, key: Key) -> Result<File> {
         self.checked_delete(self.ocr_busy_path(key), key)
     }
+    pub fn delete_flat(&self, key: Key) -> Result<File> {
+        self.checked_delete(self.flat_path(key), key)
+    }
     fn checked_delete(&self, path: PathBuf, key: Key) -> Result<File> {
         if Key::parse(&key.name(false)) != Some((key, false)) {
             return Err("invalid history key".into());
@@ -1019,17 +1398,62 @@ impl Folder {
             return Ok(Some(effective));
         }
         if maintenance {
-            self.retain(requested, &shared.pinned)?;
+            self.retain_with_permanent(requested, &shared.pinned, None, None, &shared.permanent)?;
         }
         Ok(Some(requested))
+    }
+
+    pub(super) fn enforce_policy_limits(
+        &self,
+        user_limits: Option<Limits>,
+        saved: Option<Key>,
+        shared: &super::Shared,
+        policy: &crate::policy::Policy,
+    ) -> Result<Option<Limits>> {
+        if !policy.has_history_limits() {
+            return Ok(user_limits);
+        }
+        let eff = policy.effective_history_limits(
+            user_limits.is_some(),
+            user_limits.map_or(0, |l| l.items),
+            user_limits.map_or(0, |l| l.bytes),
+        );
+        let eff_cap = Limits {
+            items: eff.items,
+            bytes: eff.bytes,
+        };
+        let ledger = self.path.parent().map(|p| p.join(crate::share::STATE_FILE));
+        self.retain_approved_with_ledger_and_policy_log(
+            eff_cap,
+            &shared.pinned,
+            saved,
+            None,
+            ledger.as_deref(),
+            true,
+            Some((user_limits, &shared.policy_eviction_logged)),
+            Some(&shared.permanent),
+        )?;
+        Ok(Some(eff_cap))
+    }
+
+    pub fn total_bytes(&self) -> Result<u64> {
+        let mut total = 0u64;
+        for (_, sizes) in self.index()? {
+            for n in sizes.into_iter().flatten() {
+                total = total.saturating_add(n);
+            }
+        }
+        Ok(total)
     }
 
     pub fn forecast(&self, limits: Limits) -> Result<(Limits, Vec<Key>)> {
         let mut total = Limits { items: 0, bytes: 0 };
         let mut remove = Vec::new();
-        for (key, [full, thumb, marks, share, ocr, ocr_busy]) in self.index()?.into_iter().rev() {
+        for (key, [full, thumb, marks, share, ocr, ocr_busy, flat]) in
+            self.index()?.into_iter().rev()
+        {
             total.items += u64::from(full.is_some());
-            for n in [full, thumb, marks, share, ocr, ocr_busy]
+            for n in [full, thumb, marks, share, ocr, ocr_busy, flat]
                 .into_iter()
                 .flatten()
             {
@@ -1041,9 +1465,11 @@ impl Folder {
         }
         Ok((total, remove))
     }
+    #[cfg(test)]
     pub fn retain(&self, limits: Limits, pinned: &Mutex<Option<Key>>) -> Result<()> {
         self.retain_except(limits, pinned, None)
     }
+    #[cfg(test)]
     pub fn retain_except(
         &self,
         limits: Limits,
@@ -1068,6 +1494,7 @@ impl Folder {
         }
         first_err
     }
+    #[cfg(test)]
     pub(super) fn retain_approved(
         &self,
         limits: Limits,
@@ -1078,6 +1505,26 @@ impl Folder {
         let ledger = self.path.parent().map(|p| p.join(crate::share::STATE_FILE));
         self.retain_approved_with_ledger(limits, pinned, saved, approved, ledger.as_deref(), true)
     }
+    pub(super) fn retain_with_permanent(
+        &self,
+        limits: Limits,
+        pinned: &Mutex<Option<Key>>,
+        saved: Option<Key>,
+        approved: Option<&[Key]>,
+        permanent: &super::permanent::PermanentState,
+    ) -> Result<()> {
+        let ledger = self.path.parent().map(|p| p.join(crate::share::STATE_FILE));
+        self.retain_approved_with_ledger_and_policy_log(
+            limits,
+            pinned,
+            saved,
+            approved,
+            ledger.as_deref(),
+            true,
+            None,
+            Some(permanent),
+        )
+    }
     pub(crate) fn retain_approved_with_ledger(
         &self,
         limits: Limits,
@@ -1087,12 +1534,64 @@ impl Folder {
         ledger: Option<&Path>,
         preserve_active_shares: bool,
     ) -> Result<()> {
+        self.retain_approved_with_ledger_and_policy_log(
+            limits,
+            pinned,
+            saved,
+            approved,
+            ledger,
+            preserve_active_shares,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn retain_approved_with_ledger_and_policy_log(
+        &self,
+        limits: Limits,
+        pinned: &Mutex<Option<Key>>,
+        saved: Option<Key>,
+        approved: Option<&[Key]>,
+        ledger: Option<&Path>,
+        preserve_active_shares: bool,
+        policy_log: Option<(Option<Limits>, &std::sync::atomic::AtomicBool)>,
+        permanent: Option<&super::permanent::PermanentState>,
+    ) -> Result<()> {
         let (mut count, mut size) = (0u64, 0u64);
         let mut failed = false;
         let indexed = self.index()?;
+        if let Some((user_limits, logged)) = policy_log
+            && !logged.load(std::sync::atomic::Ordering::Acquire)
+        {
+            let count_removals = |cap: Limits| -> usize {
+                let (mut c, mut s, mut rem) = (0u64, 0u64, 0usize);
+                for (_, &[full, thumb, marks, share, ocr, ocr_busy, flat]) in indexed.iter().rev() {
+                    c += u64::from(full.is_some());
+                    for n in [full, thumb, marks, share, ocr, ocr_busy, flat]
+                        .into_iter()
+                        .flatten()
+                    {
+                        s = s.saturating_add(n);
+                    }
+                    if full.is_some() && (c > cap.items || s > cap.bytes) {
+                        rem += 1;
+                    }
+                }
+                rem
+            };
+            let policy_rem = count_removals(limits);
+            let user_rem = user_limits.map_or(0, count_removals);
+            let extra = policy_rem.saturating_sub(user_rem);
+            if extra > 0 && !logged.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                crate::log::record(format!(
+                    "History retention policy removing {extra} capture(s)."
+                ));
+            }
+        }
         #[cfg(test)]
         run_after_retain_index_hook();
-        for (key, [full, thumb, marks, share, ocr, ocr_busy]) in indexed.into_iter().rev() {
+        for (key, [full, thumb, marks, share, ocr, ocr_busy, flat]) in indexed.into_iter().rev() {
             if full.is_some() {
                 count += 1;
             }
@@ -1102,7 +1601,8 @@ impl Folder {
                 .saturating_add(marks.unwrap_or(0))
                 .saturating_add(share.unwrap_or(0))
                 .saturating_add(ocr.unwrap_or(0))
-                .saturating_add(ocr_busy.unwrap_or(0));
+                .saturating_add(ocr_busy.unwrap_or(0))
+                .saturating_add(flat.unwrap_or(0));
             if saved == Some(key)
                 || count <= limits.items && size <= limits.bytes
                 || approved.is_some_and(|keys| {
@@ -1115,10 +1615,16 @@ impl Folder {
             if *pinned.lock().unwrap_or_else(|e| e.into_inner()) == Some(key) {
                 continue;
             }
+            if permanent.is_some_and(|p| p.is_active(key.ticks))
+                || self.has_permanent_pending(key.ticks)
+            {
+                continue;
+            }
             let delete = || -> Result<()> {
                 let image = full.map(|_| self.deletable(key, false)).transpose()?;
                 let preview = thumb.map(|_| self.deletable(key, true)).transpose()?;
                 let edits = marks.map(|_| self.delete_marks(key)).transpose()?;
+                let flat_img = flat.map(|_| self.delete_flat(key)).transpose()?;
                 let ocr_meta = ocr.map(|_| self.delete_ocr(key)).transpose()?;
                 // Preserve any active share handle in durable share-state.json before
                 // removing the local .share companion during History retention.
@@ -1143,7 +1649,10 @@ impl Folder {
                     .then(|| self.delete_share(key))
                     .transpose()?;
                 let pin = pinned.lock().unwrap_or_else(|e| e.into_inner());
-                if *pin == Some(key) {
+                if *pin == Some(key)
+                    || permanent.is_some_and(|p| p.is_active(key.ticks))
+                    || self.has_permanent_pending(key.ticks)
+                {
                     return Ok(());
                 }
                 if let Some(image) = image {
@@ -1155,14 +1664,18 @@ impl Folder {
                 if let Some(edits) = edits {
                     Self::remove(&edits)?;
                 }
+                if let Some(flat_img) = flat_img {
+                    Self::remove(&flat_img)?;
+                }
                 if let Some(ocr_meta) = ocr_meta {
                     Self::remove(&ocr_meta)?;
                 }
                 if let Some(share_meta) = share_meta {
                     Self::remove(&share_meta)?;
                 }
-                // After handles are dropped and PNG is gone, remove any .ocr / .ocr.busy best-effort
-                // (marker is not in the `?` chain so a marker that already vanished is never an error).
+                // After handles are dropped and PNG is gone, remove any raced .flat.png / .ocr / .ocr.busy best-effort
+                // (not in the `?` chain so a companion that already vanished is never an error).
+                self.remove_flat_if_present(key);
                 self.remove_ocr_if_present(key);
                 self.remove_ocr_busy(key);
                 if preserve_share_file {

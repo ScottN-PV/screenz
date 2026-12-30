@@ -505,6 +505,9 @@ pub fn put_object(
     content_type: &str,
     body: &[u8],
 ) -> Result<()> {
+    if crate::policy::current().disable_sharing {
+        return Err(crate::policy::SHARING_DISABLED_MESSAGE.into());
+    }
     if body.len() > MAX_UPLOAD_BYTES {
         return Err("Capture exceeds 25 MiB share limit. Use Save as instead.".into());
     }
@@ -548,6 +551,9 @@ pub fn upload_capture(
     width: u32,
     height: u32,
 ) -> Result<UploadResult> {
+    if crate::policy::current().disable_sharing {
+        return Err(crate::policy::SHARING_DISABLED_MESSAGE.into());
+    }
     if png_bytes.len() > MAX_UPLOAD_BYTES {
         return Err("Capture exceeds 25 MiB share limit. Use Save as instead.".into());
     }
@@ -639,6 +645,9 @@ fn probe_public_listing(target_url: &ParsedUrl, path: &str) -> bool {
 }
 
 pub fn test_connection(cfg: &ShareConfig, creds: &Credentials) -> Result<TestOutcome> {
+    if crate::policy::current().disable_sharing {
+        return Err(crate::policy::SHARING_DISABLED_MESSAGE.into());
+    }
     let target = S3Target::from_config(cfg)?;
     creds.validate()?;
     let probe_id = random_id()?;

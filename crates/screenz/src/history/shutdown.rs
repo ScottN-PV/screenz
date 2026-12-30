@@ -122,6 +122,7 @@ impl History {
         if let Some(ocr_worker) = self.ocr_worker.take() {
             ocr_worker.stop_and_join(shared, Duration::from_millis(800));
         }
+        shared.flat.stop_and_join(Duration::from_millis(1500));
         shared.boost_export();
         let _ = shared.post(&shared.window, WM_CLOSE);
         if let Some(writer) = self.writer.take() {

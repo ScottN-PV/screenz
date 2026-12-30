@@ -367,6 +367,23 @@ fn drawable(w: i32, h: i32) -> bool {
     w > 0 && h > 0
 }
 
+pub(super) fn completes_stored_close(message: &str) -> bool {
+    matches!(
+        message,
+        "Copied"
+            | "Saved"
+            | "Moved to Recycle Bin"
+            | "Deleted permanently"
+            | "Path copied"
+            | "Copy path failed"
+            | "History off · no saved file"
+            | "File not found"
+            | "Edits still saving · try again"
+            | "Unreadable edits · path not copied"
+            | crate::history::permanent::PERMANENT_COMPLETED_NOTICE
+    )
+}
+
 fn clamp_window(r: Area, b: Area) -> Area {
     let w = r.w.min(b.w).max(1);
     let h = r.h.min(b.h).max(1);
@@ -633,7 +650,7 @@ impl Window {
                 if self.with_session(|s| {
                     Ok(matches!(
                         s.view.button_at(p),
-                        Some(super::Action::Copy | super::Action::Save)
+                        Some(super::Action::Copy | super::Action::CopyPath | super::Action::Save)
                     ))
                 })? {
                     self.with_session(|s| {
@@ -671,30 +688,23 @@ impl Window {
                 continue;
             }
             if let Command::Menu(key) = command {
-                let (edited, share_enabled, has_active_share) = self.with_session(|s| {
-                    let edited = s.view.docs.get(&key).is_some_and(|d| !d.doc.0.is_empty());
-                    let has_share =
-                        crate::share::ShareRecord::load(&s.folder, key).is_some_and(|r| !r.deleted);
-                    s.view.shared_keys.insert(key, has_share);
-                    Ok((edited, s.view.share_enabled(), has_share))
-                })?;
+                let (edited, can_perm, share_enabled, has_active_share) =
+                    self.with_session(|s| {
+                        let edited = s.view.docs.get(&key).is_some_and(|d| !d.doc.0.is_empty());
+                        let can_perm = s.can_make_permanent(key);
+                        let has_share = crate::share::ShareRecord::load(&s.folder, key)
+                            .is_some_and(|r| !r.deleted);
+                        s.view.shared_keys.insert(key, has_share);
+                        Ok((edited, can_perm, s.view.share_enabled(), has_share))
+                    })?;
                 self.modal.set(true);
                 let _modal = ModalGuard(&self.modal);
-                let picked = actions::menu(self.hwnd, edited, share_enabled, has_active_share)?;
+                let picked =
+                    actions::menu(self.hwnd, edited, can_perm, share_enabled, has_active_share)?;
                 drop(_modal);
                 if let Some(action) = picked {
                     self.with_session(|s| s.menu_action(key, action))?;
                 }
-                continue;
-            }
-            if let Command::CopyPath(key) = command {
-                let folder = self.with_session(|s| Ok(s.folder.clone()))?;
-                let mut clip = crate::clipboard::WinClipboard { owner: self.hwnd };
-                let msg = actions::copy_path(&folder, key, &mut clip);
-                self.with_session(|s| {
-                    s.view.notify(msg);
-                    Ok(())
-                })?;
                 continue;
             }
             let (folder, shared) =
@@ -702,9 +712,37 @@ impl Window {
             let (tx, rx) = std::sync::mpsc::channel();
             let owner = self.hwnd.0 as isize;
             match command {
-                Command::Menu(_) | Command::Pick | Command::CopyPath(_) => unreachable!(),
+                Command::Menu(_) | Command::Pick => unreachable!(),
+                Command::CopyPath(key) => {
+                    let snapshot = self
+                        .with_session(|s| Ok(actions::CopyPathSnapshot::current(&s.view, key)))?;
+                    let state = shared.clone();
+                    shared.spawn("Screenz copy path", move || {
+                        let mut clip = crate::clipboard::WinClipboard {
+                            owner: HWND(owner as _),
+                        };
+                        let msg = actions::copy_path_for_snapshot(
+                            &folder,
+                            key,
+                            &snapshot,
+                            Some(&state),
+                            crate::history::flat::COPY_PATH_WAIT_LIMIT,
+                            &mut clip,
+                        );
+                        state.complete(tx, msg);
+                    })?;
+                }
                 Command::Copy(key, generation) => {
-                    let source = self.with_session(|s| actions::Source::current(&s.view, key))?;
+                    let source = match self.with_session(|s| Ok(action_source_or_notice(s, key)))? {
+                        Ok(src) => src,
+                        Err(msg) => {
+                            self.with_session(|s| {
+                                s.view.notify(msg);
+                                Ok(())
+                            })?;
+                            continue;
+                        }
+                    };
                     let state = shared.clone();
                     shared.spawn("Screenz copy", move || {
                         if let Err(e) = actions::copy(&folder, key, source)
@@ -716,7 +754,16 @@ impl Window {
                     })?;
                 }
                 Command::Save(key, stamp, last) => {
-                    let source = self.with_session(|s| actions::Source::current(&s.view, key))?;
+                    let source = match self.with_session(|s| Ok(action_source_or_notice(s, key)))? {
+                        Ok(src) => src,
+                        Err(msg) => {
+                            self.with_session(|s| {
+                                s.view.notify(msg);
+                                Ok(())
+                            })?;
+                            continue;
+                        }
+                    };
                     self.modal.set(true);
                     let _modal = ModalGuard(&self.modal);
                     let chosen = actions::choose(self.hwnd, &stamp, &last)?;
@@ -741,8 +788,19 @@ impl Window {
                     })?;
                 }
                 Command::Delete(key) => {
-                    let active_share =
-                        crate::share::ShareRecord::load(&folder, key).filter(|r| !r.deleted);
+                    let active_share = match prepare_delete_share_record(&shared, &folder, key) {
+                        Ok(rec) => rec,
+                        Err(msg) => {
+                            self.with_session(|s| {
+                                s.view.notify(msg);
+                                Ok(())
+                            })?;
+                            continue;
+                        }
+                    };
+                    if shared.changed.load(Ordering::Acquire) {
+                        self.with_session(Session::refresh)?;
+                    }
                     let share_choice = if let Some(ref rec) = active_share {
                         self.modal.set(true);
                         let _modal = ModalGuard(&self.modal);
@@ -758,41 +816,61 @@ impl Window {
                     let share_cfg = crate::share::active_config();
                     let state = shared.clone();
                     shared.spawn("Screenz recycle", move || {
-                        if let Some((choice, rec)) = share_choice {
-                            match choice {
-                                crate::share::DeleteSharedChoice::DeleteRemoteAndLocal => {
-                                    if let Err(e) = actions::delete_share(&folder, key, &share_cfg)
-                                    {
-                                        log::record(format!("history delete remote share: {e}"));
-                                        state.complete(tx, "Delete link failed · item kept");
-                                        return;
+                        let message = actions::run_delete_with_cancel(&state, &folder, key, || {
+                            if let Some((choice, rec)) = share_choice {
+                                match choice {
+                                    crate::share::DeleteSharedChoice::DeleteRemoteAndLocal => {
+                                        if let Err(e) =
+                                            actions::delete_share(&folder, key, &share_cfg)
+                                        {
+                                            log::record(format!(
+                                                "history delete remote share: {e}"
+                                            ));
+                                            return Ok("Delete link failed · item kept");
+                                        }
                                     }
-                                }
-                                crate::share::DeleteSharedChoice::KeepRemoteDeleteLocal => {
-                                    if let Err(e) = crate::share::record_ledger(&rec) {
-                                        log::record(format!(
-                                            "history preserve share handle before recycle: {e}"
-                                        ));
-                                        state
-                                            .complete(tx, "Could not save link handle · item kept");
-                                        return;
+                                    crate::share::DeleteSharedChoice::KeepRemoteDeleteLocal => {
+                                        if let Err(e) = crate::share::record_ledger(&rec) {
+                                            log::record(format!(
+                                                "history preserve share handle before recycle: {e}"
+                                            ));
+                                            return Ok("Could not save link handle · item kept");
+                                        }
                                     }
+                                    crate::share::DeleteSharedChoice::Cancel => return Ok(""),
                                 }
-                                crate::share::DeleteSharedChoice::Cancel => return,
                             }
+                            Apartment::new(COINIT_APARTMENTTHREADED)
+                                .and_then(|_com| actions::recycle(HWND(owner as _), &folder, key))
+                        })
+                        .unwrap_or_else(|e| {
+                            log::record(format!("history delete: {e}"));
+                            "Delete failed"
+                        });
+                        if message.is_empty() {
+                            return;
                         }
-                        let message = Apartment::new(COINIT_APARTMENTTHREADED)
-                            .and_then(|_com| actions::recycle(HWND(owner as _), &folder, key))
-                            .unwrap_or_else(|e| {
-                                log::record(format!("history delete: {e}"));
-                                "Delete failed"
-                            });
+                        if matches!(
+                            message,
+                            "Delete link failed · item kept"
+                                | "Could not save link handle · item kept"
+                        ) {
+                            state.complete(tx, message);
+                            return;
+                        }
                         state.changed.store(true, Ordering::Release);
                         let _ = state.post(&state.window, CHANGED);
                         state.complete(tx, message);
                     })?;
                 }
                 Command::Share(key) => {
+                    if crate::policy::current().disable_sharing {
+                        self.with_session(|s| {
+                            s.view.notify(crate::policy::SHARING_DISABLED_MESSAGE);
+                            Ok(())
+                        })?;
+                        continue;
+                    }
                     let cfg = crate::share::active_config();
                     if !cfg.configured() {
                         self.with_session(|s| {
@@ -816,7 +894,16 @@ impl Window {
                             &cfg.bucket,
                         );
                     }
-                    let source = self.with_session(|s| actions::Source::current(&s.view, key))?;
+                    let source = match self.with_session(|s| Ok(action_source_or_notice(s, key)))? {
+                        Ok(src) => src,
+                        Err(msg) => {
+                            self.with_session(|s| {
+                                s.view.notify(msg);
+                                Ok(())
+                            })?;
+                            continue;
+                        }
+                    };
                     let expected_seq = crate::clipboard::sequence_number();
                     let state = shared.clone();
                     self.with_session(|s| {
@@ -837,7 +924,9 @@ impl Window {
                             Err(e) => {
                                 let text = e.to_string();
                                 log::record(format!("history share: {text}"));
-                                if text.contains("25 MiB") {
+                                if text == crate::policy::SHARING_DISABLED_MESSAGE {
+                                    crate::policy::SHARING_DISABLED_MESSAGE
+                                } else if text.contains("25 MiB") {
                                     "Too large (>25 MiB) · use Save as"
                                 } else {
                                     "Share failed · check Settings"
@@ -866,6 +955,49 @@ impl Window {
                         state.changed.store(true, Ordering::Release);
                         let _ = state.post(&state.window, CHANGED);
                         state.complete(tx, message);
+                    })?;
+                }
+                Command::MakePermanent(key) => {
+                    let can_perm = self.with_session(|s| Ok(s.can_make_permanent(key)))?;
+                    if !can_perm {
+                        self.with_session(|s| {
+                            s.view.notify("Edits still saving · try again");
+                            Ok(())
+                        })?;
+                        continue;
+                    }
+                    let has_active_share =
+                        crate::share::ShareRecord::load(&folder, key).is_some_and(|r| !r.deleted);
+                    self.modal.set(true);
+                    let _modal = ModalGuard(&self.modal);
+                    let confirmed = actions::confirm_make_permanent(self.hwnd, has_active_share);
+                    drop(_modal);
+                    if !confirmed {
+                        continue;
+                    }
+                    let state = shared.clone();
+                    self.with_session(|s| {
+                        start_permanent_job_with_spawner(s, key, |ptx| {
+                            shared.spawn("Screenz permanent", move || {
+                                let message = match crate::history::permanent::make_edits_permanent(
+                                    &state, &folder, key, None,
+                                ) {
+                                    Ok(outcome) => {
+                                        let notice = outcome.notice();
+                                        let _ = ptx.send(Ok(outcome));
+                                        notice
+                                    }
+                                    Err(e) => {
+                                        log::record(format!("history make edits permanent: {e}"));
+                                        let _ = ptx.send(Err(()));
+                                        e.notice
+                                    }
+                                };
+                                // Do NOT post CHANGED ahead of DONE: apply_permanent_completed runs refresh()
+                                // while preserving selection and editor state across key changes and search filters.
+                                state.complete(tx, message);
+                            })
+                        })
                     })?;
                 }
             }
@@ -917,13 +1049,9 @@ impl Window {
                 && let Ok(message) = rx.try_recv()
             {
                 s.actions.response = None;
+                handle_permanent_finish(s);
                 s.view.clear_focus();
-                if self.close_after_action.replace(false)
-                    && matches!(
-                        message,
-                        "Copied" | "Saved" | "Moved to Recycle Bin" | "Deleted permanently"
-                    )
-                {
+                if self.close_after_action.replace(false) && completes_stored_close(message) {
                     unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))? };
                 }
                 s.view.notify(message);
@@ -952,7 +1080,7 @@ impl Window {
                 redraw = true;
             }
             if bits & RECEIVE != 0 {
-                redraw |= s.view.receive(&s.loader);
+                redraw |= s.receive();
             }
             if bits & REFRESH != 0 && s.shared.changed.load(Ordering::Acquire) {
                 if let Err(e) = s.refresh() {
@@ -1053,7 +1181,7 @@ impl Window {
                     s.end_scroll_drag(false);
                 }
             }
-            s.view.sync(&mut s.loader, &s.shared);
+            s.view.sync(&mut s.loader, &s.shared, &s.folder);
             if let Some(key) = s.view.grid.key() {
                 if s.view.canvas.is_some() {
                     s.view.search.ensure_doc_loaded(&s.folder, key);
@@ -1129,6 +1257,90 @@ impl Window {
     }
 }
 
+pub(super) fn action_source_or_notice(
+    s: &Session,
+    key: super::Key,
+) -> std::result::Result<actions::Source, &'static str> {
+    match actions::Source::current(&s.view, &s.folder, key) {
+        Ok(src) => {
+            if s.shared.permanent.is_active(key.ticks)
+                || s.actions
+                    .permanent_in_flight
+                    .is_some_and(|k| k.ticks == key.ticks)
+            {
+                let disk = super::editor::load(&s.folder, key);
+                if disk.damaged || !disk.doc.0.is_empty() {
+                    return Err(s
+                        .permanent_block_notice(key)
+                        .unwrap_or("Making edits permanent…"));
+                }
+            }
+            Ok(src)
+        }
+        Err(_) => Err(s.permanent_block_notice(key).unwrap_or("Action failed")),
+    }
+}
+
+pub(super) fn prepare_delete_share_record(
+    shared: &Arc<Shared>,
+    folder: &Folder,
+    key: super::Key,
+) -> std::result::Result<Option<crate::share::ShareRecord>, &'static str> {
+    if shared.permanent.is_active(key.ticks) {
+        return Err(actions::DELETE_BLOCKED_BY_PERMANENT_PENDING);
+    }
+    if folder.has_permanent_pending(key.ticks) {
+        let _ = crate::history::permanent::recover_permanent_pending_for_ticks(
+            shared, folder, key.ticks, None,
+        );
+        if folder.has_permanent_pending(key.ticks) {
+            return Err(actions::DELETE_BLOCKED_BY_PERMANENT_PENDING);
+        }
+    }
+    Ok(crate::share::ShareRecord::load(folder, key).filter(|r| !r.deleted))
+}
+
+pub(super) fn start_permanent_job_with_spawner<F>(
+    s: &mut Session,
+    key: super::Key,
+    spawn: F,
+) -> Result<()>
+where
+    F: FnOnce(
+        std::sync::mpsc::Sender<
+            std::result::Result<crate::history::permanent::PermanentOutcome, ()>,
+        >,
+    ) -> Result<()>,
+{
+    let (ptx, prx) = std::sync::mpsc::channel();
+    s.actions.permanent_rx = Some(prx);
+    s.actions.permanent_in_flight = Some(key);
+    s.view.saves.pending.remove(&key);
+    s.view.notify("Making edits permanent…");
+    if let Err(e) = spawn(ptx) {
+        s.actions.permanent_rx = None;
+        s.actions.permanent_in_flight = None;
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub(super) fn handle_permanent_finish(s: &mut Session) {
+    let finished_key = s.actions.permanent_in_flight.take();
+    if let Some(prx) = s.actions.permanent_rx.take() {
+        match prx.try_recv() {
+            Ok(Ok(outcome)) => s.apply_permanent_completed(outcome),
+            _ => {
+                if let Some(k) = finished_key {
+                    s.apply_permanent_failed(k);
+                }
+            }
+        }
+    } else if let Some(k) = finished_key {
+        s.apply_permanent_failed(k);
+    }
+}
+
 fn show_history(window: &Window, no_activate: bool) -> Result<RECT> {
     let hwnd = window.hwnd;
     unsafe {
@@ -1176,6 +1388,9 @@ pub fn run(
 ) -> Result<()> {
     let started = Instant::now();
     shared.changed.store(false, Ordering::Release);
+    shared
+        .flat
+        .request_backfill(shared, path.clone(), std::time::Duration::ZERO);
     let session = shared.session.clone();
     let index_path = path.clone();
     let scan_job = std::thread::Builder::new()
@@ -1251,7 +1466,7 @@ pub fn run(
             },
             ..Default::default()
         },
-        loader: Loader::with_session(path, hwnd, shared.session.clone())?,
+        loader: Loader::with_shared(path, hwnd, Some(shared.clone()))?,
         last: PathBuf::from(state.lines().nth(1).unwrap_or_default()),
     };
     #[cfg(test)]

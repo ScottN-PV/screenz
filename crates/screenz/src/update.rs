@@ -316,6 +316,9 @@ pub fn cleanup_on_uninstall() -> Result<()> {
 }
 
 pub fn check() -> Result<()> {
+    if crate::policy::current().disable_update_check {
+        return Err(crate::policy::UPDATES_MANAGED_MESSAGE.into());
+    }
     if !installed() {
         return Err("check requires an installed copy".into());
     }

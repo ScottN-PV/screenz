@@ -12,10 +12,13 @@ mod engine;
 pub mod error;
 pub mod gdi;
 pub mod monitor;
+pub mod ocr;
 mod overlay;
+pub mod policy;
 mod pump;
 mod static_assert;
 mod system_events;
+pub mod uia;
 /// Windows.Graphics.Capture, kept apart from the engine. An open session of it makes the
 /// compositor draw the cursor into Desktop Duplication frames, so nothing in the engine opens one.
 pub mod wgc;

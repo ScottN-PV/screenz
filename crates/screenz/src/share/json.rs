@@ -6,6 +6,7 @@ pub enum Value {
     Null,
     Bool(bool),
     Uint(u64),
+    Number(String),
     Str(String),
     Array(Vec<Value>),
     Object(BTreeMap<String, Value>),
@@ -53,7 +54,7 @@ pub fn zeroize_value(val: &mut Value) {
             }
         }
         Value::Object(map) => zeroize_map(map),
-        Value::Null | Value::Bool(_) | Value::Uint(_) => {}
+        Value::Null | Value::Bool(_) | Value::Uint(_) | Value::Number(_) => {}
     }
 }
 
@@ -99,6 +100,7 @@ fn write_value(val: &Value, out: &mut String) {
             use std::fmt::Write;
             let _ = write!(out, "{n}");
         }
+        Value::Number(s) => out.push_str(s),
         Value::Str(s) => escape_string(s, out),
         Value::Array(items) => {
             out.push('[');
@@ -174,7 +176,7 @@ impl<'a> Parser<'a> {
             b't' => self.expect_lit(b"true").map(|()| Value::Bool(true)),
             b'f' => self.expect_lit(b"false").map(|()| Value::Bool(false)),
             b'n' => self.expect_lit(b"null").map(|()| Value::Null),
-            b'0'..=b'9' => self.parse_uint().map(Value::Uint),
+            b'-' | b'0'..=b'9' => self.parse_number(),
             _ => Err("unexpected token in JSON".into()),
         }
     }
@@ -186,16 +188,58 @@ impl<'a> Parser<'a> {
             Err("invalid JSON literal".into())
         }
     }
-    fn parse_uint(&mut self) -> Result<u64> {
+    fn parse_number(&mut self) -> Result<Value> {
         let start = self.pos;
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+        let negative = self.peek() == Some(b'-');
+        if negative {
             self.pos += 1;
         }
-        let s = std::str::from_utf8(&self.bytes[start..self.pos])?;
-        if s.len() > 1 && s.starts_with('0') {
-            return Err("leading zero in JSON number".into());
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err("leading zero in JSON number".into());
+                }
+            }
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err("invalid JSON number".into()),
         }
-        Ok(s.parse()?)
+        let mut is_float = false;
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("missing fractional digits in JSON number".into());
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("missing exponent digits in JSON number".into());
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos])?;
+        if !negative
+            && !is_float
+            && let Ok(u) = s.parse::<u64>()
+        {
+            return Ok(Value::Uint(u));
+        }
+        Ok(Value::Number(s.to_owned()))
     }
     fn parse_hex4(&mut self) -> Result<u16> {
         if self.pos + 4 > self.bytes.len() {

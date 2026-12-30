@@ -1,0 +1,118 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitions xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   revision="1.0"
+                   schemaVersion="1.0"
+                   xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <policyNamespaces>
+    <target prefix="screenz" namespace="Screenz.Policies" />
+  </policyNamespaces>
+  <resources minRequiredRevision="1.0" />
+  <supportedOn>
+    <definitions>
+      <definition name="SUPPORTED_Windows10" displayName="$(string.SUPPORTED_Windows10)" />
+    </definitions>
+  </supportedOn>
+  <categories>
+    <category name="Screenz" displayName="$(string.ScreenzCategory)" explainText="$(string.ScreenzCategoryExplain)" />
+  </categories>
+  <policies>
+    <policy name="DisableSharing"
+            class="Both"
+            displayName="$(string.DisableSharing)"
+            explainText="$(string.DisableSharingExplain)"
+            key="Software\Policies\Screenz"
+            valueName="DisableSharing">
+      <parentCategory ref="Screenz" />
+      <supportedOn ref="SUPPORTED_Windows10" />
+      <enabledValue>
+        <decimal value="1" />
+      </enabledValue>
+      <disabledValue>
+        <decimal value="0" />
+      </disabledValue>
+    </policy>
+
+    <policy name="DisableAgentServer"
+            class="Both"
+            displayName="$(string.DisableAgentServer)"
+            explainText="$(string.DisableAgentServerExplain)"
+            key="Software\Policies\Screenz"
+            valueName="DisableAgentServer">
+      <parentCategory ref="Screenz" />
+      <supportedOn ref="SUPPORTED_Windows10" />
+      <enabledValue>
+        <decimal value="1" />
+      </enabledValue>
+      <disabledValue>
+        <decimal value="0" />
+      </disabledValue>
+    </policy>
+
+    <policy name="DisableCli"
+            class="Both"
+            displayName="$(string.DisableCli)"
+            explainText="$(string.DisableCliExplain)"
+            key="Software\Policies\Screenz"
+            valueName="DisableCli">
+      <parentCategory ref="Screenz" />
+      <supportedOn ref="SUPPORTED_Windows10" />
+      <enabledValue>
+        <decimal value="1" />
+      </enabledValue>
+      <disabledValue>
+        <decimal value="0" />
+      </disabledValue>
+    </policy>
+
+    <policy name="DisableUpdateCheck"
+            class="Both"
+            displayName="$(string.DisableUpdateCheck)"
+            explainText="$(string.DisableUpdateCheckExplain)"
+            key="Software\Policies\Screenz"
+            valueName="DisableUpdateCheck">
+      <parentCategory ref="Screenz" />
+      <supportedOn ref="SUPPORTED_Windows10" />
+      <enabledValue>
+        <decimal value="1" />
+      </enabledValue>
+      <disabledValue>
+        <decimal value="0" />
+      </disabledValue>
+    </policy>
+
+    <policy name="HistoryMaxItems"
+            class="Both"
+            displayName="$(string.HistoryMaxItems)"
+            explainText="$(string.HistoryMaxItemsExplain)"
+            presentation="$(presentation.HistoryMaxItems)"
+            key="Software\Policies\Screenz">
+      <parentCategory ref="Screenz" />
+      <supportedOn ref="SUPPORTED_Windows10" />
+      <elements>
+        <decimal id="HistoryMaxItemsBox"
+                 valueName="HistoryMaxItems"
+                 required="true"
+                 minValue="10"
+                 maxValue="100000" />
+      </elements>
+    </policy>
+
+    <policy name="HistoryMaxMegabytes"
+            class="Both"
+            displayName="$(string.HistoryMaxMegabytes)"
+            explainText="$(string.HistoryMaxMegabytesExplain)"
+            presentation="$(presentation.HistoryMaxMegabytes)"
+            key="Software\Policies\Screenz">
+      <parentCategory ref="Screenz" />
+      <supportedOn ref="SUPPORTED_Windows10" />
+      <elements>
+        <decimal id="HistoryMaxMegabytesBox"
+                 valueName="HistoryMaxMegabytes"
+                 required="true"
+                 minValue="64"
+                 maxValue="1048576" />
+      </elements>
+    </policy>
+  </policies>
+</policyDefinitions>

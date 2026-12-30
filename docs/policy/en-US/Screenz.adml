@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitionResources xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+                           xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                           revision="1.0"
+                           schemaVersion="1.0"
+                           xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <displayName>Screenz Policies</displayName>
+  <description>Administrator policy settings for Screenz.</description>
+  <resources>
+    <stringTable>
+      <string id="ScreenzCategory">Screenz</string>
+      <string id="ScreenzCategoryExplain">Policy settings for Screenz and screenz-cli.</string>
+      <string id="SUPPORTED_Windows10">Windows 10 or later</string>
+
+      <string id="DisableSharing">Disable sharing uploads</string>
+      <string id="DisableSharingExplain">Stops Screenz from uploading captures or testing S3/R2 sharing connections from every entry point, including History share, capture-and-share, automatic sharing, and queued jobs. Does not register the capture-and-share hotkey. Deleting an existing shared link remains allowed (one or two requests to the user's own storage: the picture and, if present, its viewer page). Locks Settings &gt; Sharing.
+
+With both DisableSharing and DisableUpdateCheck enabled, Screenz starts no network request by itself. Deleting an existing shared link and clicking the Source code, help page and bug report links in Settings (which open the web browser) remain user-initiated actions.
+
+If enabled, sharing uploads are blocked.
+If disabled or not configured, users can configure sharing in Settings.</string>
+
+      <string id="DisableAgentServer">Disable AI agent server (MCP)</string>
+      <string id="DisableAgentServerExplain">Stops the Screenz local MCP server (screenz-cli mcp) from executing any tool call, regardless of the user setting in config.txt. Locks the switch to Off in Settings &gt; AI agents.
+
+If enabled, all MCP tool calls are refused.
+If disabled or not configured, users can control the MCP server in Settings &gt; AI agents.</string>
+
+      <string id="DisableCli">Disable screenz-cli</string>
+      <string id="DisableCliExplain">Blocks all screenz-cli capture, History, Agent Store, and MCP commands before any capture or file access, exiting with code 4. Also turns off the MCP agent server. The --version, --help, and policy commands continue to work.
+
+If enabled, screenz-cli commands are refused.
+If disabled or not configured, screenz-cli operates normally.</string>
+
+      <string id="DisableUpdateCheck">Disable automatic and manual updates</string>
+      <string id="DisableUpdateCheckExplain">Stops Screenz from checking for updates, downloading updates, or applying a downloaded update waiting on disk. Locks Settings &gt; Updates.
+
+With both DisableSharing and DisableUpdateCheck enabled, Screenz starts no network request by itself. Two user actions still use the network: deleting an existing shared link (one or two requests to the user's own storage: the picture and, if present, its viewer page), and clicking the Source code, help page and bug report links in Settings, which open the web browser.
+
+If enabled, update checks, downloads, and installs are blocked.
+If disabled or not configured, users can control updates in Settings &gt; Updates.</string>
+
+      <string id="HistoryMaxItems">Maximum captures kept in History</string>
+      <string id="HistoryMaxItemsExplain">Sets an upper limit (10 to 100,000 captures) on how many captures Screenz keeps in History and forces History retention on. The effective limit is the lower of this policy and the user setting. Invalid values are ignored and never cause deletion.
+
+If enabled, Screenz removes oldest captures above this limit.
+If disabled or not configured, no item limit policy is enforced.</string>
+
+      <string id="HistoryMaxMegabytes">Maximum History size in megabytes</string>
+      <string id="HistoryMaxMegabytesExplain">Sets an upper limit (64 to 1,048,576 MB) on the total disk size of Screenz History and forces History retention on. The effective limit is the lower of this policy and the user setting. Invalid values are ignored and never cause deletion.
+
+If enabled, Screenz removes oldest captures above this size limit.
+If disabled or not configured, no size limit policy is enforced.</string>
+    </stringTable>
+    <presentationTable>
+      <presentation id="HistoryMaxItems">
+        <decimalTextBox refId="HistoryMaxItemsBox" defaultValue="1000">Maximum captures (10 to 100000):</decimalTextBox>
+      </presentation>
+      <presentation id="HistoryMaxMegabytes">
+        <decimalTextBox refId="HistoryMaxMegabytesBox" defaultValue="2048">Maximum size in MB (64 to 1048576):</decimalTextBox>
+      </presentation>
+    </presentationTable>
+  </resources>
+</policyDefinitionResources>

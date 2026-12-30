@@ -5,13 +5,14 @@ use std::{
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
     },
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 use windows::{
     Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, FILETIME, SYSTEMTIME},
+        Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, FILETIME, HANDLE, SYSTEMTIME},
         Storage::FileSystem::*,
         System::{
             SystemInformation::GetSystemTimeAsFileTime,
@@ -66,12 +67,119 @@ impl HistoryKey {
             && name == key.file_name())
         .then_some(key)
     }
+
+    pub fn to_core_key(self) -> screenz_core::history_edits::CaptureKey {
+        screenz_core::history_edits::CaptureKey {
+            ticks: self.ticks,
+            width: self.width,
+            height: self.height,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HistoryEntry {
     pub key: HistoryKey,
     pub path: PathBuf,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedHistoryCapture {
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub edited: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedHistoryCaptureBytes {
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub edited: bool,
+    pub png_bytes: Option<Vec<u8>>,
+}
+
+pub fn edits_not_ready_text() -> String {
+    format!(
+        "{}: {}",
+        screenz_core::history_edits::EDITS_NOT_READY_CODE,
+        screenz_core::history_edits::EDITS_NOT_READY_MESSAGE
+    )
+}
+
+pub fn edits_refusal_text(reason: screenz_core::history_edits::RefuseReason) -> String {
+    format!("{}: {}", reason.code(), reason.message())
+}
+
+pub fn resolve_history_capture(
+    dir: &Path,
+    key: screenz_core::history_edits::CaptureKey,
+) -> Result<ResolvedHistoryCapture, screenz_core::history_edits::RefuseReason> {
+    let mut reader = screenz_core::history_edits::FsHistoryReader;
+    match screenz_core::history_edits::decide_capture(
+        &mut reader,
+        dir,
+        key,
+        screenz_core::history_edits::MAX_FLAT_PNG_BYTES,
+    ) {
+        screenz_core::history_edits::CaptureDecision::Original => Ok(ResolvedHistoryCapture {
+            path: dir.join(key.original_name()),
+            width: key.width,
+            height: key.height,
+            edited: false,
+        }),
+        screenz_core::history_edits::CaptureDecision::Flat {
+            path,
+            width,
+            height,
+            ..
+        } => Ok(ResolvedHistoryCapture {
+            path,
+            width,
+            height,
+            edited: true,
+        }),
+        screenz_core::history_edits::CaptureDecision::Refuse(reason) => Err(reason),
+    }
+}
+
+pub fn resolve_history_capture_with_bytes(
+    dir: &Path,
+    key: screenz_core::history_edits::CaptureKey,
+    max_flat_bytes: u64,
+) -> Result<ResolvedHistoryCaptureBytes, screenz_core::history_edits::RefuseReason> {
+    let mut reader = screenz_core::history_edits::FsHistoryReader;
+    match screenz_core::history_edits::decide_capture_with_bytes(
+        &mut reader,
+        dir,
+        key,
+        max_flat_bytes,
+    ) {
+        screenz_core::history_edits::CaptureBytesDecision::Original { path, png_bytes } => {
+            Ok(ResolvedHistoryCaptureBytes {
+                path,
+                width: key.width,
+                height: key.height,
+                edited: false,
+                png_bytes: Some(png_bytes),
+            })
+        }
+        screenz_core::history_edits::CaptureBytesDecision::Flat {
+            path,
+            width,
+            height,
+            png_bytes,
+            ..
+        } => Ok(ResolvedHistoryCaptureBytes {
+            path,
+            width,
+            height,
+            edited: true,
+            png_bytes: Some(png_bytes),
+        }),
+        screenz_core::history_edits::CaptureBytesDecision::Refuse(reason) => Err(reason),
+    }
 }
 
 pub fn utc_now() -> u64 {
@@ -172,6 +280,163 @@ fn read_handle_bounded(
         });
     }
     Ok(bytes)
+}
+
+pub fn read_open_file_ref_bounded(
+    file: &mut File,
+    initial_len: u64,
+    max_bytes: u64,
+) -> Result<Vec<u8>, BoundedReadError> {
+    use std::io::Read;
+    if initial_len > max_bytes {
+        return Err(BoundedReadError::TooLarge { len: initial_len });
+    }
+    let cap = usize::try_from(initial_len.min(max_bytes)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
+    Read::by_ref(file)
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(BoundedReadError::Io)?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(BoundedReadError::TooLarge {
+            len: bytes.len() as u64,
+        });
+    }
+    Ok(bytes)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileIdentity {
+    pub volume_serial: u32,
+    pub index_high: u32,
+    pub index_low: u32,
+    pub link_count: u32,
+}
+
+impl FileIdentity {
+    pub fn same_file(self, other: Self) -> bool {
+        self.volume_serial == other.volume_serial
+            && self.index_high == other.index_high
+            && self.index_low == other.index_low
+    }
+}
+
+/// Queries the NTFS/Win32 volume serial, file index, and link count of an already-open handle.
+pub fn file_identity(file: &File) -> io::Result<FileIdentity> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe {
+        GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)
+            .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xffff))?;
+    }
+    Ok(FileIdentity {
+        volume_serial: info.dwVolumeSerialNumber,
+        index_high: info.nFileIndexHigh,
+        index_low: info.nFileIndexLow,
+        link_count: info.nNumberOfLinks,
+    })
+}
+
+/// Opens `path` without following reparse points and returns its file identity.
+pub fn open_path_identity(path: &Path) -> io::Result<FileIdentity> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !is_regular(&meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    file_identity(&file)
+}
+
+/// Returns `true` if `raw` contains an NTFS alternate data stream colon (`:`) after any
+/// optional extended prefix (`\\?\` / `\\.\`) and optional drive letter (`X:`).
+pub fn has_stream_suffix(raw: &str) -> bool {
+    let rest = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\"))
+        .or_else(|| raw.strip_prefix(r"\\.\"))
+        .unwrap_or(raw);
+    let b = rest.as_bytes();
+    let after_drive = if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        &rest[2..]
+    } else {
+        rest
+    };
+    after_drive.contains(':')
+}
+
+/// Queries the normalized final DOS path of an already-open file or directory handle via
+/// `GetFinalPathNameByHandleW`.
+pub fn final_path_for_file(file: &File) -> io::Result<PathBuf> {
+    let handle = HANDLE(file.as_raw_handle());
+    let mut cap = 260usize;
+    loop {
+        let mut buf = vec![0u16; cap];
+        let needed = unsafe {
+            GetFinalPathNameByHandleW(
+                handle,
+                &mut buf,
+                GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0),
+            )
+        } as usize;
+        if needed == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if needed < cap {
+            return Ok(PathBuf::from(OsString::from_wide(&buf[..needed])));
+        }
+        cap = needed + 1;
+    }
+}
+
+/// Opens `dir` with `FILE_FLAG_BACKUP_SEMANTICS` and returns its normalized final path.
+pub fn final_path_for_dir(dir: &Path) -> io::Result<PathBuf> {
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(dir)?;
+    final_path_for_file(&file)
+}
+
+fn normalize_win_compare_path(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    stripped.trim_end_matches(['\\', '/']).to_lowercase()
+}
+
+/// Strips a leading `\\?\` prefix for display/path comparison when the path is a standard drive path.
+pub fn strip_extended_prefix(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\")
+        && !rest.starts_with("UNC\\")
+    {
+        return PathBuf::from(rest);
+    }
+    p.to_path_buf()
+}
+
+/// Case-insensitive Windows path equality ignoring `\\?\` prefix and trailing separators.
+pub fn same_win_path_ignore_case(a: &Path, b: &Path) -> bool {
+    normalize_win_compare_path(a) == normalize_win_compare_path(b)
+}
+
+/// Returns `true` if `file_path` is located directly inside or underneath `dir_path` (case-insensitive).
+pub fn is_inside_win_dir_ignore_case(file_path: &Path, dir_path: &Path) -> bool {
+    let dir_norm = normalize_win_compare_path(dir_path);
+    if dir_norm.is_empty() {
+        return false;
+    }
+    let file_norm = normalize_win_compare_path(file_path);
+    file_norm == dir_norm
+        || (file_norm.len() > dir_norm.len()
+            && file_norm.starts_with(&dir_norm)
+            && file_norm.as_bytes()[dir_norm.len()] == b'\\')
 }
 
 /// Strict reader for Agent Store items, History items, sidecars, `config.txt`, and every MCP

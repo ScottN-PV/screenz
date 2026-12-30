@@ -559,7 +559,7 @@ fn edit_grid_reset_undo_reopen_and_export_keep_one_revision() {
     let target = dir.0.join("edited.png");
     s.view.canvas = None;
     s.view.thumbs.insert(k, None);
-    s.view.sync(&mut s.loader, &s.shared);
+    s.view.sync(&mut s.loader, &s.shared, &s.folder);
     s.menu_action(k, Action::Reset).unwrap();
     s.drain_edits().unwrap();
     let stale = load(&folder, k);
@@ -571,7 +571,7 @@ fn edit_grid_reset_undo_reopen_and_export_keep_one_revision() {
     cache_preview(&folder, k, &stale, b"old preview").unwrap();
     assert!(!folder.path(k, true).exists());
     assert_eq!(load(&folder, k).doc, doc);
-    s.view.sync(&mut s.loader, &s.shared);
+    s.view.sync(&mut s.loader, &s.shared, &s.folder);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !s.view.receive(&s.loader) {
         assert!(std::time::Instant::now() < deadline);
@@ -580,7 +580,7 @@ fn edit_grid_reset_undo_reopen_and_export_keep_one_revision() {
     assert!(s.view.thumbs[&k].as_ref().unwrap().pixels() == expected.pixels());
     let new = folder.read(k, true).unwrap();
     assert!(load(&folder, k).matches_thumbnail(&new));
-    let source = actions::Source::current(&View::default(), k).unwrap();
+    let source = actions::Source::current(&View::default(), &folder, k).unwrap();
     actions::save(&folder, k, &target, Format::Png, source).unwrap();
     let exported = codec.decode(&fs::read(target).unwrap(), false).unwrap();
     let projected = render::Render::new(&exported, &Doc::default())

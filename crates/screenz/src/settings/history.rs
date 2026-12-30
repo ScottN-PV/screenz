@@ -14,8 +14,19 @@ pub fn draw(
     repair: bool,
     review: LimitReview,
     ocr_avail: OcrAvailability,
+    policy: &crate::policy::Policy,
 ) {
-    p.subtitle = "Captures stay on this computer.";
+    let raw_limits = current(c, review);
+    let damaged = c.history_error || !c.retention || repair;
+    let user_active = c.history && !damaged && review != LimitReview::Paused;
+    let eff = policy.effective_history_limits(user_active, raw_limits.items, raw_limits.bytes);
+    let policy_enforced = policy.has_history_limits();
+    let policy_active = policy_enforced && (eff.forced_on || eff.items_capped || eff.bytes_capped);
+    p.subtitle = if policy_active {
+        crate::policy::HISTORY_MANAGED_MESSAGE
+    } else {
+        "Captures stay on this computer."
+    };
     p.row("Keep a history", "", 72, Some((Keep, c.history)));
     p.button(OpenFolder, "Open folder", 104);
     if let Some(reason) = ocr_avail.unavailable_reason() {
@@ -30,46 +41,61 @@ pub fn draw(
             Some((SearchText, c.history_search)),
         );
     }
-    let limits = current(c, review);
+    let display_items = if policy_enforced {
+        eff.items
+    } else {
+        raw_limits.items
+    };
+    let display_bytes = if policy_enforced {
+        eff.bytes
+    } else {
+        raw_limits.bytes
+    };
     let label = match review {
         LimitReview::Active(_) => "Current limits",
         LimitReview::Paused => "Proposed limits",
         LimitReview::None => "Limit",
     };
-    p.row(label, "The oldest captures are removed first.", 76, None);
-    let mb = limits.bytes.div_ceil(1 << 20);
-    let size = if mb.is_multiple_of(1024) {
-        format!("{} GB", mb / 1024)
+    let limit_detail = if policy_active {
+        "The oldest captures are removed first. Maximum set by your organization."
     } else {
-        format!("{mb} MB")
+        "The oldest captures are removed first."
     };
-    p.field(
-        Limit(true),
-        &format!("Captures   {}", limits.items),
-        476,
-        0,
-        142,
-    );
-    p.field(Limit(false), &format!("Size   {size}"), 624, 0, 140);
-    if c.history_error || !c.retention || repair {
-        p.row(
-            "Settings damaged",
-            if c.history_error {
-                "History is off. Restore defaults to keep new captures."
-            } else {
-                "Automatic removal is off. Restore defaults to repair settings."
-            },
-            76,
-            None,
-        );
+    p.row(label, limit_detail, 76, None);
+    let items_text = if display_items == u64::MAX {
+        "Captures   No limit".to_owned()
+    } else {
+        format!("Captures   {display_items}")
+    };
+    let size_text = if display_bytes == u64::MAX {
+        "Size   No limit".to_owned()
+    } else {
+        let mb = display_bytes.div_ceil(1 << 20);
+        if mb.is_multiple_of(1024) {
+            format!("Size   {} GB", mb / 1024)
+        } else {
+            format!("Size   {mb} MB")
+        }
+    };
+    p.field(Limit(true), &items_text, 476, 0, 142);
+    p.field(Limit(false), &size_text, 624, 0, 140);
+    if damaged {
+        let detail = if policy.has_history_limits() {
+            "Organization History limit is active. Restore defaults to repair your own settings."
+        } else if c.history_error {
+            "History is off. Restore defaults to keep new captures."
+        } else {
+            "Automatic removal is off. Restore defaults to repair settings."
+        };
+        p.row("Settings damaged", detail, 76, None);
         p.button(Repair, "Restore defaults", 134);
     } else if c.history && review == LimitReview::Paused {
-        p.row(
-            "Review limits",
-            "Automatic removal is off until you confirm the limits.",
-            76,
-            None,
-        );
+        let detail = if policy_enforced {
+            "Organization History limit is active. Review your file limits to lower them further."
+        } else {
+            "Automatic removal is off until you confirm the limits."
+        };
+        p.row("Review limits", detail, 76, None);
         p.button(Review, "Review limits", 134);
     } else if c.history && matches!(review, LimitReview::Active(_)) {
         p.row(
@@ -232,6 +258,7 @@ fn keep_current_limits_survives_restart_and_explicit_lowering_works() -> Result<
         false,
         review,
         OcrAvailability::Available,
+        &crate::policy::Policy::default(),
     );
     for (action, label) in [
         (Limit(true), "5000"),
@@ -381,6 +408,7 @@ fn startup_requires_authority_for_file_changes() -> Result<()> {
         true,
         LimitReview::None,
         OcrAvailability::Available,
+        &crate::policy::Policy::default(),
     );
     assert!(page.items.iter().any(|item| item.action == Repair));
     Ok(())
@@ -529,6 +557,7 @@ fn settings_history_search_row_shows_toggle_or_one_line_unavailable_reason() {
         false,
         LimitReview::None,
         OcrAvailability::Available,
+        &crate::policy::Policy::default(),
     );
     assert!(page.items.iter().any(|i| i.action == SearchText));
     assert!(page.has_row(
@@ -546,7 +575,14 @@ fn settings_history_search_row_shows_toggle_or_one_line_unavailable_reason() {
         assert!(!reason.contains('\n'));
 
         let mut p_on = Page::new(4);
-        draw(&mut p_on, &c, false, LimitReview::None, avail);
+        draw(
+            &mut p_on,
+            &c,
+            false,
+            LimitReview::None,
+            avail,
+            &crate::policy::Policy::default(),
+        );
         assert!(
             p_on.items.iter().any(|i| i.action == SearchText),
             "switch must stay visible while ON when {avail:?} so user can delete saved text"
@@ -554,7 +590,14 @@ fn settings_history_search_row_shows_toggle_or_one_line_unavailable_reason() {
         assert!(p_on.has_row("Find captures by their text", reason));
 
         let mut p_off = Page::new(4);
-        draw(&mut p_off, &c_off, false, LimitReview::None, avail);
+        draw(
+            &mut p_off,
+            &c_off,
+            false,
+            LimitReview::None,
+            avail,
+            &crate::policy::Policy::default(),
+        );
         assert!(
             !p_off.items.iter().any(|i| i.action == SearchText),
             "switch must be hidden once OFF when {avail:?}"

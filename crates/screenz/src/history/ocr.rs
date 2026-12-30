@@ -11,11 +11,10 @@ use super::{
 use crate::{Result, log};
 use screenz_core::{
     Bgra8Image,
-    ocr::{
-        OcrDocument, RawTileWord, Tile, TileConfig, TileMerger, bgra_region_to_gray8,
-        bgra_to_gray8_2x, decode, decode_text_only, encode, encode_failed, plan_tiles,
-        should_upscale_2x,
-    },
+    ocr::{decode, decode_text_only, encode, encode_failed},
+};
+pub use screenz_win::ocr::{
+    OcrAvailability, OcrBudget, OcrError, RecognizeOutcome, RoMta, StepControl, WinOcrEngine,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -25,24 +24,14 @@ use std::{
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
-use windows::{
-    Graphics::Imaging::{BitmapBufferAccessMode, BitmapPixelFormat, SoftwareBitmap},
-    Media::Ocr::{OcrEngine, OcrResult},
-    Win32::{
-        Foundation::E_FAIL,
-        System::{
-            Com::CoIncrementMTAUsage,
-            Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
-            Threading::{
-                GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
-                THREAD_MODE_BACKGROUND_END, THREAD_PRIORITY_LOWEST,
-            },
-            WinRT::{IMemoryBufferByteAccess, RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
-        },
+use windows::Win32::System::{
+    Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
+    Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+        THREAD_MODE_BACKGROUND_END, THREAD_PRIORITY_LOWEST,
     },
-    core::Interface,
 };
 
 const MAX_PRIORITY_QUEUE: usize = 128;
@@ -52,119 +41,6 @@ const BATTERY_BACKFILL_YIELD_MS: u64 = 250;
 const BATTERY_SAVER_POLL_MS: u64 = 1000;
 /// Decoded captures larger than 32 MiB are dropped and requeued if capture/editor pause begins.
 pub const LARGE_IMAGE_DROP_BYTES: usize = 32 * 1024 * 1024;
-
-/// Default per-capture OCR work budget (100 MP of tile pixels or 20 seconds active OCR time).
-pub const DEFAULT_MAX_PIXELS: u64 = 100_000_000;
-pub const DEFAULT_MAX_TIME: Duration = Duration::from_secs(20);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OcrBudget {
-    pub max_pixels: u64,
-    pub max_time: Duration,
-}
-
-impl Default for OcrBudget {
-    fn default() -> Self {
-        Self {
-            max_pixels: DEFAULT_MAX_PIXELS,
-            max_time: DEFAULT_MAX_TIME,
-        }
-    }
-}
-
-/// Availability of Windows OCR on this computer, latched once per session.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u8)]
-pub enum OcrAvailability {
-    #[default]
-    Unknown = 0,
-    Available = 1,
-    NoLanguage = 2,
-    Unavailable = 3,
-}
-
-impl OcrAvailability {
-    fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Available,
-            2 => Self::NoLanguage,
-            3 => Self::Unavailable,
-            _ => Self::Unknown,
-        }
-    }
-
-    pub fn is_unavailable(self) -> bool {
-        matches!(self, Self::NoLanguage | Self::Unavailable)
-    }
-
-    /// One-line explanation for the Settings > History row when OCR is unavailable.
-    pub fn unavailable_reason(self) -> Option<&'static str> {
-        match self {
-            Self::NoLanguage => Some("Off: no Windows OCR language pack is installed."),
-            Self::Unavailable => Some("Off: Windows text recognition could not start."),
-            Self::Unknown | Self::Available => None,
-        }
-    }
-}
-
-/// Keeps the process-wide WinRT/COM MTA alive once OCR has been initialized.
-///
-/// `windows-rs` caches WinRT activation factories in process-global statics. If the last MTA
-/// thread in the process calls `RoUninitialize`, Windows tears down the MTA and those cached
-/// factory pointers become dangling on the next OCR worker start (e.g., toggling the setting
-/// off and back on). Holding one `CoIncrementMTAUsage` reference prevents MTA teardown while
-/// still letting each worker thread cleanly enter and leave the MTA.
-fn ensure_process_mta() {
-    static MTA_KEEPALIVE: Once = Once::new();
-    MTA_KEEPALIVE.call_once(|| unsafe {
-        let _ = CoIncrementMTAUsage();
-    });
-}
-
-/// RAII WinRT multi-threaded apartment guard for OCR worker threads.
-pub struct RoMta {
-    uninit: bool,
-}
-
-impl RoMta {
-    pub fn enter() -> Self {
-        ensure_process_mta();
-        // S_OK (0) or S_FALSE (1) both require a matching RoUninitialize.
-        // RPC_E_CHANGED_MODE means this thread already joined another apartment.
-        let uninit = unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() };
-        Self { uninit }
-    }
-}
-
-impl Drop for RoMta {
-    fn drop(&mut self) {
-        if self.uninit {
-            unsafe {
-                RoUninitialize();
-            }
-        }
-    }
-}
-
-/// Single-owner wrapper around `Windows.Media.Ocr.OcrEngine` (one call at a time).
-pub struct WinOcrEngine {
-    engine: OcrEngine,
-    max_dim: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StepControl {
-    Continue,
-    PauseDrop,
-    Stop,
-}
-
-#[derive(Debug)]
-pub enum RecognizeOutcome {
-    Done(OcrDocument),
-    PausedDrop,
-    Stopped,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PowerState {
@@ -212,29 +88,6 @@ impl Drop for BackgroundPriorityGuard {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OcrStage {
-    Bitmap,
-    Recognize,
-    Words,
-}
-
-impl OcrStage {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Bitmap => "bitmap",
-            Self::Recognize => "recognize",
-            Self::Words => "words",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct OcrError {
-    pub stage: OcrStage,
-    pub hr: i32,
-}
-
 fn error_backoff(consecutive_errors: usize) -> Duration {
     match consecutive_errors {
         0 => Duration::ZERO,
@@ -264,246 +117,6 @@ impl OcrBackend for WinOcrEngine {
     }
 }
 
-impl WinOcrEngine {
-    /// Probes Windows OCR availability and constructs a dedicated engine for the calling thread.
-    pub fn open() -> std::result::Result<Self, OcrAvailability> {
-        let avail =
-            OcrEngine::AvailableRecognizerLanguages().map_err(|_| OcrAvailability::Unavailable)?;
-        let count = avail.Size().map_err(|_| OcrAvailability::Unavailable)?;
-        if count == 0 {
-            return Err(OcrAvailability::NoLanguage);
-        }
-        let engine = match OcrEngine::TryCreateFromUserProfileLanguages() {
-            Ok(e) => e,
-            Err(_) => {
-                let first = avail.GetAt(0).map_err(|_| OcrAvailability::Unavailable)?;
-                OcrEngine::TryCreateFromLanguage(&first)
-                    .map_err(|_| OcrAvailability::Unavailable)?
-            }
-        };
-        let max_dim = OcrEngine::MaxImageDimension().map_err(|_| OcrAvailability::Unavailable)?;
-        if max_dim < 64 {
-            return Err(OcrAvailability::Unavailable);
-        }
-        Ok(Self { engine, max_dim })
-    }
-
-    #[cfg(test)]
-    pub fn max_dimension(&self) -> u32 {
-        self.max_dim
-    }
-
-    /// Recognizes text and word rectangles in `image` using direct `Gray8` bitmaps,
-    /// conditional 2x upscaling for small captures, 2D tiling (`<= 2048 px` with overlap),
-    /// seam joining, and a per-capture pixel/time budget.
-    pub(crate) fn recognize_image(
-        &self,
-        image: &Bgra8Image,
-        budget: OcrBudget,
-        mut before_tile: impl FnMut() -> StepControl,
-    ) -> std::result::Result<RecognizeOutcome, OcrError> {
-        let w = image.width();
-        let h = image.height();
-        if w == 0 || h == 0 {
-            return Ok(RecognizeOutcome::Done(OcrDocument {
-                width: w.max(1),
-                height: h.max(1),
-                partial: false,
-                failed: false,
-                text: String::new(),
-                words: Vec::new(),
-            }));
-        }
-
-        if should_upscale_2x(w, h, self.max_dim) {
-            match before_tile() {
-                StepControl::Stop => return Ok(RecognizeOutcome::Stopped),
-                StepControl::PauseDrop => return Ok(RecognizeOutcome::PausedDrop),
-                StepControl::Continue => {}
-            }
-            let sb = bgra_to_gray8_bitmap_2x(image).map_err(|e| OcrError {
-                stage: OcrStage::Bitmap,
-                hr: e.code().0,
-            })?;
-            let res = self
-                .engine
-                .RecognizeAsync(&sb)
-                .and_then(|op| op.join())
-                .map_err(|e| OcrError {
-                    stage: OcrStage::Recognize,
-                    hr: e.code().0,
-                });
-            let _ = sb.Close();
-            let res = res?;
-            let mut words = extract_words(&res).map_err(|e| OcrError {
-                stage: OcrStage::Words,
-                hr: e.code().0,
-            })?;
-            for word in &mut words {
-                word.x *= 0.5;
-                word.y *= 0.5;
-                word.w *= 0.5;
-                word.h *= 0.5;
-            }
-            let mut merger = TileMerger::new();
-            merger.add_tile_words(
-                Tile {
-                    x: 0,
-                    y: 0,
-                    w,
-                    h,
-                    has_left_seam: false,
-                    has_right_seam: false,
-                    has_top_seam: false,
-                    has_bottom_seam: false,
-                },
-                words,
-            );
-            return Ok(RecognizeOutcome::Done(merger.finish(w, h, false)));
-        }
-
-        let cfg = TileConfig::for_max_dimension(self.max_dim);
-        let tiles = plan_tiles(w, h, cfg);
-        let mut merger = TileMerger::new();
-        let mut active_time = Duration::ZERO;
-        let mut pixels_done = 0u64;
-        let mut partial = false;
-
-        for (idx, tile) in tiles.into_iter().enumerate() {
-            match before_tile() {
-                StepControl::Stop => return Ok(RecognizeOutcome::Stopped),
-                StepControl::PauseDrop => return Ok(RecognizeOutcome::PausedDrop),
-                StepControl::Continue => {}
-            }
-            if idx > 0 && (pixels_done >= budget.max_pixels || active_time >= budget.max_time) {
-                partial = true;
-                break;
-            }
-            let t0 = Instant::now();
-            let sb = bgra_tile_to_gray8_bitmap(image, tile).map_err(|e| OcrError {
-                stage: OcrStage::Bitmap,
-                hr: e.code().0,
-            })?;
-            let res = self
-                .engine
-                .RecognizeAsync(&sb)
-                .and_then(|op| op.join())
-                .map_err(|e| OcrError {
-                    stage: OcrStage::Recognize,
-                    hr: e.code().0,
-                });
-            let _ = sb.Close();
-            let res = res?;
-            active_time += t0.elapsed();
-            pixels_done = pixels_done.saturating_add(u64::from(tile.w) * u64::from(tile.h));
-            let words = extract_words(&res).map_err(|e| OcrError {
-                stage: OcrStage::Words,
-                hr: e.code().0,
-            })?;
-            merger.add_tile_words(tile, words);
-        }
-
-        Ok(RecognizeOutcome::Done(merger.finish(w, h, partial)))
-    }
-}
-
-fn fill_gray8_bitmap(
-    width: u32,
-    height: u32,
-    fill: impl FnOnce(&mut [u8], usize),
-) -> windows::core::Result<SoftwareBitmap> {
-    if width == 0 || height == 0 {
-        return Err(windows::core::Error::from(E_FAIL));
-    }
-    let sb = SoftwareBitmap::Create(BitmapPixelFormat::Gray8, width as i32, height as i32)?;
-    {
-        let buf = sb.LockBuffer(BitmapBufferAccessMode::Write)?;
-        let plane = buf.GetPlaneDescription(0)?;
-        let mem = buf.CreateReference()?;
-        let access: IMemoryBufferByteAccess = mem.cast()?;
-        let mut ptr = std::ptr::null_mut();
-        let mut cap = 0u32;
-        unsafe {
-            access.GetBuffer(&mut ptr, &mut cap)?;
-            let start = usize::try_from(plane.StartIndex)
-                .map_err(|_| windows::core::Error::from(E_FAIL))?;
-            let stride =
-                usize::try_from(plane.Stride).map_err(|_| windows::core::Error::from(E_FAIL))?;
-            // Windows SoftwareBitmap(Gray8) pads `stride` to a multiple of 4, while `cap`
-            // ends right after the last row's `width` pixels: `start + stride * (height - 1) + width`.
-            let needed_from_start = stride
-                .checked_mul((height - 1) as usize)
-                .and_then(|off| off.checked_add(width as usize))
-                .ok_or_else(|| windows::core::Error::from(E_FAIL))?;
-            let needed = start
-                .checked_add(needed_from_start)
-                .ok_or_else(|| windows::core::Error::from(E_FAIL))?;
-            if ptr.is_null() || stride < width as usize || needed > cap as usize {
-                let _ = mem.Close();
-                let _ = buf.Close();
-                let _ = sb.Close();
-                return Err(windows::core::Error::from(E_FAIL));
-            }
-            // Exact-length slice (`needed_from_start` bytes) guarantees no write can reach at or
-            // past `start + stride * (height - 1) + width`.
-            let dst = std::slice::from_raw_parts_mut(ptr.add(start), needed_from_start);
-            debug_assert_eq!(dst.len(), (height as usize - 1) * stride + width as usize);
-            fill(dst, stride);
-        }
-        mem.Close()?;
-        buf.Close()?;
-    }
-    Ok(sb)
-}
-
-fn bgra_tile_to_gray8_bitmap(
-    image: &Bgra8Image,
-    tile: Tile,
-) -> windows::core::Result<SoftwareBitmap> {
-    fill_gray8_bitmap(tile.w, tile.h, |dst, dst_stride| {
-        bgra_region_to_gray8(
-            image.pixels(),
-            image.stride() as usize,
-            tile.x,
-            tile.y,
-            tile.w,
-            tile.h,
-            dst,
-            dst_stride,
-        );
-    })
-}
-
-fn bgra_to_gray8_bitmap_2x(image: &Bgra8Image) -> windows::core::Result<SoftwareBitmap> {
-    fill_gray8_bitmap(image.width() * 2, image.height() * 2, |dst, dst_stride| {
-        bgra_to_gray8_2x(
-            image.pixels(),
-            image.width(),
-            image.height(),
-            image.stride() as usize,
-            dst,
-            dst_stride,
-        );
-    })
-}
-
-fn extract_words(res: &OcrResult) -> windows::core::Result<Vec<RawTileWord>> {
-    let mut out = Vec::new();
-    for line in res.Lines()? {
-        for word in line.Words()? {
-            let r = word.BoundingRect()?;
-            out.push(RawTileWord {
-                text: word.Text()?.to_string_lossy(),
-                x: r.X,
-                y: r.Y,
-                w: r.Width,
-                h: r.Height,
-            });
-        }
-    }
-    Ok(out)
-}
-
 fn error_code(err: &(dyn std::error::Error + 'static)) -> i32 {
     if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
         return io_err.raw_os_error().unwrap_or(-1);
@@ -530,6 +143,8 @@ struct QueueState {
     total: usize,
     failed_keys: HashSet<Key>,
     battery_saver_paused: bool,
+    ticks_gen: HashMap<u64, u64>,
+    recheck_keys: HashSet<Key>,
 }
 
 /// Shared OCR coordination state owned by `history::Shared`.
@@ -553,6 +168,7 @@ pub struct CapturePauseGuard {
 impl Drop for CapturePauseGuard {
     fn drop(&mut self) {
         self.shared.ocr.end_capture();
+        self.shared.flat.wake_all();
     }
 }
 
@@ -614,6 +230,10 @@ impl OcrState {
         }
     }
 
+    pub fn is_capture_active(&self) -> bool {
+        self.capture_depth.load(Ordering::Acquire) > 0
+    }
+
     pub fn is_paused(&self) -> bool {
         self.capture_depth.load(Ordering::Acquire) > 0 || self.editor_active.load(Ordering::Acquire)
     }
@@ -669,6 +289,50 @@ impl OcrState {
             .unwrap_or_else(|e| e.into_inner())
             .failed_keys
             .remove(&key);
+    }
+
+    /// Returns the current per-ticks generation counter (incremented under `write_gate`
+    /// whenever a permanent edit replaces or clears OCR state for `ticks`).
+    pub fn ticks_generation(&self, ticks: u64) -> u64 {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ticks_gen
+            .get(&ticks)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn drain_recheck_keys(&self) -> Vec<Key> {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recheck_keys
+            .drain()
+            .collect()
+    }
+
+    /// Removes `key` from all in-memory OCR queues, recent notifications, and failure sets,
+    /// and advances the per-ticks generation so any in-flight OCR read of old pixels is dropped.
+    /// Callers must hold `lock_write_gate()`.
+    pub fn forget_key(&self, key: Key) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.priority.retain(|k| *k != key);
+        q.recent.retain(|k| *k != key);
+        q.failed_keys.remove(&key);
+        let next_gen = q.ticks_gen.entry(key.ticks).or_insert(0);
+        *next_gen = next_gen.wrapping_add(1);
+        q.recheck_keys.insert(key);
+        self.wake.notify_all();
+    }
+
+    #[cfg(test)]
+    pub fn take_priority_for_test(&self) -> Option<Key> {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .priority
+            .pop_front()
     }
 
     pub fn clear_failed_keys(&self) {
@@ -849,6 +513,7 @@ impl Drop for ProgressClearGuard<'_> {
 enum BusyWrite {
     Ok,
     Stopped,
+    Stale,
     Failed(i32),
 }
 
@@ -856,6 +521,7 @@ enum BusyWrite {
 enum OcrWrite {
     Ok,
     Stopped,
+    Stale,
     Failed(i32),
 }
 
@@ -973,6 +639,7 @@ impl OcrWorker {
         folder: &Folder,
         key: Key,
         bytes: &[u8],
+        expected_gen: u64,
     ) -> OcrWrite {
         let _gate = shared.ocr.lock_write_gate();
         if stop.load(Ordering::Acquire)
@@ -981,6 +648,12 @@ impl OcrWorker {
         {
             folder.remove_ocr_busy(key);
             return OcrWrite::Stopped;
+        }
+        if shared.ocr.ticks_generation(key.ticks) != expected_gen
+            || shared.permanent.is_active(key.ticks)
+            || folder.has_permanent_pending(key.ticks)
+        {
+            return OcrWrite::Stale;
         }
         let res = folder.write_ocr(key, bytes);
         folder.remove_ocr_busy(key);
@@ -999,6 +672,7 @@ impl OcrWorker {
         folder: &Folder,
         key: Key,
         attempt: u32,
+        expected_gen: u64,
     ) -> BusyWrite {
         let _gate = shared.ocr.lock_write_gate();
         if stop.load(Ordering::Acquire)
@@ -1006,6 +680,12 @@ impl OcrWorker {
             || !shared.ocr.enabled()
         {
             return BusyWrite::Stopped;
+        }
+        if shared.ocr.ticks_generation(key.ticks) != expected_gen
+            || shared.permanent.is_active(key.ticks)
+            || folder.has_permanent_pending(key.ticks)
+        {
+            return BusyWrite::Stale;
         }
         match folder.write_ocr_busy(key, attempt) {
             Ok(()) => BusyWrite::Ok,
@@ -1102,6 +782,10 @@ impl OcrWorker {
                         && folder.read_ocr(key).ok().flatten().is_some_and(|b| {
                             decode(key.ticks, key.width, key.height, &b).is_some()
                         });
+                if shared.permanent.is_active(key.ticks) || folder.has_permanent_pending(key.ticks)
+                {
+                    continue;
+                }
                 if valid_ocr {
                     if folder.ocr_busy_path(key).is_file() {
                         folder.remove_ocr_busy(key);
@@ -1115,10 +799,17 @@ impl OcrWorker {
                 if folder.ocr_busy_path(key).is_file() {
                     let prior_attempt = folder.read_ocr_busy_attempt(key).unwrap_or(2);
                     if prior_attempt >= 2 {
+                        let expected_gen = shared.ocr.ticks_generation(key.ticks);
                         if let Some(failed_bytes) = encode_failed(key.ticks, key.width, key.height)
                         {
-                            if Self::write_gated_ocr(&shared, &stop, &folder, key, &failed_bytes)
-                                == OcrWrite::Stopped
+                            if Self::write_gated_ocr(
+                                &shared,
+                                &stop,
+                                &folder,
+                                key,
+                                &failed_bytes,
+                                expected_gen,
+                            ) == OcrWrite::Stopped
                             {
                                 return;
                             }
@@ -1221,6 +912,15 @@ impl OcrWorker {
             };
             let queues_empty = backfill.is_empty() && retry_queue.is_empty();
 
+            for k in shared.ocr.drain_recheck_keys() {
+                attempted_this_run.remove(&k);
+            }
+            // Skip keys with an active permanent-edit job or unresolved pending marker.
+            if shared.permanent.is_active(key.ticks) || folder.has_permanent_pending(key.ticks) {
+                continue;
+            }
+            let expected_gen = shared.ocr.ticks_generation(key.ticks);
+
             // Skip captures that were deleted, already validly indexed, or already tried in this run.
             let has_ocr_file = folder.ocr_path(key).is_file();
             let has_valid_ocr = has_ocr_file
@@ -1253,9 +953,19 @@ impl OcrWorker {
 
             let attempt = attempts.get(&key).copied().unwrap_or(1);
             attempted_this_run.insert(key);
-            match Self::write_gated_busy(&shared, &stop, &folder, key, attempt) {
+            match Self::write_gated_busy(&shared, &stop, &folder, key, attempt, expected_gen) {
                 BusyWrite::Ok => {}
                 BusyWrite::Stopped => return,
+                BusyWrite::Stale => {
+                    attempted_this_run.remove(&key);
+                    if !shared.permanent.is_active(key.ticks)
+                        && !folder.has_permanent_pending(key.ticks)
+                        && folder.path(key, false).is_file()
+                    {
+                        shared.ocr.enqueue(key);
+                    }
+                    continue;
+                }
                 BusyWrite::Failed(code) => {
                     // If the marker cannot be written, skip this key in this run, record unread & log.
                     shared.ocr.record_failed_key(key);
@@ -1284,10 +994,26 @@ impl OcrWorker {
                 Err(_) => {
                     // Complete, readable PNG failed to decode -> store failed sidecar.
                     if let Some(failed_bytes) = encode_failed(key.ticks, key.width, key.height) {
-                        if Self::write_gated_ocr(&shared, &stop, &folder, key, &failed_bytes)
-                            == OcrWrite::Stopped
-                        {
-                            return;
+                        match Self::write_gated_ocr(
+                            &shared,
+                            &stop,
+                            &folder,
+                            key,
+                            &failed_bytes,
+                            expected_gen,
+                        ) {
+                            OcrWrite::Stopped => return,
+                            OcrWrite::Stale => {
+                                attempted_this_run.remove(&key);
+                                if !shared.permanent.is_active(key.ticks)
+                                    && !folder.has_permanent_pending(key.ticks)
+                                    && folder.path(key, false).is_file()
+                                {
+                                    shared.ocr.enqueue(key);
+                                }
+                                continue;
+                            }
+                            OcrWrite::Ok | OcrWrite::Failed(_) => {}
                         }
                     } else {
                         folder.remove_ocr_busy(key);
@@ -1300,11 +1026,19 @@ impl OcrWorker {
 
             let large_image = image.pixels().len() > LARGE_IMAGE_DROP_BYTES;
             let mut marker_resume_err: Option<i32> = None;
+            let mut stale_during_step = false;
             let mut step = || -> StepControl {
                 if stop.load(Ordering::Acquire)
                     || shared.stopping.load(Ordering::Acquire)
                     || !shared.ocr.enabled()
                 {
+                    return StepControl::Stop;
+                }
+                if shared.ocr.ticks_generation(key.ticks) != expected_gen
+                    || shared.permanent.is_active(key.ticks)
+                    || folder.has_permanent_pending(key.ticks)
+                {
+                    stale_during_step = true;
                     return StepControl::Stop;
                 }
                 if shared.ocr.is_paused() {
@@ -1317,9 +1051,20 @@ impl OcrWorker {
                         return StepControl::Stop;
                     }
                     // Re-write marker before resuming work.
-                    match Self::write_gated_busy(&shared, &stop, &folder, key, attempt) {
+                    match Self::write_gated_busy(
+                        &shared,
+                        &stop,
+                        &folder,
+                        key,
+                        attempt,
+                        expected_gen,
+                    ) {
                         BusyWrite::Ok => return StepControl::Continue,
                         BusyWrite::Stopped => return StepControl::Stop,
+                        BusyWrite::Stale => {
+                            stale_during_step = true;
+                            return StepControl::Stop;
+                        }
                         BusyWrite::Failed(code) => {
                             marker_resume_err = Some(code);
                             return StepControl::Stop;
@@ -1331,14 +1076,42 @@ impl OcrWorker {
             let ocr_res = engine.recognize(&image, budget, &mut step);
             drop(image);
 
+            if stale_during_step || shared.ocr.ticks_generation(key.ticks) != expected_gen {
+                attempted_this_run.remove(&key);
+                if !shared.permanent.is_active(key.ticks)
+                    && !folder.has_permanent_pending(key.ticks)
+                    && folder.path(key, false).is_file()
+                {
+                    shared.ocr.enqueue(key);
+                }
+                continue;
+            }
+
             match ocr_res {
                 Ok(RecognizeOutcome::Done(doc)) => {
                     consecutive_engine_errors = 0;
                     attempts.remove(&key);
                     if let Some(bytes) = encode(key.ticks, &doc) {
-                        match Self::write_gated_ocr(&shared, &stop, &folder, key, &bytes) {
+                        match Self::write_gated_ocr(
+                            &shared,
+                            &stop,
+                            &folder,
+                            key,
+                            &bytes,
+                            expected_gen,
+                        ) {
                             OcrWrite::Ok => shared.ocr.clear_failed_key(key),
                             OcrWrite::Stopped => return,
+                            OcrWrite::Stale => {
+                                attempted_this_run.remove(&key);
+                                if !shared.permanent.is_active(key.ticks)
+                                    && !folder.has_permanent_pending(key.ticks)
+                                    && folder.path(key, false).is_file()
+                                {
+                                    shared.ocr.enqueue(key);
+                                }
+                                continue;
+                            }
                             OcrWrite::Failed(code) => {
                                 // Sidecar write failed -> record unread & log; retried next start.
                                 shared.ocr.record_failed_key(key);
@@ -1446,8 +1219,10 @@ mod tests {
         history::files::{Temp, utc_now},
         library::{layout::Area, paint::Surface},
     };
-    use screenz_core::ocr::{SearchQuery, decode, normalize_text};
-    use windows::Win32::Graphics::Gdi::DT_LEFT;
+    use screenz_core::ocr::{OcrDocument, SearchQuery, decode, normalize_text, should_upscale_2x};
+    use screenz_win::ocr::OcrStage;
+    use std::time::Instant;
+    use windows::Win32::{Foundation::E_FAIL, Graphics::Gdi::DT_LEFT};
 
     fn render_synthetic_lines(w: i32, h: i32, lines: &[(i32, i32, i32, &str)]) -> Bgra8Image {
         let mut s = Surface::new(w, h).unwrap();
@@ -3358,5 +3133,366 @@ mod tests {
             "OFF must wake backoff sleep immediately, took {:?}",
             t1.elapsed()
         );
+    }
+
+    #[test]
+    fn t_f_ocr_worker_blocked_in_recognition_never_writes_old_text_and_reindexes_new_picture() {
+        use crate::history::{files::Temp, permanent};
+        use crate::library::editor::{self, Doc, Mark, Style, Tool};
+        use screenz_core::ocr::OcrWord;
+        use std::sync::mpsc;
+
+        let dir = Temp::new();
+        let folder = Folder::open(&dir.0).unwrap();
+        let codec =
+            Codec::with_mode(windows::Win32::System::Com::COINIT_APARTMENTTHREADED).unwrap();
+
+        // Build synthetic image with bright red region (R=240, G=10, B=10) at (20..60, 20..60)
+        // on a blue background (R=20, G=40, B=200). After blur over (15..65, 15..65), pixel (30,30)
+        // loses the bright red R>220 value!
+        let mut img = Bgra8Image::new_zeroed(120, 100).unwrap();
+        for y in 0..100usize {
+            for x in 0..120usize {
+                let off = (y * 120 + x) * 4;
+                if (20..60).contains(&x) && (20..60).contains(&y) {
+                    img.pixels_mut()[off..off + 4].copy_from_slice(&[10, 10, 240, 255]);
+                } else {
+                    img.pixels_mut()[off..off + 4].copy_from_slice(&[200, 40, 20, 255]);
+                }
+            }
+        }
+        let key = folder
+            .save(
+                Key {
+                    ticks: 133_900_000_000_075_001,
+                    width: 120,
+                    height: 100,
+                },
+                &img,
+                &codec,
+                u64::MAX,
+            )
+            .unwrap();
+        let doc = Doc(vec![Mark::new(
+            Tool::Blur,
+            (10, 10),
+            (90, 90),
+            Style::default_for(key),
+        )]);
+        let _ = editor::save_returning_marks(&folder, key, &doc, Some(&img))
+            .unwrap()
+            .unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        struct BlockingBackend {
+            entered_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+            release_rx: Arc<Mutex<mpsc::Receiver<()>>>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl OcrBackend for BlockingBackend {
+            fn recognize(
+                &self,
+                image: &Bgra8Image,
+                _budget: OcrBudget,
+                _before_tile: &mut dyn FnMut() -> StepControl,
+            ) -> std::result::Result<RecognizeOutcome, OcrError> {
+                let n = self.calls.fetch_add(1, Ordering::AcqRel);
+                let off = (30 * image.width() as usize + 30) * 4;
+                let red = image.pixels()[off + 2];
+                if n == 0 {
+                    // First call MUST see the unblurred old picture (R == 240) and block until
+                    // make_edits_permanent completes on the main test thread!
+                    assert!(red > 220, "expected old unblurred pixel, got R={red}");
+                    if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = self
+                        .release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10));
+                    return Ok(RecognizeOutcome::Done(OcrDocument {
+                        width: image.width(),
+                        height: image.height(),
+                        partial: false,
+                        failed: false,
+                        text: "OLD_SECRET_OCR_TOKEN".into(),
+                        words: vec![OcrWord {
+                            x: 20,
+                            y: 20,
+                            w: 40,
+                            h: 16,
+                            text_off: 0,
+                            text_len: 20,
+                        }],
+                    }));
+                }
+                // Second call (same run!) sees the new blurred picture (R < 220).
+                assert!(red < 220, "expected new blurred pixel, got R={red}");
+                Ok(RecognizeOutcome::Done(OcrDocument {
+                    width: image.width(),
+                    height: image.height(),
+                    partial: false,
+                    failed: false,
+                    text: "CLEAN_REDACTED_TEXT".into(),
+                    words: vec![OcrWord {
+                        x: 20,
+                        y: 20,
+                        w: 40,
+                        h: 16,
+                        text_off: 0,
+                        text_len: 19,
+                    }],
+                }))
+            }
+        }
+
+        let shared = Arc::new(Shared::default());
+        shared.ocr.set_enabled(true);
+        let worker = OcrWorker::spawn_with_backend(
+            dir.0.clone(),
+            shared.clone(),
+            Box::new(BlockingBackend {
+                entered_tx,
+                release_rx,
+                calls: calls.clone(),
+            }),
+            OcrBudget::default(),
+        )
+        .unwrap();
+
+        // Wait until OCR worker is blocked inside recognition of the OLD picture.
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker must enter recognize on old picture");
+
+        // Run same-key permanent edit while worker holds the old bitmap in memory!
+        let outcome = permanent::make_edits_permanent(&shared, &folder, key, None).unwrap();
+        assert!(matches!(
+            outcome,
+            permanent::PermanentOutcome::Completed { .. }
+        ));
+
+        // Release the blocked OCR worker; it MUST drop OLD_SECRET_OCR_TOKEN and re-read new picture in the same run.
+        release_tx.send(()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut final_text = None;
+        while Instant::now() < deadline {
+            if let Ok(Some(bytes)) = folder.read_ocr(key)
+                && let Some(decoded) = decode(key.ticks, key.width, key.height, &bytes)
+            {
+                assert_ne!(
+                    decoded.text, "OLD_SECRET_OCR_TOKEN",
+                    "stale OCR from old pixels must NEVER be written to disk"
+                );
+                if decoded.text == "CLEAN_REDACTED_TEXT" {
+                    final_text = Some(decoded.text);
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        worker.stop_and_join(&shared, Duration::from_secs(2));
+        assert_eq!(final_text.as_deref(), Some("CLEAN_REDACTED_TEXT"));
+        assert!(calls.load(Ordering::Acquire) >= 2);
+    }
+
+    #[test]
+    fn idle_ocr_worker_indexes_new_picture_and_recovers_after_failed_permanent_job() {
+        use crate::history::permanent;
+        use crate::library::editor::{self, Doc, Mark, Style, Tool};
+        use screenz_core::ocr::OcrWord;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::mpsc;
+
+        struct PixelTextBackend;
+
+        impl OcrBackend for PixelTextBackend {
+            fn recognize(
+                &self,
+                image: &Bgra8Image,
+                _budget: OcrBudget,
+                _before_tile: &mut dyn FnMut() -> StepControl,
+            ) -> std::result::Result<RecognizeOutcome, OcrError> {
+                let red = image.pixels()[((30 * image.width() + 30) * 4 + 2) as usize];
+                let text = if red >= 220 {
+                    "ORIG_PICTURE_TEXT"
+                } else {
+                    "NEW_PERMANENT_TEXT"
+                };
+                Ok(RecognizeOutcome::Done(OcrDocument {
+                    width: image.width(),
+                    height: image.height(),
+                    partial: false,
+                    failed: false,
+                    text: text.into(),
+                    words: vec![OcrWord {
+                        x: 20,
+                        y: 20,
+                        w: 40,
+                        h: 16,
+                        text_off: 0,
+                        text_len: text.len() as u32,
+                    }],
+                }))
+            }
+        }
+
+        let dir = Temp::new();
+        let folder = Folder::open(&dir.0).unwrap();
+        let codec =
+            Codec::with_mode(windows::Win32::System::Com::COINIT_APARTMENTTHREADED).unwrap();
+        let shared = Arc::new(Shared::default());
+        shared.ocr.set_enabled(true);
+
+        // Start OCR worker on an empty folder so it settles into the idle wait state.
+        let worker = OcrWorker::spawn_with_backend(
+            dir.0.clone(),
+            shared.clone(),
+            Box::new(PixelTextBackend),
+            OcrBudget::default(),
+        )
+        .unwrap();
+
+        let make_red_image = || {
+            let mut img = Bgra8Image::new_zeroed(160, 120).unwrap();
+            for y in 0..120u32 {
+                for x in 0..160u32 {
+                    let i = ((y * 160 + x) * 4) as usize;
+                    let px = if (16..64).contains(&x) && (16..64).contains(&y) {
+                        [0, 0, 255, 255]
+                    } else {
+                        [0, 0, 0, 255]
+                    };
+                    img.pixels_mut()[i..i + 4].copy_from_slice(&px);
+                }
+            }
+            img
+        };
+
+        let wait_for_text = |key: Key, want: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Ok(Some(bytes)) = folder.read_ocr(key)
+                    && let Some(decoded) = decode(key.ticks, key.width, key.height, &bytes)
+                    && decoded.text == want
+                {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            panic!("timed out waiting for OCR text '{want}' on key {key:?}");
+        };
+
+        // Part 1: idle OCR worker + permanent edit from grid -> new picture indexed in the same run.
+        let img1 = make_red_image();
+        let key1 = folder
+            .save(
+                Key {
+                    ticks: 133_900_000_000_981_001,
+                    width: 160,
+                    height: 120,
+                },
+                &img1,
+                &codec,
+                u64::MAX,
+            )
+            .unwrap();
+        shared.ocr.enqueue(key1);
+        wait_for_text(key1, "ORIG_PICTURE_TEXT");
+
+        let doc1 = Doc(vec![Mark::new(
+            Tool::Blur,
+            (0, 0),
+            (159, 119),
+            Style::default_for(key1),
+        )]);
+        let _ = editor::save_returning_marks(&folder, key1, &doc1, Some(&img1))
+            .unwrap()
+            .unwrap();
+        let outcome = permanent::make_edits_permanent(&shared, &folder, key1, None).unwrap();
+        assert!(matches!(
+            outcome,
+            permanent::PermanentOutcome::Completed { .. }
+        ));
+        wait_for_text(key1, "NEW_PERMANENT_TEXT");
+
+        // Part 2: failed permanent job while worker drops key2 -> after failure, key2 is queued and read.
+        let img2 = make_red_image();
+        let key2 = folder
+            .save(
+                Key {
+                    ticks: 133_900_000_000_981_002,
+                    width: 160,
+                    height: 120,
+                },
+                &img2,
+                &codec,
+                u64::MAX,
+            )
+            .unwrap();
+        let doc2 = Doc(vec![Mark::new(
+            Tool::Blur,
+            (0, 0),
+            (159, 119),
+            Style::default_for(key2),
+        )]);
+        let _ = editor::save_returning_marks(&folder, key2, &doc2, Some(&img2))
+            .unwrap()
+            .unwrap();
+        let lock_orig = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(folder.path(key2, false))
+            .unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let shared_bg = Arc::clone(&shared);
+        let folder_bg = Folder::open(&dir.0).unwrap();
+        let handle = thread::spawn(move || {
+            permanent::set_before_commit_hook(Some(Box::new(move |_, _| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            })));
+            let res = permanent::make_edits_permanent(&shared_bg, &folder_bg, key2, None);
+            permanent::set_before_commit_hook(None);
+            res
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("permanent job must pause while active");
+        assert!(shared.permanent.is_active(key2.ticks));
+
+        // Enqueue key2 while the job is active; the idle OCR worker wakes, pops key2, and drops it.
+        shared.ocr.enqueue(key2);
+        let drop_deadline = Instant::now() + Duration::from_secs(5);
+        while shared
+            .ocr
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .priority
+            .contains(&key2)
+        {
+            assert!(Instant::now() < drop_deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!folder.ocr_path(key2).exists());
+
+        // Release permanent job -> commit fails -> guard dropped -> old key2 re-enqueued -> OCR reads key2!
+        release_tx.send(()).unwrap();
+        assert!(handle.join().unwrap().is_err());
+        drop(lock_orig);
+
+        wait_for_text(key2, "ORIG_PICTURE_TEXT");
+        worker.stop_and_join(&shared, Duration::from_secs(2));
     }
 }

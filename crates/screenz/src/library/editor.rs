@@ -6,7 +6,11 @@ mod overlay;
 pub mod render;
 pub use commands::{Editor, Map};
 mod storage;
-pub use storage::{cache_preview, load, save};
+pub use storage::{
+    cache_preview, decode_validated, load, save_returning_marks, with_edit_write_lock,
+};
+#[cfg(test)]
+pub use storage::{encode_marks, save};
 pub fn original(
     codec: &crate::history::codec::Codec,
     folder: &Folder,

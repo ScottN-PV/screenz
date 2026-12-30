@@ -1369,6 +1369,1027 @@ mod tests {
         assert_eq!(s.view.search.unread_errors, 0);
         assert_eq!(s.view.search.status_text(), None);
     }
+
+    #[test]
+    fn t7_make_permanent_enablement_dialog_text_and_in_memory_cache_and_search_reset() {
+        use screenz_core::ocr::{OcrDocument, OcrWord, encode};
+
+        let _status = crate::update::set_status_for_test(Default::default());
+        let (_dir, mut s) = make_session(640, 480, 1, 96);
+        let key = s.view.grid.items[0].key;
+        let codec = crate::history::codec::Codec::with_mode(
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        )
+        .unwrap();
+        let mut img = Bgra8Image::new_zeroed(160, 120).unwrap();
+        for p in img.pixels_mut().as_chunks_mut::<4>().0 {
+            *p = [40, 110, 200, 255];
+        }
+        let key = Key {
+            ticks: key.ticks,
+            width: 160,
+            height: 120,
+        };
+        let key = s.folder.save(key, &img, &codec, u64::MAX).unwrap();
+        s.refresh().unwrap();
+
+        // 1. M2 confirmation dialog text, title, buttons, and default button = Cancel.
+        assert_eq!(actions::MAKE_PERMANENT_TITLE, "Make edits permanent?");
+        assert_eq!(actions::MAKE_PERMANENT_CONFIRM_LABEL, "Make permanent");
+        assert_eq!(actions::MAKE_PERMANENT_CANCEL_LABEL, "Cancel");
+        assert_eq!(
+            actions::MAKE_PERMANENT_DEFAULT_BUTTON,
+            windows::Win32::UI::WindowsAndMessaging::IDCANCEL
+        );
+        let text_plain = actions::make_permanent_dialog_text(false);
+        assert_eq!(
+            text_plain,
+            "Screenz replaces this capture with the edited picture and deletes the original picture, its preview, and its recognized text. You cannot undo this and you cannot change these edits later.\n\nNot changed: copies that you saved or shared before, and the clipboard."
+        );
+        let text_shared = actions::make_permanent_dialog_text(true);
+        assert!(text_shared.starts_with(&text_plain));
+        assert!(text_shared.ends_with(
+            "\nThe shared link stays online. It shows the picture as it was when you shared it."
+        ));
+        let tmpl = actions::build_make_permanent_dialog_template(true);
+        assert!(tmpl.len() >= 5, "DLGTEMPLATE header must be complete");
+        let cdit = (tmpl[2] & 0xffff) as u16;
+        assert_eq!(
+            cdit, 3,
+            "dialog template must declare 3 controls (message, confirm, cancel)"
+        );
+        let tmpl_u16: Vec<u16> = tmpl
+            .iter()
+            .flat_map(|&w| [(w & 0xffff) as u16, (w >> 16) as u16])
+            .collect();
+        let tmpl_str = String::from_utf16_lossy(&tmpl_u16);
+        assert!(tmpl_str.contains("Make edits permanent?"));
+        assert!(tmpl_str.contains("Make permanent"));
+        assert!(tmpl_str.contains("Cancel"));
+
+        // 2. M1 enablement states:
+        //    Unedited -> disabled.
+        assert!(!s.can_make_permanent(key));
+
+        //    Saved blur + crop -> enabled.
+        let doc = editor::Doc(vec![
+            editor::Mark::new(
+                editor::Tool::Blur,
+                (16, 16),
+                (72, 52),
+                editor::Style::default_for(key),
+            ),
+            editor::Mark::new(
+                editor::Tool::Crop,
+                (10, 10),
+                (130, 100),
+                editor::Style::default_for(key),
+            ),
+        ]);
+        let _marks = editor::save_returning_marks(&s.folder, key, &doc, Some(&img))
+            .unwrap()
+            .unwrap();
+        s.view.docs.insert(
+            key,
+            editor::Loaded {
+                doc: doc.clone(),
+                thumbnail: None,
+                damaged: false,
+            },
+        );
+        assert!(s.can_make_permanent(key));
+
+        //    Pending save -> disabled.
+        s.view.saves.pending.insert(key, Instant::now());
+        assert!(!s.can_make_permanent(key));
+        s.view.saves.pending.remove(&key);
+        assert!(s.can_make_permanent(key));
+
+        //    Active permanent job -> disabled.
+        let perm_guard = s.shared.permanent.begin(key.ticks).unwrap();
+        assert!(!s.can_make_permanent(key));
+        drop(perm_guard);
+        assert!(s.can_make_permanent(key));
+
+        //    Damaged marks -> disabled.
+        s.view.docs.insert(
+            key,
+            editor::Loaded {
+                doc: doc.clone(),
+                thumbnail: None,
+                damaged: true,
+            },
+        );
+        assert!(!s.can_make_permanent(key));
+        s.view.docs.insert(
+            key,
+            editor::Loaded {
+                doc: doc.clone(),
+                thumbnail: None,
+                damaged: false,
+            },
+        );
+
+        //    Active text draft -> disabled and action notifies "Finish the edit first".
+        let mut ed = Editor::new(key, doc.clone());
+        ed.changes.undo.push(editor::Doc::default());
+        ed.draft = Some(editor::Mark::new(
+            editor::Tool::Text,
+            (10, 10),
+            (120, 60),
+            editor::Style::default_for(key),
+        ));
+        s.view.editor = Some(ed);
+        s.view.canvas = Some(Canvas::default());
+        assert!(!s.can_make_permanent(key));
+        s.action(Action::MakePermanent).unwrap();
+        assert_eq!(s.view.notice.map(|(m, _)| m), Some("Finish the edit first"));
+        s.view.editor.as_mut().unwrap().draft = None;
+        assert!(s.can_make_permanent(key));
+
+        //    Dispatching Action::MakePermanent queues Command::MakePermanent(key).
+        s.action(Action::MakePermanent).unwrap();
+        assert!(matches!(
+            s.actions.command.take(),
+            Some(Command::MakePermanent(k)) if k == key
+        ));
+
+        // 3. Seed in-memory caches (thumbs, large, previous undo stack, and OCR search index
+        //    containing SECRETWORD_T7), run real permanent edit, apply completion, and assert
+        //    every old cache, bitmap, undo stack, and search word is dropped!
+        let ocr_doc = OcrDocument {
+            width: key.width,
+            height: key.height,
+            partial: false,
+            failed: false,
+            text: "SECRETWORD_T7".into(),
+            words: vec![OcrWord {
+                x: 20,
+                y: 20,
+                w: 40,
+                h: 16,
+                text_off: 0,
+                text_len: 13,
+            }],
+        };
+        s.folder
+            .write_ocr(key, &encode(key.ticks, &ocr_doc).unwrap())
+            .unwrap();
+        s.view.search.enabled = true;
+        s.view.search.texts.insert(key, "secretword_t7".into());
+        s.view
+            .search
+            .statuses
+            .insert(key, search::CaptureOcrStatus::Full);
+        s.view.search.current_doc = Some((key, Some(ocr_doc)));
+        s.view.thumbs.insert(key, Some(img.clone()));
+        s.view.large = Some((key, Some(Arc::new(img.clone()))));
+        s.view.previous.insert(
+            key,
+            editor::Changes {
+                doc: doc.clone(),
+                undo: vec![editor::Doc::default()],
+                redo: Vec::new(),
+            },
+        );
+
+        let outcome =
+            crate::history::permanent::make_edits_permanent(&s.shared, &s.folder, key, None)
+                .unwrap();
+        let new_key = outcome.new_key();
+        assert_ne!(new_key, key);
+
+        s.apply_permanent_completed(outcome);
+
+        // Old key is gone from every in-memory cache and search index.
+        assert!(!s.view.thumbs.contains_key(&key));
+        assert!(s.view.large.as_ref().is_none_or(|(k, _)| *k != key));
+        assert!(!s.view.docs.contains_key(&key));
+        assert!(!s.view.previous.contains_key(&key));
+        assert!(!s.view.search.texts.contains_key(&key));
+        assert!(!s.view.search.statuses.contains_key(&key));
+        assert!(s.view.search.current_doc.is_none());
+        // Searching for SECRETWORD_T7 finds zero captures.
+        s.view.search.set_query("SECRETWORD_T7".into());
+        assert!(s.view.search.filtered_keys().is_empty());
+
+        // Selection and editor moved to new_key with empty edits and empty undo history.
+        assert_eq!(s.view.grid.key(), Some(new_key));
+        assert!(s.view.canvas.is_some());
+        let ed_after = s.view.editor.as_ref().unwrap();
+        assert_eq!(ed_after.key, new_key);
+        assert!(ed_after.changes.doc.0.is_empty());
+        assert!(ed_after.changes.undo.is_empty());
+        assert!(ed_after.changes.redo.is_empty());
+        // Cannot make permanent again because new capture has no edits.
+        assert!(!s.can_make_permanent(new_key));
+    }
+
+    #[test]
+    fn t_h_editor_blocked_until_finish_and_search_hides_pending_marker_ticks() {
+        use screenz_core::{
+            history_edits::PermanentPendingRecord,
+            ocr::{OcrDocument, OcrWord, encode},
+        };
+
+        let _status = crate::update::set_status_for_test(Default::default());
+        let (_dir, mut s) = make_session(640, 480, 1, 96);
+        let base_key = s.view.grid.items[0].key;
+        let codec = crate::history::codec::Codec::with_mode(
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        )
+        .unwrap();
+        let mut img = Bgra8Image::new_zeroed(160, 120).unwrap();
+        for p in img.pixels_mut().as_chunks_mut::<4>().0 {
+            *p = [40, 110, 200, 255];
+        }
+        let key = s
+            .folder
+            .save(
+                Key {
+                    ticks: base_key.ticks,
+                    width: 160,
+                    height: 120,
+                },
+                &img,
+                &codec,
+                u64::MAX,
+            )
+            .unwrap();
+        s.refresh().unwrap();
+
+        let doc = editor::Doc(vec![editor::Mark::new(
+            editor::Tool::Blur,
+            (16, 16),
+            (72, 52),
+            editor::Style::default_for(key),
+        )]);
+        let _ = editor::save_returning_marks(&s.folder, key, &doc, Some(&img))
+            .unwrap()
+            .unwrap();
+        s.view.docs.insert(
+            key,
+            editor::Loaded {
+                doc: doc.clone(),
+                thumbnail: None,
+                damaged: false,
+            },
+        );
+        s.view.large = Some((key, Some(Arc::new(img.clone()))));
+        s.view.canvas = Some(Canvas::default());
+        let mut ed = Editor::new(key, doc.clone());
+        ed.changes.undo.push(editor::Doc::default());
+        s.view.editor = Some(ed);
+
+        // 1. Simulate permanent job in flight (until FINISH clears permanent_in_flight):
+        //    Ctrl+Z, Action::Reset, persist(), and advance_saves() accept NO mutation and drop pending saves.
+        s.actions.permanent_in_flight = Some(key);
+        s.view.saves.pending.insert(key, Instant::now());
+        let _ = s.key(VK_Z, true).unwrap();
+        assert_eq!(s.view.editor.as_ref().unwrap().changes.doc, doc);
+        s.action(Action::Reset).unwrap();
+        assert_eq!(s.view.editor.as_ref().unwrap().changes.doc, doc);
+        s.persist().unwrap();
+        assert!(!s.view.saves.pending.contains_key(&key));
+        s.view.saves.pending.insert(key, Instant::now());
+        let _ = s.advance_saves();
+        assert!(!s.view.saves.pending.contains_key(&key));
+        s.actions.permanent_in_flight = None;
+
+        // 2. While permanent-pending marker exists (even if marks are already deleted while .ocr remains),
+        //    search::load_capture_entry and ensure_doc_loaded return nothing for those ticks.
+        let ocr_doc = OcrDocument {
+            width: key.width,
+            height: key.height,
+            partial: false,
+            failed: false,
+            text: "HIDDEN_UNDER_BLUR_TOKEN".into(),
+            words: vec![OcrWord {
+                x: 20,
+                y: 20,
+                w: 40,
+                h: 16,
+                text_off: 0,
+                text_len: 23,
+            }],
+        };
+        s.folder
+            .write_ocr(key, &encode(key.ticks, &ocr_doc).unwrap())
+            .unwrap();
+        let _ = s.folder.delete_path_permanently(&s.folder.marks_path(key));
+        let rec = PermanentPendingRecord {
+            old_key: key.core_key(),
+            new_key: key.core_key(),
+            part_name: None,
+            new_len: 128,
+            new_sha256: [0xaa; 32],
+            needs_thumb: false,
+            needs_agent_cleanup: false,
+            needs_share_rebind: false,
+        };
+        s.folder
+            .write_permanent_pending_create_new(key.ticks, &rec.encode())
+            .unwrap();
+        assert!(!s.can_make_permanent(key));
+        assert!(search::load_capture_entry(&s.folder, key, None).is_none());
+        s.view.search.enabled = true;
+        s.view.search.ensure_doc_loaded(&s.folder, key);
+        assert_eq!(s.view.search.current_doc, Some((key, None)));
+
+        // 3. L4: only PERMANENT_COMPLETED_NOTICE may complete a stored window close;
+        //    failure and pending-cleanup notices stay visible.
+        assert!(window::completes_stored_close(
+            crate::history::permanent::PERMANENT_COMPLETED_NOTICE
+        ));
+        assert!(!window::completes_stored_close(
+            crate::history::permanent::PERMANENT_PENDING_CLEANUP_NOTICE
+        ));
+        assert!(!window::completes_stored_close(
+            crate::history::permanent::PERMANENT_FAILED_UNCHANGED
+        ));
+        assert!(!window::completes_stored_close(
+            crate::history::permanent::PERMANENT_FAILED_PENDING_CLEANUP
+        ));
+    }
+
+    #[test]
+    fn failed_permanent_job_preserves_blur_for_copy_save_share() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let _status = crate::update::set_status_for_test(Default::default());
+        let (dir, mut s) = make_session(160, 120, 1, 96);
+        s.loader = Loader::with_shared(dir.0.clone(), HWND::default(), Some(Arc::clone(&s.shared)))
+            .unwrap();
+        let codec = crate::history::codec::Codec::with_mode(
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        )
+        .unwrap();
+
+        // Build a synthetic capture with high-contrast red/cyan stripes inside (20,20)-(80,60).
+        let mut orig = Bgra8Image::new_zeroed(160, 120).unwrap();
+        for y in 0..120u32 {
+            for x in 0..160u32 {
+                let i = ((y * 160 + x) * 4) as usize;
+                let px = if (20..80).contains(&x) && (20..60).contains(&y) {
+                    if (x + y) % 2 == 0 {
+                        [0, 0, 255, 255]
+                    } else {
+                        [255, 255, 0, 255]
+                    }
+                } else {
+                    [40, 100, 180, 255]
+                };
+                orig.pixels_mut()[i..i + 4].copy_from_slice(&px);
+            }
+        }
+        let key = Key {
+            ticks: s.view.grid.items[0].key.ticks,
+            width: 160,
+            height: 120,
+        };
+        let key = s.folder.save(key, &orig, &codec, u64::MAX).unwrap();
+        let doc = editor::Doc(vec![editor::Mark::new(
+            editor::Tool::Blur,
+            (16, 16),
+            (84, 64),
+            editor::Style::default_for(key),
+        )]);
+        let _ = editor::save_returning_marks(&s.folder, key, &doc, Some(&orig))
+            .unwrap()
+            .unwrap();
+        s.refresh().unwrap();
+        let expected_path = dir.0.join("expected-blur.png");
+        {
+            let render = editor::render::Render::new(&orig, &doc).unwrap();
+            let f = std::fs::File::create(&expected_path).unwrap();
+            codec
+                .write_edit(&f, crate::history::codec::Format::Png, &render)
+                .unwrap();
+        }
+        let expected_blurred = codec
+            .decode(&std::fs::read(&expected_path).unwrap(), false)
+            .unwrap();
+
+        // Lock the original without FILE_SHARE_DELETE so commit fails cleanly.
+        let lock_orig = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(s.folder.path(key, false))
+            .unwrap();
+
+        // Start the job through the real start path and pause it mid-flight before commit.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let shared_spawn = Arc::clone(&s.shared);
+        let shared_bg = Arc::clone(&s.shared);
+        let folder_bg = Arc::clone(&s.folder);
+        window::start_permanent_job_with_spawner(&mut s, key, |ptx| {
+            shared_spawn.spawn("test permanent scenario a", move || {
+                crate::history::permanent::set_before_commit_hook(Some(Box::new(move |_, _| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                })));
+                let res = crate::history::permanent::make_edits_permanent(
+                    &shared_bg, &folder_bg, key, None,
+                );
+                crate::history::permanent::set_before_commit_hook(None);
+                match res {
+                    Ok(outcome) => {
+                        let _ = ptx.send(Ok(outcome));
+                    }
+                    Err(_) => {
+                        let _ = ptx.send(Err(()));
+                    }
+                }
+                let _ = done_tx.send(());
+            })
+        })
+        .unwrap();
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("permanent worker must reach pre-commit pause");
+        assert!(s.shared.permanent.is_active(key.ticks));
+
+        let wait_receive = |s: &mut Session| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !s.view.receive(&s.loader) {
+                assert!(Instant::now() < deadline, "timed out waiting for loader");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // Request BOTH thumbnail and large picture while the permanent job is running.
+        s.view.canvas = None;
+        s.view.thumbs.clear();
+        s.view.docs.clear();
+        s.view.sync(&mut s.loader, &s.shared, &s.folder);
+        wait_receive(&mut s);
+        assert!(
+            s.view.docs.get(&key).is_some_and(|d| d.damaged),
+            "loader must return damaged read-only state while permanent job is active"
+        );
+        assert!(actions::Source::current(&s.view, &s.folder, key).is_err());
+
+        s.view.canvas = Some(Canvas::default());
+        s.view.large = None;
+        s.view.docs.clear();
+        s.view.sync(&mut s.loader, &s.shared, &s.folder);
+        wait_receive(&mut s);
+        assert!(
+            s.view.docs.get(&key).is_some_and(|d| d.damaged),
+            "large load must stay damaged read-only while permanent job is active"
+        );
+        assert!(actions::Source::current(&s.view, &s.folder, key).is_err());
+
+        // Let the job fail at commit and run the real FINISH handler.
+        release_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("permanent worker must finish");
+        drop(lock_orig);
+        window::handle_permanent_finish(&mut s);
+        wait_receive(&mut s);
+
+        // Copy / Save as / Share source MUST produce the blurred picture (never unredacted pixels).
+        let export_dir = crate::history::files::Temp::new();
+        let export_path = export_dir.0.join("after-fail-export.png");
+        let source = actions::Source::current(&s.view, &s.folder, key)
+            .expect("after clean rollback and reload, edited source must be valid");
+        actions::save(
+            &s.folder,
+            key,
+            &export_path,
+            crate::history::codec::Format::Png,
+            source,
+        )
+        .unwrap();
+        let exported = codec
+            .decode(&std::fs::read(&export_path).unwrap(), false)
+            .unwrap();
+        assert_eq!(exported.pixels(), expected_blurred.pixels());
+        let mut diffs_from_orig = 0usize;
+        for y in 20..60u32 {
+            for x in 20..80u32 {
+                let i = ((y * 160 + x) * 4) as usize;
+                if exported.pixels()[i..i + 4] != orig.pixels()[i..i + 4] {
+                    diffs_from_orig += 1;
+                }
+            }
+        }
+        assert!(
+            diffs_from_orig > 1000,
+            "blurred region must not match unredacted original pixels"
+        );
+        // Copy path (without writing real clipboard) also renders cleanly using the edited source.
+        let copy_source = actions::Source::current(&s.view, &s.folder, key).unwrap();
+        let _pub_item = actions::copy(&s.folder, key, copy_source).unwrap();
+    }
+
+    #[test]
+    fn editor_opened_during_failed_permanent_job_keeps_blur_on_new_mark() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let _status = crate::update::set_status_for_test(Default::default());
+        let (dir, mut s) = make_session(160, 120, 1, 96);
+        s.loader = Loader::with_shared(dir.0.clone(), HWND::default(), Some(Arc::clone(&s.shared)))
+            .unwrap();
+        let codec = crate::history::codec::Codec::with_mode(
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        )
+        .unwrap();
+        let mut orig = Bgra8Image::new_zeroed(160, 120).unwrap();
+        for p in orig.pixels_mut().as_chunks_mut::<4>().0 {
+            *p = [20, 80, 220, 255];
+        }
+        let key = Key {
+            ticks: s.view.grid.items[0].key.ticks,
+            width: 160,
+            height: 120,
+        };
+        let key = s.folder.save(key, &orig, &codec, u64::MAX).unwrap();
+        let blur_mark = editor::Mark::new(
+            editor::Tool::Blur,
+            (16, 16),
+            (72, 52),
+            editor::Style::default_for(key),
+        );
+        let initial_doc = editor::Doc(vec![blur_mark.clone()]);
+        let _ = editor::save_returning_marks(&s.folder, key, &initial_doc, Some(&orig))
+            .unwrap()
+            .unwrap();
+        s.refresh().unwrap();
+
+        let lock_orig = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(s.folder.path(key, false))
+            .unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let shared_spawn = Arc::clone(&s.shared);
+        let shared_bg = Arc::clone(&s.shared);
+        let folder_bg = Arc::clone(&s.folder);
+        window::start_permanent_job_with_spawner(&mut s, key, |ptx| {
+            shared_spawn.spawn("test permanent scenario b", move || {
+                crate::history::permanent::set_before_commit_hook(Some(Box::new(move |_, _| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                })));
+                let res = crate::history::permanent::make_edits_permanent(
+                    &shared_bg, &folder_bg, key, None,
+                );
+                crate::history::permanent::set_before_commit_hook(None);
+                let _ = ptx.send(res.map_err(|_| ()));
+                let _ = done_tx.send(());
+            })
+        })
+        .unwrap();
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("permanent worker must reach pre-commit pause");
+
+        let wait_receive = |s: &mut Session| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !s.view.receive(&s.loader) {
+                assert!(Instant::now() < deadline, "timed out waiting for loader");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // Open capture in editor while job is running.
+        s.view.canvas = Some(Canvas::default());
+        s.view.large = None;
+        s.view.docs.clear();
+        s.view.sync(&mut s.loader, &s.shared, &s.folder);
+        wait_receive(&mut s);
+        s.view.bind();
+        assert!(s.view.docs[&key].damaged);
+        assert_eq!(
+            s.permanent_block_notice(key),
+            Some("Making edits permanent…")
+        );
+
+        // Release worker -> commit fails -> FINISH reloads real edit state with blur intact.
+        release_tx.send(()).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(lock_orig);
+        window::handle_permanent_finish(&mut s);
+        wait_receive(&mut s);
+        s.view.bind();
+
+        let ed = s
+            .view
+            .editor
+            .as_mut()
+            .expect("editor must rebind after reload");
+        assert_eq!(
+            ed.changes.doc, initial_doc,
+            "reloaded editor must still hold blur"
+        );
+
+        // User adds a new Arrow mark and saves -> disk marks MUST still contain the blur!
+        let arrow = editor::Mark::new(
+            editor::Tool::Arrow,
+            (90, 20),
+            (140, 80),
+            editor::Style::default_for(key),
+        );
+        ed.changes.doc.0.push(arrow.clone());
+        s.persist().unwrap();
+        let save_deadline = Instant::now() + Duration::from_secs(5);
+        while s.view.saves.deadline().is_some() {
+            assert!(
+                Instant::now() < save_deadline,
+                "timed out waiting for edit save"
+            );
+            s.advance_saves();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let disk = editor::load(&s.folder, key);
+        assert!(!disk.damaged);
+        assert_eq!(disk.doc.0.len(), 2);
+        assert!(
+            disk.doc.0.iter().any(|m| m.tool == editor::Tool::Blur),
+            "blur mark must not be lost when saving a new mark after a failed permanent job"
+        );
+        assert!(disk.doc.0.iter().any(|m| m.tool == editor::Tool::Arrow));
+    }
+
+    #[test]
+    fn pending_marker_after_failed_rollback_refuses_copy_save_share_and_shows_notice() {
+        let _status = crate::update::set_status_for_test(Default::default());
+        let (dir, mut s) = make_session(160, 120, 1, 96);
+        s.loader = Loader::with_shared(dir.0.clone(), HWND::default(), Some(Arc::clone(&s.shared)))
+            .unwrap();
+        let codec = crate::history::codec::Codec::with_mode(
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        )
+        .unwrap();
+        let mut orig = Bgra8Image::new_zeroed(160, 120).unwrap();
+        for p in orig.pixels_mut().as_chunks_mut::<4>().0 {
+            *p = [30, 120, 210, 255];
+        }
+        let key = Key {
+            ticks: s.view.grid.items[0].key.ticks,
+            width: 160,
+            height: 120,
+        };
+        let key = s.folder.save(key, &orig, &codec, u64::MAX).unwrap();
+        let doc = editor::Doc(vec![editor::Mark::new(
+            editor::Tool::Blur,
+            (16, 16),
+            (72, 52),
+            editor::Style::default_for(key),
+        )]);
+        let _ = editor::save_returning_marks(&s.folder, key, &doc, Some(&orig))
+            .unwrap()
+            .unwrap();
+        // Write a real pending marker (no job running — simulates failed rollback leaving marker).
+        let rec = screenz_core::history_edits::PermanentPendingRecord {
+            old_key: key.core_key(),
+            new_key: key.core_key(),
+            part_name: Some(format!("{}.9999.1.part", key.name(false))),
+            new_len: 128,
+            new_sha256: [0xab; 32],
+            needs_thumb: true,
+            needs_agent_cleanup: true,
+            needs_share_rebind: false,
+        };
+        s.folder
+            .write_permanent_pending_create_new(key.ticks, &rec.encode())
+            .unwrap();
+        s.refresh().unwrap();
+
+        // 1. Notice when only a marker blocks (no live job) is the pending-cleanup message.
+        assert_eq!(
+            s.permanent_block_notice(key),
+            Some(actions::DELETE_BLOCKED_BY_PERMANENT_PENDING)
+        );
+
+        // 2. Before loader runs (grid view, docs cache empty): Copy / Save as / Share refuse!
+        assert!(actions::Source::current(&s.view, &s.folder, key).is_err());
+        assert!(actions::copy(&s.folder, key, actions::Source::default()).is_err());
+        let export_dir = crate::history::files::Temp::new();
+        let export_path = export_dir.0.join("must-not-exist.png");
+        assert!(
+            actions::save(
+                &s.folder,
+                key,
+                &export_path,
+                crate::history::codec::Format::Png,
+                actions::Source::default(),
+            )
+            .is_err()
+        );
+        assert!(!export_path.exists());
+
+        // 3. After loader loads the capture in editor view: damaged state blocks Copy / Save as / Share
+        //    and activating an editor tool shows the pending-cleanup notice (not "Making edits permanent…").
+        s.view.canvas = Some(Canvas::default());
+        s.view.large = None;
+        s.view.docs.clear();
+        s.view.sync(&mut s.loader, &s.shared, &s.folder);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !s.view.receive(&s.loader) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        s.view.bind();
+        assert!(s.view.docs[&key].damaged);
+        assert!(actions::Source::current(&s.view, &s.folder, key).is_err());
+
+        s.view.editor.as_mut().unwrap().focus =
+            Some(editor::bar::Button::Tool(editor::Tool::Arrow));
+        assert!(s.activate_focus().unwrap());
+        assert_eq!(
+            s.view.notice.map(|(text, _)| text),
+            Some(actions::DELETE_BLOCKED_BY_PERMANENT_PENDING)
+        );
+    }
+
+    #[test]
+    fn permanent_spawn_error_clears_lock_and_delete_rebinds_share_first() {
+        let _status = crate::update::set_status_for_test(Default::default());
+        let (_dir, mut s) = make_session(160, 120, 1, 96);
+        let codec = crate::history::codec::Codec::with_mode(
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        )
+        .unwrap();
+        let mut orig = Bgra8Image::new_zeroed(160, 120).unwrap();
+        for p in orig.pixels_mut().as_chunks_mut::<4>().0 {
+            *p = [40, 110, 200, 255];
+        }
+        let old_key = Key {
+            ticks: s.view.grid.items[0].key.ticks,
+            width: 160,
+            height: 120,
+        };
+        let old_key = s.folder.save(old_key, &orig, &codec, u64::MAX).unwrap();
+        let doc = editor::Doc(vec![editor::Mark::new(
+            editor::Tool::Crop,
+            (10, 10),
+            (110, 90),
+            editor::Style::default_for(old_key),
+        )]);
+        let _ = editor::save_returning_marks(&s.folder, old_key, &doc, Some(&orig))
+            .unwrap()
+            .unwrap();
+        s.refresh().unwrap();
+
+        // 1. Failing worker spawn clears permanent_rx and permanent_in_flight so editor is not stuck locked.
+        let err = window::start_permanent_job_with_spawner(&mut s, old_key, |_ptx| {
+            Err("simulated thread spawn failure".into())
+        });
+        assert!(err.is_err());
+        assert!(s.actions.permanent_rx.is_none());
+        assert!(s.actions.permanent_in_flight.is_none());
+        assert!(!s.permanent_blocking_key(old_key));
+
+        // 2. Delete with a pending .share rebind runs cleanup FIRST and returns the re-bound ShareRecord
+        //    so the user is prompted about the shared link.
+        let share_rec = crate::share::ShareRecord {
+            id: "rebind-delete-id".into(),
+            url: "https://example.invalid/s/rebind-delete".into(),
+            image_key: "img/rebind.png".into(),
+            html_key: Some("v/rebind.html".into()),
+            endpoint: "https://example.invalid".into(),
+            bucket: "test-bucket".into(),
+            deleted: false,
+        };
+        share_rec.save(&s.folder, old_key).unwrap();
+        let render = editor::render::Render::new(&orig, &doc).unwrap();
+        let new_key = Key {
+            ticks: old_key.ticks,
+            width: render.region.w as u32,
+            height: render.region.h as u32,
+        };
+        let (tp, mut tf) = s.folder.open_permanent_part(new_key).unwrap();
+        codec
+            .write_edit(&tf, crate::history::codec::Format::Png, &render)
+            .unwrap();
+        std::io::Seek::seek(&mut tf, std::io::SeekFrom::Start(0)).unwrap();
+        let mut clean_png = Vec::new();
+        std::io::Read::read_to_end(&mut tf, &mut clean_png).unwrap();
+        drop(tf);
+        s.folder.delete_path_permanently(&tp).unwrap();
+        std::fs::write(s.folder.path(new_key, false), &clean_png).unwrap();
+        s.folder
+            .delete_path_permanently(&s.folder.path(old_key, false))
+            .unwrap();
+        let rec = screenz_core::history_edits::PermanentPendingRecord {
+            old_key: old_key.core_key(),
+            new_key: new_key.core_key(),
+            part_name: None,
+            new_len: clean_png.len() as u64,
+            new_sha256: screenz_core::history_edits::sha256(&clean_png),
+            needs_thumb: false,
+            needs_agent_cleanup: false,
+            needs_share_rebind: true,
+        };
+        s.folder
+            .write_permanent_pending_create_new(old_key.ticks, &rec.encode())
+            .unwrap();
+        assert!(crate::share::ShareRecord::load(&s.folder, new_key).is_none());
+
+        let found = window::prepare_delete_share_record(&s.shared, &s.folder, new_key)
+            .expect("pending cleanup must succeed and return the re-bound share record");
+        assert_eq!(found, Some(share_rec));
+        assert!(!s.folder.has_permanent_pending(old_key.ticks));
+    }
+
+    #[test]
+    fn recovery_outside_finish_clears_cached_damaged_state_on_refresh() {
+        let _status = crate::update::set_status_for_test(Default::default());
+        let (dir, mut s) = make_session(160, 120, 1, 96);
+        s.loader = Loader::with_shared(dir.0.clone(), HWND::default(), Some(Arc::clone(&s.shared)))
+            .unwrap();
+        let codec = crate::history::codec::Codec::with_mode(
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        )
+        .unwrap();
+        let mut orig = Bgra8Image::new_zeroed(160, 120).unwrap();
+        for p in orig.pixels_mut().as_chunks_mut::<4>().0 {
+            *p = [30, 120, 210, 255];
+        }
+        let key = Key {
+            ticks: s.view.grid.items[0].key.ticks,
+            width: 160,
+            height: 120,
+        };
+        let key = s.folder.save(key, &orig, &codec, u64::MAX).unwrap();
+        let doc = editor::Doc(vec![editor::Mark::new(
+            editor::Tool::Blur,
+            (16, 16),
+            (72, 52),
+            editor::Style::default_for(key),
+        )]);
+        let _ = editor::save_returning_marks(&s.folder, key, &doc, Some(&orig))
+            .unwrap()
+            .unwrap();
+        let rec = screenz_core::history_edits::PermanentPendingRecord {
+            old_key: key.core_key(),
+            new_key: key.core_key(),
+            part_name: Some(format!("{}.9999.1.part", key.name(false))),
+            new_len: 128,
+            new_sha256: [0xcd; 32],
+            needs_thumb: true,
+            needs_agent_cleanup: false,
+            needs_share_rebind: false,
+        };
+        s.folder
+            .write_permanent_pending_create_new(key.ticks, &rec.encode())
+            .unwrap();
+        s.refresh().unwrap();
+
+        // Load thumbnail in grid while marker blocks -> caches damaged state in View.docs.
+        s.view.canvas = None;
+        s.view.thumbs.clear();
+        s.view.docs.clear();
+        s.view.sync(&mut s.loader, &s.shared, &s.folder);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !s.receive() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(s.view.docs[&key].damaged);
+        assert_eq!(
+            window::action_source_or_notice(&s, key).err(),
+            Some(actions::DELETE_BLOCKED_BY_PERMANENT_PENDING)
+        );
+
+        // Recovery finishes outside job FINISH (for example policy maintenance or Delete->Cancel).
+        s.shared.changed.store(false, Ordering::Release);
+        assert_eq!(
+            crate::history::permanent::recover_permanent_pending(&s.shared, &s.folder).unwrap(),
+            1
+        );
+        assert!(
+            s.shared.changed.load(Ordering::Acquire),
+            "recovery must signal CHANGED to the open History window"
+        );
+        assert!(!s.folder.has_permanent_pending(key.ticks));
+
+        // Window handles CHANGED via refresh() -> drops stale damaged cache and reloads real blur.
+        s.refresh().unwrap();
+        assert!(!s.view.docs.contains_key(&key));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !s.receive() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!s.view.docs[&key].damaged);
+        assert_eq!(s.view.docs[&key].doc, doc);
+        assert!(window::action_source_or_notice(&s, key).is_ok());
+    }
+
+    #[test]
+    fn blocked_copy_save_share_and_editor_open_show_permanent_block_notice() {
+        let _status = crate::update::set_status_for_test(Default::default());
+        let (dir, mut s) = make_session(160, 120, 1, 96);
+        s.loader = Loader::with_shared(dir.0.clone(), HWND::default(), Some(Arc::clone(&s.shared)))
+            .unwrap();
+        let codec = crate::history::codec::Codec::with_mode(
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        )
+        .unwrap();
+        let mut orig = Bgra8Image::new_zeroed(160, 120).unwrap();
+        for p in orig.pixels_mut().as_chunks_mut::<4>().0 {
+            *p = [40, 110, 200, 255];
+        }
+        let key = Key {
+            ticks: s.view.grid.items[0].key.ticks,
+            width: 160,
+            height: 120,
+        };
+        let key = s.folder.save(key, &orig, &codec, u64::MAX).unwrap();
+        let doc = editor::Doc(vec![editor::Mark::new(
+            editor::Tool::Blur,
+            (16, 16),
+            (72, 52),
+            editor::Style::default_for(key),
+        )]);
+        let _ = editor::save_returning_marks(&s.folder, key, &doc, Some(&orig))
+            .unwrap()
+            .unwrap();
+        s.refresh().unwrap();
+
+        let load_editor = |s: &mut Session| {
+            s.view.canvas = Some(Canvas::default());
+            s.view.large = None;
+            s.view.docs.clear();
+            s.view.notice = None;
+            s.loader.invalidate();
+            s.view.sync(&mut s.loader, &s.shared, &s.folder);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !s.receive() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // 1. Active job -> Copy / Save as / Share and editor open show "Making edits permanent…".
+        {
+            let shared_guard = Arc::clone(&s.shared);
+            let _guard = shared_guard.permanent.begin(key.ticks).unwrap();
+            assert_eq!(
+                window::action_source_or_notice(&s, key).err(),
+                Some("Making edits permanent…")
+            );
+            load_editor(&mut s);
+            assert_eq!(
+                s.view.notice.map(|(t, _)| t),
+                Some("Making edits permanent…")
+            );
+            assert_eq!(
+                window::action_source_or_notice(&s, key).err(),
+                Some("Making edits permanent…")
+            );
+        }
+
+        // 2. Pending marker only -> Copy / Save as / Share and editor open show pending-cleanup notice.
+        let rec = screenz_core::history_edits::PermanentPendingRecord {
+            old_key: key.core_key(),
+            new_key: key.core_key(),
+            part_name: Some(format!("{}.9999.2.part", key.name(false))),
+            new_len: 128,
+            new_sha256: [0xef; 32],
+            needs_thumb: true,
+            needs_agent_cleanup: false,
+            needs_share_rebind: false,
+        };
+        s.folder
+            .write_permanent_pending_create_new(key.ticks, &rec.encode())
+            .unwrap();
+        load_editor(&mut s);
+        assert_eq!(
+            s.view.notice.map(|(t, _)| t),
+            Some(actions::DELETE_BLOCKED_BY_PERMANENT_PENDING)
+        );
+        assert_eq!(
+            window::action_source_or_notice(&s, key).err(),
+            Some(actions::DELETE_BLOCKED_BY_PERMANENT_PENDING)
+        );
+
+        // 3. No marker and genuinely damaged marks -> keeps "Unreadable edits · original only" and "Action failed".
+        s.folder
+            .delete_path_permanently(&s.folder.permanent_pending_path(key.ticks))
+            .unwrap();
+        std::fs::write(s.folder.marks_path(key), b"corrupt-marks").unwrap();
+        load_editor(&mut s);
+        assert_eq!(
+            s.view.notice.map(|(t, _)| t),
+            Some("Unreadable edits · original only")
+        );
+        assert_eq!(
+            window::action_source_or_notice(&s, key).err(),
+            Some("Action failed")
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1576,7 +2597,7 @@ impl View {
     fn unavailable(&self) -> bool {
         matches!(&self.large,Some((key,None)) if Some(*key)==self.grid.key())
     }
-    fn sync(&mut self, loader: &mut Loader, shared: &Shared) {
+    fn sync(&mut self, loader: &mut Loader, shared: &Arc<Shared>, folder: &Folder) {
         let key = self.grid.key();
         self.bind();
         shared.ocr.set_editor_active(self.canvas.is_some());
@@ -1584,8 +2605,25 @@ impl View {
         if let Some(key) = key
             && self.canvas.is_some()
         {
+            shared.flat.clear_backfill_refusal(key);
             if self.large.as_ref().is_some_and(|(k, _)| *k != key) {
                 self.large = None
+            }
+            if !folder.has_session(key)
+                && !self.saves.pending.contains_key(&key)
+                && self
+                    .docs
+                    .get(&key)
+                    .is_some_and(|d| !d.damaged && !d.doc.0.is_empty())
+                && !folder.flat_path(key).is_file()
+                && !shared.flat.is_busy_for_key(key)
+            {
+                let img = self
+                    .large
+                    .as_ref()
+                    .filter(|(k, _)| *k == key)
+                    .and_then(|(_, i)| i.clone());
+                let _ = shared.flat.enqueue_from_sync(shared, folder, key, img);
             }
             loader.set(vec![(key, false)], |_| self.large.is_none());
         } else {
@@ -1607,7 +2645,15 @@ impl View {
             });
         }
     }
+    #[cfg(test)]
     fn receive(&mut self, loader: &Loader) -> bool {
+        self.receive_with_notice(loader, |_| None)
+    }
+    fn receive_with_notice(
+        &mut self,
+        loader: &Loader,
+        block_notice: impl Fn(Key) -> Option<&'static str>,
+    ) -> bool {
         let mut changed = false;
         while let Ok((generation, (key, thumb), image)) = loader.rx.try_recv() {
             if generation != loader.generation {
@@ -1635,7 +2681,9 @@ impl View {
                     image.map(|(image, doc)| {
                         if !self.saves.pending.contains_key(&key) {
                             if doc.damaged {
-                                self.notify("Unreadable edits · original only");
+                                self.notify(
+                                    block_notice(key).unwrap_or("Unreadable edits · original only"),
+                                );
                             }
                             self.docs.insert(key, doc);
                         }
@@ -1766,12 +2814,19 @@ enum Command {
     CopyPath(Key),
     Share(Key),
     DeleteShare(Key),
+    MakePermanent(Key),
     Pick,
 }
 #[derive(Default)]
 struct Actions {
     command: Option<Command>,
     response: Option<std::sync::mpsc::Receiver<&'static str>>,
+    permanent_rx: Option<
+        std::sync::mpsc::Receiver<
+            std::result::Result<crate::history::permanent::PermanentOutcome, ()>,
+        >,
+    >,
+    permanent_in_flight: Option<Key>,
     pick_rx: Option<std::sync::mpsc::Receiver<picker::PickOutcome>>,
     index_loader: Option<search::IndexLoader>,
 }
@@ -1788,15 +2843,54 @@ struct Session {
 }
 
 impl Session {
-    fn persist(&mut self) -> Result<()> {
-        let v = &mut self.view;
-        if let Some(message) = v.editor.as_mut().and_then(|e| e.warning.take()) {
-            v.notify(message);
+    pub(super) fn receive(&mut self) -> bool {
+        let in_flight = self.actions.permanent_in_flight;
+        let shared = &self.shared;
+        let folder = &self.folder;
+        self.view.receive_with_notice(&self.loader, |key| {
+            if in_flight.is_some_and(|k| k.ticks == key.ticks)
+                || shared.permanent.is_active(key.ticks)
+            {
+                Some("Making edits permanent…")
+            } else if folder.has_permanent_pending(key.ticks) {
+                Some(actions::DELETE_BLOCKED_BY_PERMANENT_PENDING)
+            } else {
+                None
+            }
+        })
+    }
+    pub(super) fn permanent_block_notice(&self, key: Key) -> Option<&'static str> {
+        if self
+            .actions
+            .permanent_in_flight
+            .is_some_and(|k| k.ticks == key.ticks)
+            || self.shared.permanent.is_active(key.ticks)
+        {
+            Some("Making edits permanent…")
+        } else if self.folder.has_permanent_pending(key.ticks) {
+            Some(actions::DELETE_BLOCKED_BY_PERMANENT_PENDING)
+        } else {
+            None
         }
+    }
+    pub(super) fn permanent_blocking_key(&self, key: Key) -> bool {
+        self.permanent_block_notice(key).is_some()
+    }
+    fn persist(&mut self) -> Result<()> {
+        if let Some(message) = self.view.editor.as_mut().and_then(|e| e.warning.take()) {
+            self.view.notify(message);
+        }
+        let Some(key) = self.view.editor.as_ref().map(|e| e.key) else {
+            return Ok(());
+        };
+        if self.permanent_blocking_key(key) {
+            self.view.saves.pending.remove(&key);
+            return Ok(());
+        }
+        let v = &mut self.view;
         let Some(e) = v.editor.as_ref() else {
             return Ok(());
         };
-        let key = e.key;
         let Some(data) = v.docs.get(&key) else {
             return Ok(());
         };
@@ -2032,6 +3126,34 @@ impl Session {
             self.end_scroll_drag(false);
         }
         self.open_pending();
+        let cleared_damaged: Vec<Key> = self
+            .view
+            .docs
+            .iter()
+            .filter(|(k, d)| d.damaged && !self.permanent_blocking_key(**k))
+            .map(|(k, _)| *k)
+            .collect();
+        let mut cleared_any = false;
+        for k in cleared_damaged {
+            if !editor::load(&self.folder, k).damaged {
+                self.clear_key_caches(k);
+                cleared_any = true;
+            }
+        }
+        if cleared_any {
+            self.loader.invalidate();
+            self.actions.index_loader = None;
+            if self.view.search.enabled
+                && let Ok(loader) = search::IndexLoader::spawn(
+                    self.folder.path_root().to_path_buf(),
+                    self.view.search.all_keys.clone(),
+                    self.hwnd,
+                )
+            {
+                self.actions.index_loader = Some(loader);
+            }
+            self.view.sync(&mut self.loader, &self.shared, &self.folder);
+        }
         Ok(())
     }
     fn open_pending(&mut self) {
@@ -2074,6 +3196,165 @@ impl Session {
             self.release_capture_if_idle();
         }
     }
+    pub(super) fn can_make_permanent(&self, key: Key) -> bool {
+        if self.folder.has_session(key)
+            || self.folder.has_permanent_pending(key.ticks)
+            || self.view.saves.pending.contains_key(&key)
+            || self.shared.flat.is_busy_for_key(key)
+            || self.shared.permanent.is_active(key.ticks)
+            || self
+                .view
+                .editor
+                .as_ref()
+                .is_some_and(|e| e.key == key && (e.draft.is_some() || e.dragging()))
+        {
+            return false;
+        }
+        if !self.folder.marks_path(key).is_file() {
+            return false;
+        }
+        if let Some(loaded) = self.view.docs.get(&key) {
+            return !loaded.damaged && !loaded.doc.0.is_empty();
+        }
+        let loaded = editor::load(&self.folder, key);
+        !loaded.damaged && !loaded.doc.0.is_empty()
+    }
+    pub(super) fn apply_permanent_completed(
+        &mut self,
+        outcome: crate::history::permanent::PermanentOutcome,
+    ) {
+        let is_fully_completed = matches!(
+            outcome,
+            crate::history::permanent::PermanentOutcome::Completed { .. }
+        );
+        let (old_key, new_key) = match outcome {
+            crate::history::permanent::PermanentOutcome::Completed {
+                old_key, new_key, ..
+            }
+            | crate::history::permanent::PermanentOutcome::CompletedWithPendingCleanup {
+                old_key,
+                new_key,
+                ..
+            } => (old_key, new_key),
+        };
+        let was_selected = self.view.grid.key() == Some(old_key);
+        let was_in_editor = self.view.canvas.is_some() && was_selected;
+
+        for k in [old_key, new_key] {
+            self.view.thumbs.remove(&k);
+            if self.view.large.as_ref().is_some_and(|(lk, _)| *lk == k) {
+                self.view.large = None;
+            }
+            self.view.docs.remove(&k);
+            self.view.shared_keys.remove(&k);
+            self.view.previous.remove(&k);
+            self.view.saves.pending.remove(&k);
+            self.view.search.texts.remove(&k);
+            self.view.search.statuses.remove(&k);
+            if self
+                .view
+                .search
+                .current_doc
+                .as_ref()
+                .is_some_and(|(ck, _)| *ck == k)
+            {
+                self.view.search.current_doc = None;
+            }
+        }
+        self.view.search.invalidate_rects();
+        if self
+            .view
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.key == old_key || e.key == new_key)
+        {
+            self.view.editor = None;
+        }
+        self.loader.invalidate();
+        // Drop any in-flight search IndexLoader so pre-permanent OCR batches cannot re-insert old text.
+        self.actions.index_loader = None;
+
+        let _ = self.refresh();
+
+        if self.view.search.enabled
+            && let Ok(loader) = search::IndexLoader::spawn(
+                self.folder.path_root().to_path_buf(),
+                self.view.search.all_keys.clone(),
+                self.hwnd,
+            )
+        {
+            self.actions.index_loader = Some(loader);
+        }
+
+        if was_selected {
+            if !self.view.grid.items.iter().any(|item| item.key == new_key)
+                && self.view.search.all_keys.contains(&new_key)
+                && self.view.search.clear()
+            {
+                let all = self.view.search.filtered_keys();
+                self.view.grid.update(all);
+            }
+            if let Some(i) = self
+                .view
+                .grid
+                .items
+                .iter()
+                .position(|item| item.key == new_key)
+            {
+                self.view.grid.select(i);
+                if was_in_editor {
+                    self.view.canvas = Some(Canvas::default());
+                    if is_fully_completed {
+                        self.view.docs.insert(new_key, editor::Loaded::default());
+                        self.view.editor = Some(Editor::new(new_key, editor::Doc::default()));
+                    }
+                }
+            }
+        }
+        self.view.clear_focus();
+        self.view.sync(&mut self.loader, &self.shared, &self.folder);
+    }
+    fn clear_key_caches(&mut self, key: Key) {
+        self.view.thumbs.remove(&key);
+        if self.view.large.as_ref().is_some_and(|(lk, _)| *lk == key) {
+            self.view.large = None;
+        }
+        self.view.docs.remove(&key);
+        self.view.shared_keys.remove(&key);
+        self.view.previous.remove(&key);
+        self.view.saves.pending.remove(&key);
+        self.view.search.texts.remove(&key);
+        self.view.search.statuses.remove(&key);
+        if self
+            .view
+            .search
+            .current_doc
+            .as_ref()
+            .is_some_and(|(ck, _)| *ck == key)
+        {
+            self.view.search.current_doc = None;
+        }
+        self.view.search.invalidate_rects();
+        if self.view.editor.as_ref().is_some_and(|e| e.key == key) {
+            self.view.editor = None;
+        }
+    }
+    pub(super) fn apply_permanent_failed(&mut self, key: Key) {
+        self.clear_key_caches(key);
+        self.loader.invalidate();
+        self.actions.index_loader = None;
+        if self.view.search.enabled
+            && let Ok(loader) = search::IndexLoader::spawn(
+                self.folder.path_root().to_path_buf(),
+                self.view.search.all_keys.clone(),
+                self.hwnd,
+            )
+        {
+            self.actions.index_loader = Some(loader);
+        }
+        self.view.clear_focus();
+        self.view.sync(&mut self.loader, &self.shared, &self.folder);
+    }
     fn menu_action(&mut self, key: Key, action: Action) -> Result<()> {
         if self.view.grid.key() == Some(key) {
             self.action(action)?;
@@ -2096,7 +3377,7 @@ impl Session {
         let Some(key) = v.grid.key() else {
             return Ok(());
         };
-        if matches!(action, Copy | Save)
+        if matches!(action, Copy | CopyPath | Save | MakePermanent)
             && let Some(e) = &v.editor
             && (e.draft.is_some() || e.dragging())
         {
@@ -2106,7 +3387,9 @@ impl Session {
         match action {
             Settings | Install => unreachable!(),
             Reset => {
-                if let Some(e) = &mut v.editor {
+                if !self.permanent_blocking_key(key)
+                    && let Some(e) = &mut self.view.editor
+                {
                     e.remove_all();
                 }
             }
@@ -2127,7 +3410,7 @@ impl Session {
                 });
                 self.end_scroll_drag(true);
             }
-            Copy | CopyPath | Save | Delete | Share | DeleteShare
+            Copy | CopyPath | Save | Delete | Share | DeleteShare | MakePermanent
                 if self.actions.response.is_some() =>
             {
                 v.notify("Action in progress")
@@ -2136,6 +3419,13 @@ impl Session {
             CopyPath => self.actions.command = Some(Command::CopyPath(key)),
             Share => self.actions.command = Some(Command::Share(key)),
             DeleteShare => self.actions.command = Some(Command::DeleteShare(key)),
+            MakePermanent => {
+                if v.saves.pending.contains_key(&key) || self.shared.flat.is_busy_for_key(key) {
+                    v.notify("Edits still saving · try again");
+                } else if self.can_make_permanent(key) {
+                    self.actions.command = Some(Command::MakePermanent(key));
+                }
+            }
             Save => {
                 self.actions.command = Some(Command::Save(
                     key,
@@ -2253,7 +3543,13 @@ impl Session {
             }
         }
         let edit_key = single && self.view.full().is_some() || ctrl && matches!(vk, VK_Z | VK_Y);
+        let editor_blocked = self
+            .view
+            .editor
+            .as_ref()
+            .is_some_and(|e| self.permanent_blocking_key(e.key));
         if edit_key
+            && !editor_blocked
             && let Some(e) = &mut self.view.editor
             && !self.view.docs.get(&e.key).is_some_and(|d| d.damaged)
         {
@@ -2466,6 +3762,12 @@ impl Session {
             e.color_panel = None;
             return Ok(true);
         }
+        let bar_block_notice = self
+            .view
+            .editor
+            .as_ref()
+            .and_then(|e| self.permanent_block_notice(e.key));
+        let v = &mut self.view;
         if v.canvas.is_some()
             && v.full().is_some()
             && msg.message == WM_LBUTTONDOWN
@@ -2476,6 +3778,8 @@ impl Session {
                 if button == editor::bar::Button::Eyedropper {
                     e.pressed = None;
                     e.button(button);
+                } else if let Some(notice) = bar_block_notice {
+                    v.notify(notice);
                 } else {
                     e.pressed = Some(button);
                     if v.docs.get(&e.key).is_some_and(|d| d.damaged) {
@@ -2787,6 +4091,7 @@ impl Session {
                     && let Some(canvas) = &mut v.canvas
                 {
                     if loaded
+                        && bar_block_notice.is_none()
                         && msg.message != WM_RBUTTONUP
                         && let Some(e) = &mut v.editor
                         && !v.docs.get(&e.key).is_some_and(|d| d.damaged)
@@ -2908,7 +4213,16 @@ impl Session {
                 .editor
                 .as_ref()
                 .is_some_and(|e| self.view.docs.get(&e.key).is_some_and(|d| d.damaged));
-            if b != editor::bar::Button::Eyedropper && damaged {
+            let perm_notice = self
+                .view
+                .editor
+                .as_ref()
+                .and_then(|e| self.permanent_block_notice(e.key));
+            if b != editor::bar::Button::Eyedropper
+                && let Some(notice) = perm_notice
+            {
+                self.view.notify(notice);
+            } else if b != editor::bar::Button::Eyedropper && damaged {
                 self.view.notify("Unreadable edits · original only");
             } else if let Some(e) = &mut self.view.editor {
                 e.button(b);

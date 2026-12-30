@@ -176,13 +176,14 @@ impl IFileOperationProgressSink_Impl for Check_Impl {
         Ok(())
     }
 }
-fn recycle_paths(folder: &Folder, key: Key) -> [PathBuf; 5] {
+fn recycle_paths(folder: &Folder, key: Key) -> [PathBuf; 6] {
     [
         folder.path(key, false),
         folder.path(key, true),
         folder.marks_path(key),
         folder.share_path(key),
         folder.ocr_path(key),
+        folder.flat_path(key),
     ]
 }
 
@@ -192,12 +193,14 @@ fn cleanup_after_primary_delete(
     message: &'static str,
 ) -> Result<&'static str> {
     if !folder.path(key, false).try_exists()? {
-        // Clean up any .ocr / .ocr.busy that raced in while the PNG was recycled.
+        // Clean up any .ocr / .ocr.busy / .flat.png that raced in while the PNG was recycled.
         // `.ocr.busy` is an internal marker and is removed directly, never sent to Recycle Bin.
         folder.remove_ocr_if_present(key);
         folder.remove_ocr_busy(key);
+        folder.remove_flat_if_present(key);
         if folder.path(key, true).try_exists()?
             || folder.marks_path(key).try_exists()?
+            || folder.flat_path(key).try_exists()?
             || folder.share_path(key).try_exists()?
             || folder.ocr_path(key).try_exists()?
             || folder.ocr_busy_path(key).try_exists()?
@@ -208,7 +211,47 @@ fn cleanup_after_primary_delete(
     Ok(message)
 }
 
+pub const DELETE_BLOCKED_BY_PERMANENT_PENDING: &str =
+    "Screenz is still removing old files of this capture. Try again later.";
+
+pub fn run_delete_with_cancel<F>(
+    shared: &Arc<crate::history::Shared>,
+    folder: &Folder,
+    key: Key,
+    delete_op: F,
+) -> Result<&'static str>
+where
+    F: FnOnce() -> Result<&'static str>,
+{
+    shared.flat.cancel_live(key);
+    if !shared
+        .permanent
+        .wait_until_idle(key.ticks, std::time::Duration::from_secs(5))
+    {
+        return Ok(DELETE_BLOCKED_BY_PERMANENT_PENDING);
+    }
+    if folder.has_permanent_pending(key.ticks) {
+        let _ = crate::history::permanent::recover_permanent_pending_for_ticks(
+            shared, folder, key.ticks, None,
+        );
+        if folder.has_permanent_pending(key.ticks) {
+            return Ok(DELETE_BLOCKED_BY_PERMANENT_PENDING);
+        }
+    }
+    delete_op()
+}
+
+#[cfg(test)]
+static RECYCLE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub fn recycle_call_count_for_test() -> usize {
+    RECYCLE_CALLS.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub fn recycle(hwnd: HWND, folder: &Folder, key: Key) -> Result<&'static str> {
+    #[cfg(test)]
+    RECYCLE_CALLS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let primary = Arc::new(Mutex::new(None));
     unsafe {
         let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
@@ -231,6 +274,7 @@ pub fn recycle(hwnd: HWND, folder: &Folder, key: Key) -> Result<&'static str> {
                 2 => folder.delete_marks(key)?,
                 3 => folder.delete_share(key)?,
                 4 => folder.delete_ocr(key)?,
+                5 => folder.delete_flat(key)?,
                 _ => folder.deletable(key, part == 1)?,
             };
             let item: IShellItem =
@@ -288,10 +332,12 @@ mod tests {
         fs::write(&png, b"original").unwrap();
         folder.write_edits(key, b"edits", Some(b"preview")).unwrap();
         folder.write_ocr(key, b"SZO\x01ocr-bytes").unwrap();
+        fs::write(folder.flat_path(key), b"flat-png").unwrap();
         let checks = [
             (folder.path(key, true), folder.deletable(key, true).unwrap()),
             (folder.marks_path(key), folder.delete_marks(key).unwrap()),
             (folder.ocr_path(key), folder.delete_ocr(key).unwrap()),
+            (folder.flat_path(key), folder.delete_flat(key).unwrap()),
         ]
         .map(|(path, file)| Check {
             path,
@@ -333,7 +379,9 @@ mod tests {
         assert!(folder.ocr_path(key).is_file());
         assert!(folder.ocr_busy_path(key).is_file());
 
-        // When PNG is gone, raced .ocr and .ocr.busy are removed directly.
+        // When PNG is gone, raced .ocr, .ocr.busy, and .flat.png are removed directly
+        // without causing "Delete incomplete".
+        fs::write(folder.flat_path(key), b"raced-flat").unwrap();
         fs::remove_file(&png).unwrap();
         assert_eq!(
             cleanup_after_primary_delete(&folder, key, "Moved to Recycle Bin").unwrap(),
@@ -341,6 +389,7 @@ mod tests {
         );
         assert!(!folder.ocr_path(key).exists());
         assert!(!folder.ocr_busy_path(key).exists());
+        assert!(!folder.flat_path(key).exists());
 
         // If a raced .ocr is readonly/protected and cannot be removed, report "Delete incomplete".
         let readonly_ocr = folder.ocr_path(key);

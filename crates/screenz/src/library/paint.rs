@@ -1185,7 +1185,7 @@ impl Surface {
                     Copy => Some(Icon::Copy),
                     CopyPath => Some(Icon::CopyPath),
                     Save => Some(Icon::Save),
-                    Settings | Install | Reset => unreachable!(),
+                    Settings | Install | Reset | MakePermanent => unreachable!(),
                     Delete => Some(Icon::Delete),
                     Back => Some(Icon::Back),
                     Prev => Some(Icon::Prev),
@@ -1498,4 +1498,42 @@ fn transparent_window_corners_blend_cleanly_without_black_corners() {
     let scaled = render.scaled(20, 20).unwrap();
     assert_eq!(scaled.row(0)[3], 0);
     assert_eq!(&scaled.row(12)[12 * 4..12 * 4 + 4], &[210, 140, 30, 255]);
+}
+
+#[cfg(test)]
+pub(crate) fn test_paint_history_window_grid_and_editor() -> crate::Result<()> {
+    use super::editor::Editor;
+    use super::{Canvas, View};
+    use crate::history::files::Key;
+    use std::sync::Arc;
+
+    let key = Key {
+        ticks: 134_000_000_000_000_001,
+        width: 320,
+        height: 200,
+    };
+    let mut img = Bgra8Image::new_zeroed(320, 200).unwrap();
+    img.pixels_mut().fill(220);
+    let img = Arc::new(img);
+
+    for dpi in [96u32, 144u32] {
+        let w = crate::geometry::scaled(1040, dpi);
+        let h = crate::geometry::scaled(700, dpi);
+
+        // Grid + preview layout and paint.
+        let mut view = View::default();
+        view.grid.layout(w, h, dpi);
+        view.grid.update(vec![key]);
+        view.large = Some((key, Some(Arc::clone(&img))));
+        let mut surf = Surface::new(w, h)?;
+        surf.draw(&view);
+
+        // Editor layout and paint (with hover over share/copy controls).
+        view.canvas = Some(Canvas::default());
+        view.editor = Some(Editor::new(key, Default::default()));
+        view.button = Some(super::layout::Action::Share);
+        view.grid.layout(w, h, dpi);
+        surf.draw(&view);
+    }
+    Ok(())
 }

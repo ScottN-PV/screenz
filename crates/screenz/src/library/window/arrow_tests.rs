@@ -287,17 +287,31 @@ fn busy_thumbnail_never_exposes_old_preview() {
     assert_eq!(editor::load(&folder, key).doc.0[0].tool, Tool::Blur);
     assert!(w.session.borrow().as_ref().unwrap().view.thumbs[&key].is_some());
 }
+fn lock_marks(folder: &Folder, key: Key) -> fs::File {
+    // Seed a valid empty SZM\x01 sidecar so locking it simulates a busy marks file on disk.
+    let mut bytes = b"SZM\x01".to_vec();
+    bytes.extend(key.ticks.to_le_bytes());
+    bytes.extend(0u64.to_le_bytes());
+    bytes.extend(key.width.to_le_bytes());
+    bytes.extend(key.height.to_le_bytes());
+    bytes.extend(0u32.to_le_bytes());
+    let sum = screenz_core::history_edits::fnv1a_64(&bytes);
+    bytes.extend(sum.to_le_bytes());
+    fs::write(folder.marks_path(key), bytes).unwrap();
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(folder.marks_path(key))
+        .unwrap()
+}
+
 #[test]
 fn busy_marks_keep_latest_revision_and_export() {
     let dir = Temp::new();
     let out = Temp::new();
     let (w, key) = fixture(&dir, 240, 220, false);
     let folder = w.session.borrow().as_ref().unwrap().folder.clone();
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .share_mode(1)
-        .open(folder.marks_path(key))
-        .unwrap();
+    let lock = lock_marks(&folder, key);
     draw(&w, 2, 0);
     draw(&w, 2, 5);
     until(&w, |s| s.view.notice.is_some());
@@ -305,7 +319,7 @@ fn busy_marks_keep_latest_revision_and_export() {
         .with_session(|s| {
             assert_eq!(s.view.editor.as_ref().unwrap().tool, Tool::Arrow);
             assert_eq!(s.view.docs[&key].doc.0.len(), 2);
-            actions::Source::current(&s.view, key)
+            actions::Source::current(&s.view, &s.folder, key)
         })
         .unwrap();
     let path = out.0.join("result.png");
@@ -336,11 +350,7 @@ fn close_retries_failed_save() {
     let dir = Temp::new();
     let (w, key) = fixture(&dir, 240, 220, false);
     let folder = w.session.borrow().as_ref().unwrap().folder.clone();
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .share_mode(1)
-        .open(folder.marks_path(key))
-        .unwrap();
+    let lock = lock_marks(&folder, key);
     draw(&w, 2, 0);
     until(&w, |s| s.view.notice.is_some());
     drop(lock);
@@ -489,11 +499,7 @@ fn close_history(w: &Window) {
 fn locked_blur(dir: &Temp) -> (Box<Window>, Key, fs::File) {
     let (w, key) = fixture(dir, 240, 220, false);
     let folder = w.session.borrow().as_ref().unwrap().folder.clone();
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .share_mode(1)
-        .open(folder.marks_path(key))
-        .unwrap();
+    let lock = lock_marks(&folder, key);
     draw(&w, 5, 0);
     (w, key, lock)
 }
@@ -669,4 +675,131 @@ fn selected_ctrl_delete() {
         Ok(())
     })
     .unwrap()
+}
+
+#[test]
+fn copy_path_refuses_open_text_draft_with_finish_edit_notice() {
+    let dir = Temp::new();
+    let (w, key) = fixture(&dir, 300, 200, true);
+    w.with_session(|s| {
+        let mut ed = Editor::new(key, Doc::default());
+        ed.draft = Some(editor::Mark {
+            tool: Tool::Text,
+            a: (40, 40),
+            b: (120, 64),
+            style: editor::Style::default_for(key),
+            text: "unsaved text".into(),
+        });
+        s.view.editor = Some(ed);
+        s.action(crate::library::Action::CopyPath)?;
+        assert!(
+            s.actions.command.is_none(),
+            "CopyPath must not spawn a command while a text draft is open"
+        );
+        assert_eq!(s.view.notice.map(|n| n.0), Some("Finish the edit first"));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn close_during_copy_path_wait_completes_after_result() {
+    for msg in [
+        "Path copied",
+        "Copy path failed",
+        "History off · no saved file",
+        "File not found",
+        "Edits still saving · try again",
+        "Unreadable edits · path not copied",
+    ] {
+        assert!(
+            completes_stored_close(msg),
+            "copy-path end message must complete stored close: {msg}"
+        );
+    }
+
+    let dir = Temp::new();
+    let (w, _) = fixture(&dir, 240, 220, false);
+    let (tx, rx) = std::sync::mpsc::channel();
+    w.with_session(|s| {
+        s.actions.response = Some(rx);
+        Ok(())
+    })
+    .unwrap();
+    unsafe {
+        SendMessageW(w.hwnd, WM_CLOSE, None, None);
+    }
+    assert!(
+        !w.closing.get(),
+        "close must defer while copy-path action is in flight"
+    );
+    assert!(w.close_after_action.get());
+    tx.send("Path copied").unwrap();
+    w.service(DONE).unwrap();
+    until(&w, |_| w.closing.get());
+}
+
+#[test]
+#[ignore = "real Session::persist UI-thread timing measurement run on demand in release mode"]
+fn measure_session_persist_ui_thread() {
+    use screenz_core::summarize;
+    use std::time::Instant;
+
+    let dir = Temp::new();
+    let (w, key) = fixture(&dir, 1920, 1080, false);
+
+    // Measure 20 real Session::persist() calls on the UI thread:
+    // - baseline ("before"): shared.stopping = true so no background edit/flat workers spawn;
+    // - active ("after"): normal path spawning background save + flat workers off the UI thread.
+    let run_20 = |enable_workers: bool| -> Vec<f64> {
+        let mut samples = Vec::with_capacity(20);
+        for i in 0..23i32 {
+            let elapsed_ms = w
+                .with_session(|s| {
+                    s.shared
+                        .stopping
+                        .store(!enable_workers, std::sync::atomic::Ordering::Release);
+                    let mut ed = Editor::new(key, Doc::default());
+                    ed.changes.doc = Doc(vec![editor::Mark::new(
+                        Tool::Blur,
+                        (20 + i * 4, 20),
+                        (220 + i * 4, 180),
+                        editor::Style::default_for(key),
+                    )]);
+                    s.view.editor = Some(ed);
+                    let t0 = Instant::now();
+                    s.persist()?;
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    Ok(ms)
+                })
+                .unwrap();
+            if enable_workers {
+                until(&w, |s| s.view.saves.pending.is_empty());
+            } else {
+                w.with_session(|s| {
+                    s.view.saves.pending.clear();
+                    Ok(())
+                })
+                .unwrap();
+            }
+            if i >= 3 {
+                samples.push(elapsed_ms);
+            }
+        }
+        w.with_session(|s| {
+            s.shared.flat.wait_for_key(key, Duration::from_secs(5));
+            Ok(())
+        })
+        .unwrap();
+        samples
+    };
+
+    let before = run_20(false);
+    let after = run_20(true);
+    let sb = summarize(&before).unwrap();
+    let sa = summarize(&after).unwrap();
+    println!(
+        "SESSION_PERSIST_MEASURE before_median_ms={:.4} before_p95_ms={:.4} after_median_ms={:.4} after_p95_ms={:.4}",
+        sb.median, sb.p95, sa.median, sa.p95
+    );
 }

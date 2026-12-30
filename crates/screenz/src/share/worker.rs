@@ -247,6 +247,9 @@ fn handle_request_map(
             Err(e) => err_response(e),
         },
         "test_connection" => {
+            if crate::policy::current().disable_sharing {
+                return err_response(crate::policy::SHARING_DISABLED_MESSAGE);
+            }
             let cfg = match config_from_json(map) {
                 Ok(c) => c,
                 Err(e) => return err_response(e),
@@ -268,6 +271,9 @@ fn handle_request_map(
             }
         }
         "upload" => {
+            if crate::policy::current().disable_sharing {
+                return err_response(crate::policy::SHARING_DISABLED_MESSAGE);
+            }
             let cfg = match config_from_json(map) {
                 Ok(c) => c,
                 Err(e) => return err_response(e),
@@ -286,6 +292,10 @@ fn handle_request_map(
                 Ok(b) => b,
                 Err(e) => return err_response(e),
             };
+            // Re-check policy immediately before the first network byte leaves the worker.
+            if crate::policy::current().disable_sharing {
+                return err_response(crate::policy::SHARING_DISABLED_MESSAGE);
+            }
             match upload_capture(&cfg, &creds, &png, width, height) {
                 Ok(res) => {
                     let mut out = json::obj();
@@ -494,6 +504,9 @@ pub fn client_clear_creds() -> Result<()> {
 
 #[cfg(not(test))]
 pub fn client_test_connection(cfg: &ShareConfig) -> Result<super::s3::TestOutcome> {
+    if crate::policy::current().disable_sharing {
+        return Err(crate::policy::SHARING_DISABLED_MESSAGE.into());
+    }
     let mut req = json::obj();
     req.insert("op".into(), Value::Str("test_connection".into()));
     req.insert("config".into(), config_to_json(cfg));
@@ -512,6 +525,9 @@ pub fn client_upload(
     width: u32,
     height: u32,
 ) -> Result<UploadResult> {
+    if crate::policy::current().disable_sharing {
+        return Err(crate::policy::SHARING_DISABLED_MESSAGE.into());
+    }
     let mut req = json::obj();
     req.insert("op".into(), Value::Str("upload".into()));
     req.insert("config".into(), config_to_json(cfg));
@@ -550,4 +566,213 @@ pub fn client_delete(cfg: &ShareConfig, image_key: &str, html_key: Option<&str>)
     }
     let _ = invoke_worker(json::stringify(&Value::Object(req)), NETWORK_TIMEOUT)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use crate::history::files::{Folder, Key, Temp};
+    use crate::policy::{PolicyHive, SHARING_DISABLED_MESSAGE, test_support::TestPolicyGuard};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::thread;
+
+    struct FakeS3Server {
+        port: u16,
+        requests: Arc<AtomicUsize>,
+        bytes_received: Arc<AtomicUsize>,
+        last_method: Arc<std::sync::Mutex<String>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl FakeS3Server {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let requests = Arc::new(AtomicUsize::new(0));
+            let bytes_received = Arc::new(AtomicUsize::new(0));
+            let last_method = Arc::new(std::sync::Mutex::new(String::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let r = Arc::clone(&requests);
+            let b = Arc::clone(&bytes_received);
+            let m = Arc::clone(&last_method);
+            let s = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                while !s.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                            let mut buf = [0u8; 8192];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            r.fetch_add(1, Ordering::AcqRel);
+                            b.fetch_add(n, Ordering::AcqRel);
+                            if n > 0 {
+                                let head = String::from_utf8_lossy(&buf[..n]);
+                                if let Some(first) = head.lines().next()
+                                    && let Some(method) = first.split_whitespace().next()
+                                {
+                                    *m.lock().unwrap() = method.to_owned();
+                                }
+                            }
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                requests,
+                bytes_received,
+                last_method,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn reset_counts(&self) {
+            self.requests.store(0, Ordering::Release);
+            self.bytes_received.store(0, Ordering::Release);
+            self.last_method.lock().unwrap().clear();
+        }
+    }
+
+    impl Drop for FakeS3Server {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    #[test]
+    fn share_policy_blocks_all_upload_entry_points_and_keeps_delete_allowed() {
+        let guard = TestPolicyGuard::new();
+        let server = FakeS3Server::start();
+        let tmp = Temp::new();
+        let creds_file = tmp.0.join("creds.bin");
+        let creds = Credentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: SecretString::new("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into()),
+        };
+        save_creds_at(&creds_file, &creds).expect("save synthetic creds");
+
+        let folder = Folder::open(&tmp.0).expect("open temp folder");
+        let codec = crate::history::codec::Codec::new().expect("codec");
+        let key = Key {
+            ticks: crate::history::files::utc_now(),
+            width: 8,
+            height: 8,
+        };
+        let img = screenz_core::Bgra8Image::new_zeroed(8, 8).unwrap();
+        folder.save(key, &img, &codec, u64::MAX).expect("save png");
+        let png_path = folder.path(key, false);
+        let png_bytes = fs::read(&png_path).expect("read png");
+
+        let cfg = ShareConfig {
+            enabled: true,
+            endpoint: format!("http://127.0.0.1:{}", server.port),
+            region: "auto".into(),
+            bucket: "test-bucket".into(),
+            path_style: true,
+            viewer_html: true,
+            capture_share_key: "Ctrl+Shift+Alt+F12".into(),
+            ..Default::default()
+        };
+
+        // Build a queued upload request BEFORE the policy turns on.
+        let mut upload_req_map = json::obj();
+        upload_req_map.insert("op".into(), Value::Str("upload".into()));
+        upload_req_map.insert("config".into(), config_to_json(&cfg));
+        upload_req_map.insert(
+            "png_path".into(),
+            Value::Str(png_path.to_string_lossy().into_owned()),
+        );
+        upload_req_map.insert("width".into(), Value::Uint(8));
+        upload_req_map.insert("height".into(), Value::Uint(8));
+        let queued_upload_json = json::stringify(&Value::Object(upload_req_map));
+
+        // Phase 1: policy off -> upload (PNG + viewer HTML) reaches fake endpoint (2 PUTs).
+        let uploaded =
+            upload_capture(&cfg, &creds, &png_bytes, 8, 8).expect("upload with policy off");
+        assert!(
+            uploaded.html_key.is_some(),
+            "viewer_html must be uploaded when policy is off"
+        );
+        assert_eq!(server.requests.load(Ordering::Acquire), 2);
+
+        // Phase 2: turn on DisableSharing = 1; reset fake server counters.
+        guard.set_dword(PolicyHive::Hkcu, "DisableSharing", 1);
+        server.reset_counts();
+
+        // Direct S3 upload & test_connection refuse with zero network bytes.
+        let err =
+            upload_capture(&cfg, &creds, &png_bytes, 8, 8).expect_err("upload_capture must refuse");
+        assert!(err.to_string().contains(SHARING_DISABLED_MESSAGE));
+        let err = test_connection(&cfg, &creds).expect_err("test_connection must refuse");
+        assert!(err.to_string().contains(SHARING_DISABLED_MESSAGE));
+
+        // Queued worker upload job built before policy arrived refuses with zero network bytes.
+        let resp_line = handle_request_json(&queued_upload_json, &creds_file);
+        let resp = json::parse_object(&resp_line).expect("json response");
+        assert_eq!(json::get_bool(&resp, "ok"), Some(false));
+        assert_eq!(
+            json::get_str(&resp, "error"),
+            Some(SHARING_DISABLED_MESSAGE)
+        );
+
+        // Worker test_connection refuses with zero network bytes.
+        let mut tc_map = json::obj();
+        tc_map.insert("op".into(), Value::Str("test_connection".into()));
+        tc_map.insert("config".into(), config_to_json(&cfg));
+        let tc_line = handle_request_json(&json::stringify(&Value::Object(tc_map)), &creds_file);
+        let tc_resp = json::parse_object(&tc_line).expect("json response");
+        assert_eq!(json::get_bool(&tc_resp, "ok"), Some(false));
+        assert_eq!(
+            json::get_str(&tc_resp, "error"),
+            Some(SHARING_DISABLED_MESSAGE)
+        );
+
+        // History share action refuses with zero network bytes.
+        let action_err = crate::library::actions::share(
+            windows::Win32::Foundation::HWND::default(),
+            &folder,
+            key,
+            crate::library::actions::Source::default(),
+            &cfg,
+            0,
+        )
+        .expect_err("actions::share must refuse");
+        assert!(action_err.to_string().contains(SHARING_DISABLED_MESSAGE));
+
+        // Zero bytes reached the fake server from all upload / probe entry points (PNG + viewer HTML).
+        assert_eq!(server.requests.load(Ordering::Acquire), 0);
+        assert_eq!(server.bytes_received.load(Ordering::Acquire), 0);
+
+        // Deleting an EXISTING shared link (PNG + viewer HTML) MUST still work under DisableSharing=1.
+        let mut del_map = json::obj();
+        del_map.insert("op".into(), Value::Str("delete".into()));
+        del_map.insert("config".into(), config_to_json(&cfg));
+        del_map.insert("image_key".into(), Value::Str(uploaded.image_key));
+        if let Some(hk) = uploaded.html_key {
+            del_map.insert("html_key".into(), Value::Str(hk));
+        }
+        let del_line = handle_request_json(&json::stringify(&Value::Object(del_map)), &creds_file);
+        let del_resp = json::parse_object(&del_line).expect("delete json response");
+        assert_eq!(json::get_bool(&del_resp, "ok"), Some(true));
+        assert_eq!(server.requests.load(Ordering::Acquire), 2);
+        assert_eq!(*server.last_method.lock().unwrap(), "DELETE");
+    }
 }

@@ -1,16 +1,29 @@
 use super::*;
 
-pub fn draw(p: &mut Page, c: &Config) {
-    p.subtitle = "Optional local MCP server over stdio. Off until you turn it on.";
+pub fn draw(p: &mut Page, c: &Config, policy: &crate::policy::Policy) {
+    let locked = policy.agent_server_disabled();
+    p.subtitle = if locked {
+        crate::policy::AGENT_SERVER_DISABLED_MESSAGE
+    } else {
+        "Optional local MCP server over stdio. Off until you turn it on."
+    };
+    let switch_start = p.items.len();
     p.row(
         "Let AI agents use Screenz (MCP server)",
-        "Off by default. Changes apply on the next agent tool call.",
+        if locked {
+            crate::policy::AGENT_SERVER_DISABLED_MESSAGE
+        } else {
+            "Off by default. Changes apply on the next agent tool call."
+        },
         66,
-        Some((McpEnable, c.mcp_enabled)),
+        Some((McpEnable, !locked && c.mcp_enabled)),
     );
+    if locked {
+        p.lock_from(switch_start);
+    }
     p.row(
         "What this permits",
-        "An AI agent that you connect can take pictures of your screen and windows\nand read your captures in History. The agent sends them to its AI service.\nThe MCP server uploads nothing.",
+        "An AI agent that you connect can take pictures of your screen and windows,\nread window text and control states, and read your captures in History.\nThe agent sends them to its AI service. The MCP server uploads nothing.",
         96,
         None,
     );

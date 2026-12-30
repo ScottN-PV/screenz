@@ -116,6 +116,9 @@ pub fn load_capture_entry(
     key: Key,
     live_edits: Option<&editor::Doc>,
 ) -> Option<IndexEntry> {
+    if folder.has_permanent_pending(key.ticks) {
+        return None;
+    }
     let bytes = folder.read_ocr(key).ok()??;
     let disk_edits;
     let edits: Option<&editor::Doc> = match live_edits {
@@ -510,6 +513,11 @@ impl SearchState {
 
     pub fn ensure_doc_loaded(&mut self, folder: &Folder, key: Key) {
         if !self.enabled {
+            return;
+        }
+        if folder.has_permanent_pending(key.ticks) {
+            self.current_doc = Some((key, None));
+            *self.cached_rects.borrow_mut() = None;
             return;
         }
         if self.current_doc.as_ref().is_some_and(|(k, _)| *k == key) {

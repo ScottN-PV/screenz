@@ -83,6 +83,8 @@ enum Action {
     Logs,
     OpenLicense,
     SourceCode,
+    OpenHelpPage,
+    ReportBug,
     Licenses,
     ShowWelcome,
     AutoCheck,
@@ -118,6 +120,7 @@ struct Snapshot {
     conflicts: [bool; 3],
     repair: bool,
     shared: Arc<crate::history::Shared>,
+    policy: crate::policy::Policy,
 }
 struct Model {
     data: Snapshot,
@@ -147,6 +150,7 @@ impl Model {
                 self.data.repair,
                 self.data.shared.limit_review(),
                 self.data.shared.ocr.availability(),
+                &self.data.policy,
             ),
             PAGE_SHARING => sharing::draw(
                 &mut p,
@@ -154,11 +158,12 @@ impl Model {
                 self.share_cred_hint.as_deref(),
                 &self.share_draft_ak,
                 !self.share_draft_sk.is_empty(),
+                &self.data.policy,
             ),
-            PAGE_AI_AGENTS => ai_agents::draw(&mut p, c),
-            PAGE_UPDATES => updates::draw(&mut p, c),
+            PAGE_AI_AGENTS => ai_agents::draw(&mut p, c, &self.data.policy),
+            PAGE_UPDATES => updates::draw(&mut p, c, &self.data.policy),
             PAGE_HELP => help::draw(&mut p),
-            _ => about::draw(&mut p),
+            _ => about::draw(&mut p, &self.data.policy),
         }
         if self.page == 0
             && let Some(i) = self.data.conflicts.iter().position(|v| *v)
@@ -169,7 +174,7 @@ impl Model {
                 c.keys()[i]
             );
         }
-        if self.page == PAGE_SHARING {
+        if self.page == PAGE_SHARING && !self.data.policy.disable_sharing {
             let note = self
                 .share_test_note
                 .lock()
@@ -183,7 +188,9 @@ impl Model {
             }
         }
         let status = crate::update::status();
-        if let Some(text) = status.button() {
+        if !self.data.policy.disable_update_check
+            && let Some(text) = status.button()
+        {
             p.install(&text);
         }
         if !status.notice.is_empty() && (self.page == PAGE_UPDATES || status.is_global_notice()) {
@@ -233,6 +240,38 @@ pub struct Host {
     rx: Inbox,
     thread: std::thread::JoinHandle<()>,
 }
+impl Host {
+    pub fn hwnd_raw(&self) -> isize {
+        self.hwnd.load(Ordering::Acquire)
+    }
+}
+#[cfg(test)]
+pub(crate) struct TestSettingsModel(Model);
+#[cfg(test)]
+impl TestSettingsModel {
+    pub(crate) fn set_policy(&mut self, policy: crate::policy::Policy) {
+        self.0.data.policy = policy;
+    }
+    pub(crate) fn paint_96(&self) -> Result<()> {
+        let p = self.0.page();
+        let _ = p.paint(&self.0, 96)?;
+        Ok(())
+    }
+}
+#[cfg(test)]
+pub(crate) fn test_model(page: usize, policy: crate::policy::Policy) -> TestSettingsModel {
+    let mut m = samples::model(page);
+    m.data.policy = policy;
+    TestSettingsModel(m)
+}
+#[cfg(test)]
+pub(crate) fn system_info_read_count_for_test() -> usize {
+    window::system_info_read_count_for_test()
+}
+#[cfg(test)]
+pub(crate) fn reset_system_info_read_count_for_test() {
+    window::reset_system_info_read_count_for_test();
+}
 impl Drop for Host {
     fn drop(&mut self) {
         let h = self.hwnd.load(Ordering::Acquire);
@@ -251,6 +290,7 @@ impl App {
             conflicts: self.tab.conflicts(),
             repair: false,
             shared: self.history.shared.clone(),
+            policy: crate::policy::current(),
         }
     }
     pub(super) fn open_settings(&mut self) -> Result<()> {

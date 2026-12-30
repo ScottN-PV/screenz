@@ -18,8 +18,8 @@ use windows::Win32::{
     UI::{
         HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
         WindowsAndMessaging::{
-            EnumWindows, GetForegroundWindow, GetWindowDisplayAffinity, GetWindowRect,
-            GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindow, IsWindowVisible,
+            EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+            IsIconic, IsWindow, IsWindowVisible,
         },
     },
 };
@@ -37,6 +37,75 @@ pub struct WindowMatch {
     pub hwnd: HWND,
     pub title: String,
     pub match_count: usize,
+}
+
+pub struct WindowMeta {
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+    pub origin: [i32; 2],
+    pub source: String,
+}
+
+/// Reads window geometry, DPI scale, and title without starting a WGC capture session.
+/// Enforces existence, non-minimized state, and zero display affinity.
+pub fn window_metadata(hwnd: HWND) -> Result<WindowMeta, String> {
+    if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return Err("Target window does not exist.".into());
+    }
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        return Err(
+            "Target window is minimized and cannot be captured without restoring it.".into(),
+        );
+    }
+    if screenz_win::uia::is_window_protected(hwnd) {
+        return Err(
+            "Target window is protected against screen capture (display affinity is set).".into(),
+        );
+    }
+    let mut rect = RECT::default();
+    let got_ext = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut rect).cast(),
+            size_of::<RECT>() as u32,
+        )
+    }
+    .is_ok();
+    if !got_ext {
+        unsafe { GetWindowRect(hwnd, &mut rect) }
+            .map_err(|e| format!("Cannot read target window rectangle: {e}"))?;
+    }
+    let width = u32::try_from(rect.right - rect.left)
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| "Target window has an empty width.".to_string())?;
+    let height = u32::try_from(rect.bottom - rect.top)
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| "Target window has an empty height.".to_string())?;
+
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let scale = if dpi >= 96 {
+        round_scale(dpi)
+    } else {
+        monitor_scale(hmon)
+    };
+    let title = window_title(hwnd);
+    let source = if title.is_empty() {
+        format!("hwnd 0x{:x}", hwnd.0 as usize)
+    } else {
+        title
+    };
+    Ok(WindowMeta {
+        width,
+        height,
+        scale,
+        origin: [rect.left, rect.top],
+        source,
+    })
 }
 
 fn round_scale(dpi: u32) -> f64 {
@@ -89,6 +158,54 @@ struct WindowSearch {
     minimized_match: Option<String>,
 }
 
+impl WindowSearch {
+    fn new(title_part: &str, own_console: HWND) -> Self {
+        Self {
+            needle: title_part.to_lowercase(),
+            own_console,
+            first: None,
+            match_count: 0,
+            minimized_match: None,
+        }
+    }
+
+    fn consider(&mut self, hwnd: HWND, title: String, minimized: bool) {
+        if title.is_empty() {
+            return;
+        }
+        if title.to_lowercase().contains(&self.needle) {
+            if minimized {
+                if self.minimized_match.is_none() {
+                    self.minimized_match = Some(title);
+                }
+                return;
+            }
+            self.match_count += 1;
+            if self.first.is_none() {
+                self.first = Some((hwnd, title));
+            }
+        }
+    }
+
+    fn finish(self, title_part: &str) -> Result<WindowMatch, String> {
+        if let Some((hwnd, title)) = self.first {
+            return Ok(WindowMatch {
+                hwnd,
+                title,
+                match_count: self.match_count,
+            });
+        }
+        if let Some(title) = self.minimized_match {
+            let masked_title = crate::mask_secret_text(&title);
+            return Err(format!(
+                "Matching window '{masked_title}' is minimized and cannot be captured without restoring it."
+            ));
+        }
+        let masked_part = crate::mask_secret_text(title_part);
+        Err(format!("No visible window matched title '{masked_part}'."))
+    }
+}
+
 unsafe extern "system" fn enum_window_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let search = unsafe { &mut *(lparam.0 as *mut WindowSearch) };
     if !search.own_console.0.is_null() && hwnd == search.own_console {
@@ -101,21 +218,8 @@ unsafe extern "system" fn enum_window_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
     let title = window_title(hwnd);
-    if title.is_empty() {
-        return BOOL(1);
-    }
-    if title.to_lowercase().contains(&search.needle) {
-        if unsafe { IsIconic(hwnd) }.as_bool() {
-            if search.minimized_match.is_none() {
-                search.minimized_match = Some(title);
-            }
-            return BOOL(1);
-        }
-        search.match_count += 1;
-        if search.first.is_none() {
-            search.first = Some((hwnd, title));
-        }
-    }
+    let minimized = unsafe { IsIconic(hwnd) }.as_bool();
+    search.consider(hwnd, title, minimized);
     BOOL(1)
 }
 
@@ -124,27 +228,9 @@ pub fn find_window_by_title(title_part: &str) -> Result<WindowMatch, String> {
         return Err("Window title filter cannot be empty.".into());
     }
     let own_console = unsafe { GetConsoleWindow() };
-    let mut search = WindowSearch {
-        needle: title_part.to_lowercase(),
-        own_console,
-        first: None,
-        match_count: 0,
-        minimized_match: None,
-    };
+    let mut search = WindowSearch::new(title_part, own_console);
     let _ = unsafe { EnumWindows(Some(enum_window_cb), LPARAM((&raw mut search) as isize)) };
-    if let Some((hwnd, title)) = search.first {
-        return Ok(WindowMatch {
-            hwnd,
-            title,
-            match_count: search.match_count,
-        });
-    }
-    if let Some(title) = search.minimized_match {
-        return Err(format!(
-            "Matching window '{title}' is minimized and cannot be captured without restoring it."
-        ));
-    }
-    Err(format!("No visible window matched title '{title_part}'."))
+    search.finish(title_part)
 }
 
 pub fn active_window() -> Result<HWND, String> {
@@ -256,8 +342,7 @@ pub fn capture_window(hwnd: HWND) -> Result<Captured, String> {
             "Target window is minimized and cannot be captured without restoring it.".into(),
         );
     }
-    let mut affinity = 0u32;
-    if unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }.is_ok() && affinity != 0 {
+    if screenz_win::uia::is_window_protected(hwnd) {
         return Err(
             "Target window is protected against screen capture (display affinity is set).".into(),
         );
@@ -827,5 +912,87 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn window_title_search_matches_raw_secret_part_and_masks_error_messages() {
+        let tok_body = format!(
+            "{}{}{}{}",
+            "Hv4jK8lM2n", "P6qR9sT1vW", "3xY5zA7bC0", "dE2fG4hJ6k"
+        );
+        let tok = format!("{}{}_{}", "g", "hp", &tok_body[..36]);
+        let tok_title = format!("Terminal - {tok} - Session");
+        let pass = format!("{}{}{}", "Wx3eR7tY", "2uI6oP1a", "S5dF9gH4");
+        let cmd_title = format!(
+            "Shell - curl --{} {pass} https://api.example.test",
+            "password"
+        );
+        let fake_hwnd = HWND(0x1234usize as *mut std::ffi::c_void);
+
+        // 1. Matching uses RAW titles so `--window <raw part>` still finds the window.
+        let raw_part = &tok[4..16];
+        let mut search = WindowSearch::new(raw_part, HWND::default());
+        search.consider(fake_hwnd, tok_title.clone(), false);
+        let matched = search
+            .finish(raw_part)
+            .expect("raw secret substring must still match window");
+        assert_eq!(matched.hwnd, fake_hwnd);
+        assert_eq!(matched.title, tok_title);
+        assert_eq!(matched.match_count, 1);
+
+        // 2. Minimized-window error masks BOTH token and command-line password titles.
+        for (title, secret) in [(&tok_title, &tok), (&cmd_title, &pass)] {
+            let mut min_search = WindowSearch::new("curl", HWND::default());
+            if title == &tok_title {
+                min_search = WindowSearch::new("terminal", HWND::default());
+            }
+            min_search.consider(fake_hwnd, title.clone(), true);
+            let err = min_search.finish("terminal").err().unwrap();
+            assert!(
+                !err.contains(secret),
+                "secret leaked in minimized error: {err}"
+            );
+            assert!(err.contains("[secret:"));
+            assert!(
+                err.starts_with("Matching window '")
+                    && err.ends_with("' is minimized and cannot be captured without restoring it."),
+                "fixed template altered in minimized error: {err}"
+            );
+            assert_eq!(crate::format_cli_error_line(&err), format!("error: {err}"));
+            assert_eq!(crate::mcp::sanitize_mcp_text(&err), err);
+        }
+
+        // 3. No-match error masks a secret in the requested filter string and keeps template exact.
+        let no_match_err = WindowSearch::new(&tok_title, HWND::default())
+            .finish(&tok_title)
+            .err()
+            .unwrap();
+        assert!(!no_match_err.contains(&tok));
+        assert!(no_match_err.contains("[secret:"));
+        assert!(
+            no_match_err.starts_with("No visible window matched title '")
+                && no_match_err.ends_with("'."),
+            "fixed template altered in no-match error: {no_match_err}"
+        );
+        assert_eq!(
+            crate::format_cli_error_line(&no_match_err),
+            format!("error: {no_match_err}")
+        );
+        assert_eq!(crate::mcp::sanitize_mcp_text(&no_match_err), no_match_err);
+
+        // 4. Normal titles stay byte-identical in both minimized and no-match errors.
+        let mut normal_min = WindowSearch::new("notes", HWND::default());
+        normal_min.consider(fake_hwnd, "Notes - Draft".into(), true);
+        assert_eq!(
+            normal_min.finish("notes").err().unwrap(),
+            "Matching window 'Notes - Draft' is minimized and cannot be captured without restoring it."
+        );
+        assert_eq!(
+            WindowSearch::new("Notes", HWND::default())
+                .finish("Notes")
+                .err()
+                .unwrap(),
+            "No visible window matched title 'Notes'."
+        );
     }
 }

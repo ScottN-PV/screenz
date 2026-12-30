@@ -56,7 +56,26 @@ function Test-AllowedDrivePath([string]$m, [bool]$setupMode) {
     return $false
 }
 
-function Test-Text([string]$text, [string]$source, [bool]$setupMode, [Collections.Generic.List[string]]$hits) {
+# The setup file of Inno Setup holds LZMA-compressed parts (the setup header and the inner setup
+# program), also in a build with -DNoCompress, because Screenz.iss does not set
+# InternalCompressLevel. Compressed bytes look random, and a short run such as "t:\$Kd" can match
+# the generic drive pattern by chance. A chance match is short, has one segment after the drive
+# and is in the ASCII scan. Only a match of that shape is a note and not a finding.
+# These stay findings: a match of more than 12 characters, a match with a second segment, a match
+# that a space follows (the start of a path with a space in a folder name), and each match in the
+# UTF-16 scan.
+# The literal checks (user name, computer name, profile, cargo, rustup and workspace paths) do
+# not use this pattern. They find readable text only, not text inside the compressed parts.
+$noiseMaxLength = 12
+function Test-DrivePatternNoise([string]$text, [Text.RegularExpressions.Match]$m) {
+    if ($m.Length -gt $noiseMaxLength) { return $false }
+    if ($m.Value.IndexOfAny([char[]]@('\', '/'), 3) -ge 0) { return $false }
+    $next = $m.Index + $m.Length
+    if ($next -lt $text.Length -and $text[$next] -eq [char]32) { return $false }
+    return $true
+}
+
+function Test-Text([string]$text, [string]$source, [bool]$setupMode, [bool]$noiseRule, [Collections.Generic.List[string]]$hits) {
     foreach ($lit in $literals) {
         if ($text.IndexOf($lit.Value, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
             $hits.Add("$source contains $($lit.Label)")
@@ -66,9 +85,12 @@ function Test-Text([string]$text, [string]$source, [bool]$setupMode, [Collection
         $hits.Add("$source contains email: $(Redact $m.Value)")
     }
     foreach ($m in $driveRx.Matches($text)) {
-        if (!(Test-AllowedDrivePath $m.Value $setupMode)) {
-            $hits.Add("$source contains local path: $(Redact $m.Value)")
+        if (Test-AllowedDrivePath $m.Value $setupMode) { continue }
+        if ($noiseRule -and (Test-DrivePatternNoise $text $m)) {
+            Write-Host "Privacy check note: $source has a short one-segment drive pattern, not counted: $(Redact $m.Value)"
+            continue
         }
+        $hits.Add("$source contains local path: $(Redact $m.Value)")
     }
     foreach ($m in $posixDriveRx.Matches($text)) {
         $hits.Add("$source contains local path: $(Redact $m.Value)")
@@ -86,6 +108,8 @@ foreach ($item in $Path) {
     $bytes = [IO.File]::ReadAllBytes($full)
     $raw = $latin1.GetString($bytes)
     $name = Split-Path -Leaf $full
+    # The setup rules apply to the setup program only, not to a text file such as latest.json.
+    $setupFile = $IsSetup.IsPresent -and $name.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)
 
     # Direct case-insensitive substring check for dynamic literals in ASCII and UTF-16LE.
     foreach ($lit in $literals) {
@@ -105,7 +129,7 @@ foreach ($item in $Path) {
             [void]$asciiSb.Append($m.Value)
             [void]$asciiSb.Append("`n")
         }
-        Test-Text ($asciiSb.ToString()) "$name (ASCII)" $IsSetup.IsPresent $hits
+        Test-Text ($asciiSb.ToString()) "$name (ASCII)" $setupFile $setupFile $hits
 
         # Scan printable UTF-16LE runs (both alignments are matched naturally by regex).
         $u16Sb = [Text.StringBuilder]::new()
@@ -114,7 +138,8 @@ foreach ($item in $Path) {
             [void]$u16Sb.Append($slice)
             [void]$u16Sb.Append("`n")
         }
-        Test-Text ($u16Sb.ToString()) "$name (UTF-16)" $IsSetup.IsPresent $hits
+        # No noise rule here: a chance match in UTF-16 needs five zero bytes at fixed places.
+        Test-Text ($u16Sb.ToString()) "$name (UTF-16)" $setupFile $false $hits
     }
 
     # Verify CodeView RSDS PDB entry has no directory path.
@@ -141,7 +166,7 @@ foreach ($item in $Path) {
             $vi.InternalName, $vi.LegalCopyright, $vi.LegalTrademarks, $vi.OriginalFilename,
             $vi.PrivateBuild, $vi.ProductName, $vi.ProductVersion, $vi.SpecialBuild
         ) -join "`n"
-        Test-Text $fields "$name (VersionInfo)" $false $hits
+        Test-Text $fields "$name (VersionInfo)" $false $false $hits
     }
 }
 

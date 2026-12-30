@@ -286,6 +286,7 @@ impl Host {
                     self.needs_redraw.set(true);
                     return;
                 };
+                win.model.data.policy = crate::policy::cached();
                 let focus = self.current_focus(&win);
                 win.draw(focus, &self.frame).ok().flatten()
             };
@@ -346,7 +347,12 @@ impl Host {
         while let Some(i) = self.pop_press() {
             let item_action = {
                 let win = self.state.borrow();
-                win.model.page().items.get(i).map(|item| item.action)
+                win.model
+                    .page()
+                    .items
+                    .get(i)
+                    .filter(|item| !item.disabled)
+                    .map(|item| item.action)
             };
             if let Some(act) = item_action {
                 let res = self.run_action(act);
@@ -503,6 +509,38 @@ impl Host {
     }
 
     fn run_action(&self, id: Action) -> Result<()> {
+        let policy = crate::policy::current();
+        if let Ok(mut win) = self.state.try_borrow_mut() {
+            win.model.data.policy = policy.clone();
+        }
+        if policy.disable_sharing
+            && matches!(
+                id,
+                ShareEnable
+                    | ShareTest
+                    | ShareEndpoint
+                    | ShareRegion
+                    | ShareBucket
+                    | SharePrefix
+                    | SharePublicUrl
+                    | SharePathStyle
+                    | ShareAccessKey
+                    | ShareSecretKey
+                    | ShareSaveKeys
+                    | ShareViewerHtml
+                    | ShareFooter
+                    | ShareCaptureAuto
+                    | ShareRecordKey
+            )
+        {
+            return Err(crate::policy::SHARING_DISABLED_MESSAGE.into());
+        }
+        if policy.agent_server_disabled() && id == McpEnable {
+            return Err(crate::policy::AGENT_SERVER_DISABLED_MESSAGE.into());
+        }
+        if policy.disable_update_check && matches!(id, AutoCheck | Check | Install) {
+            return Err(crate::policy::UPDATES_MANAGED_MESSAGE.into());
+        }
         // Run modal dialogs and shell launches outside any held RefCell borrow on `self.state`.
         match id {
             Folder => {
@@ -580,6 +618,14 @@ impl Host {
             SourceCode => {
                 self.state.borrow_mut().cancel();
                 open_source_code(self.h)
+            }
+            OpenHelpPage => {
+                self.state.borrow_mut().cancel();
+                open_help_page(self.h)
+            }
+            ReportBug => {
+                self.state.borrow_mut().cancel();
+                open_bug_report(self.h)
             }
             Licenses => {
                 self.state.borrow_mut().cancel();
@@ -954,6 +1000,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 }
             }
             FRONT => {
+                if let Some(host) = host
+                    && let Ok(mut win) = host.state.try_borrow_mut()
+                {
+                    win.model.data.policy = crate::policy::current();
+                    host.needs_redraw.set(true);
+                }
                 let popup = GetLastActivePopup(h);
                 if IsIconic(h).as_bool() {
                     let _ = ShowWindow(h, SW_RESTORE);
@@ -1157,38 +1209,226 @@ fn open_gpl_license(h: HWND) -> Result<()> {
         Ok(())
     }
 }
-#[cfg(not(test))]
 const SOURCE_REPO_URL: &str = "https://github.com/ScottN-PV/screenz";
-fn open_source_code(h: HWND) -> Result<()> {
+
+#[cfg(test)]
+thread_local! {
+    static SYSTEM_INFO_READS: Cell<usize> = const { Cell::new(0) };
+    static LAST_OPENED_URL: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn system_info_read_count_for_test() -> usize {
+    SYSTEM_INFO_READS.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(super) fn reset_system_info_read_count_for_test() {
+    SYSTEM_INFO_READS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn last_opened_url_for_test() -> Option<String> {
+    LAST_OPENED_URL.with(|u| u.borrow().clone())
+}
+
+#[cfg(test)]
+fn clear_last_opened_url_for_test() {
+    LAST_OPENED_URL.with(|u| *u.borrow_mut() = None);
+}
+
+fn open_https_url(h: HWND, url: &str, err_msg: &'static str) -> Result<()> {
+    if !url.starts_with("https://") {
+        return Err(err_msg.into());
+    }
     #[cfg(test)]
     {
         let _ = h;
+        LAST_OPENED_URL.with(|u| *u.borrow_mut() = Some(url.to_owned()));
         Ok(())
     }
     #[cfg(not(test))]
     {
-        #[cfg(feature = "setup-test")]
-        if let Ok(marker) = crate::config::path("LOCALAPPDATA", "test-source-no-shell")
-            && std::fs::remove_file(marker).is_ok()
-        {
-            crate::log::record(format!("source open verified: {SOURCE_REPO_URL}"));
-            return Ok(());
-        }
         let res = unsafe {
             ShellExecuteW(
                 Some(h),
                 w!("open"),
-                &HSTRING::from(SOURCE_REPO_URL),
+                &HSTRING::from(url),
                 None,
                 None,
                 SW_SHOWNORMAL,
             )
         };
         if (res.0 as isize) <= 32 {
-            return Err("Could not open source repository.".into());
+            return Err(err_msg.into());
         }
         Ok(())
     }
+}
+
+fn help_page_url() -> &'static str {
+    screenz_core::report_url::HELP_PAGE_URL
+}
+
+fn read_reg_sz(hkey: windows::Win32::System::Registry::HKEY, name: &str) -> Option<String> {
+    use windows::Win32::System::Registry::{REG_SZ, REG_VALUE_TYPE, RegQueryValueExW};
+    let wname = HSTRING::from(name);
+    let mut ty = REG_VALUE_TYPE::default();
+    let mut len = 0u32;
+    let status =
+        unsafe { RegQueryValueExW(hkey, &wname, None, Some(&mut ty), None, Some(&mut len)) };
+    if status != ERROR_SUCCESS || ty != REG_SZ || !(2..=512).contains(&len) {
+        return None;
+    }
+    let mut buf = vec![0u16; (len as usize).div_ceil(2)];
+    let mut bytes = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            &wname,
+            None,
+            Some(&mut ty),
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    if status != ERROR_SUCCESS || ty != REG_SZ {
+        return None;
+    }
+    let units = (bytes as usize / 2).min(buf.len());
+    let end = buf[..units].iter().position(|&c| c == 0).unwrap_or(units);
+    let s = String::from_utf16_lossy(&buf[..end]).trim().to_owned();
+    (!s.is_empty()).then_some(s)
+}
+
+fn read_reg_dword(hkey: windows::Win32::System::Registry::HKEY, name: &str) -> Option<u32> {
+    use windows::Win32::System::Registry::{REG_DWORD, REG_VALUE_TYPE, RegQueryValueExW};
+    let wname = HSTRING::from(name);
+    let mut ty = REG_VALUE_TYPE::default();
+    let mut buf = [0u8; 4];
+    let mut len = buf.len() as u32;
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            &wname,
+            None,
+            Some(&mut ty),
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        )
+    };
+    if status == ERROR_SUCCESS && ty == REG_DWORD && len == 4 {
+        Some(u32::from_le_bytes(buf))
+    } else {
+        None
+    }
+}
+
+fn read_windows_version() -> (Option<String>, Option<String>, Option<u32>) {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, RegCloseKey, RegOpenKeyExW,
+    };
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"),
+            Some(0),
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut hkey,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return (None, None, None);
+    }
+    let display_ver =
+        read_reg_sz(hkey, "DisplayVersion").or_else(|| read_reg_sz(hkey, "ReleaseId"));
+    let build =
+        read_reg_sz(hkey, "CurrentBuildNumber").or_else(|| read_reg_sz(hkey, "CurrentBuild"));
+    let ubr = read_reg_dword(hkey, "UBR");
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    (display_ver, build, ubr)
+}
+
+fn collect_display_specs() -> Vec<screenz_core::report_url::DisplaySpec> {
+    let Ok(mut monitors) = screenz_win::enumerate_monitors() else {
+        return Vec::new();
+    };
+    monitors.sort_by_key(|m| !m.is_primary);
+    monitors
+        .into_iter()
+        .filter_map(|m| {
+            let b = m.bounds;
+            if b.width == 0 || b.height == 0 {
+                return None;
+            }
+            let mut dpi_x = 0u32;
+            let mut dpi_y = 0u32;
+            let dpi = unsafe {
+                let hmon = MonitorFromPoint(POINT { x: b.x, y: b.y }, MONITOR_DEFAULTTONEAREST);
+                if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+                    && dpi_x > 0
+                {
+                    dpi_x
+                } else {
+                    GetDpiForSystem().max(96)
+                }
+            };
+            let scale_percent = ((dpi * 100) + 48) / 96;
+            Some(screenz_core::report_url::DisplaySpec {
+                width: b.width,
+                height: b.height,
+                scale_percent: scale_percent.max(100),
+            })
+        })
+        .collect()
+}
+
+/// Reads Windows version and display resolutions/scales on demand (only when "Report a bug" is clicked).
+fn collect_os_summary() -> Option<String> {
+    #[cfg(test)]
+    SYSTEM_INFO_READS.with(|c| c.set(c.get() + 1));
+    let (display_ver, build, ubr) = read_windows_version();
+    let displays = collect_display_specs();
+    screenz_core::report_url::format_os_summary(
+        None,
+        display_ver.as_deref(),
+        build.as_deref(),
+        ubr,
+        &displays,
+    )
+}
+
+#[cfg(test)]
+fn bug_report_url_from_os(os: Option<&str>) -> String {
+    screenz_core::report_url::build_bug_report_url(env!("CARGO_PKG_VERSION"), os)
+}
+
+fn bug_report_url() -> String {
+    let os = collect_os_summary();
+    screenz_core::report_url::build_bug_report_url(env!("CARGO_PKG_VERSION"), os.as_deref())
+}
+
+fn open_help_page(h: HWND) -> Result<()> {
+    open_https_url(h, help_page_url(), "Could not open help page.")
+}
+
+fn open_bug_report(h: HWND) -> Result<()> {
+    let url = bug_report_url();
+    open_https_url(h, &url, "Could not open bug report form.")
+}
+
+fn open_source_code(h: HWND) -> Result<()> {
+    #[cfg(all(not(test), feature = "setup-test"))]
+    if let Ok(marker) = crate::config::path("LOCALAPPDATA", "test-source-no-shell")
+        && std::fs::remove_file(marker).is_ok()
+    {
+        crate::log::record(format!("source open verified: {SOURCE_REPO_URL}"));
+        return Ok(());
+    }
+    open_https_url(h, SOURCE_REPO_URL, "Could not open source repository.")
 }
 fn open_licenses(h: HWND) -> Result<()> {
     #[cfg(test)]
@@ -1325,6 +1565,7 @@ impl Window {
                 let name = HSTRING::from(item.name.as_str());
                 if let Some(&h) = self.controls.get(i) {
                     SetWindowTextW(h, &name)?;
+                    let _ = EnableWindow(h, !item.disabled);
                     SetWindowPos(
                         h,
                         None,
@@ -1335,11 +1576,16 @@ impl Window {
                         SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW,
                     )?;
                 } else {
+                    let style = if item.disabled {
+                        WS_VISIBLE | WS_CHILD | WS_DISABLED | WINDOW_STYLE(BS_OWNERDRAW as u32)
+                    } else {
+                        WS_VISIBLE | WS_CHILD | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32)
+                    };
                     let h = CreateWindowExW(
                         WINDOW_EX_STYLE(0),
                         w!("BUTTON"),
                         &name,
-                        WS_VISIBLE | WS_CHILD | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                        style,
                         r.x,
                         r.y,
                         r.w,
@@ -1389,6 +1635,7 @@ impl Window {
             Nav(i) => {
                 self.model.page = i;
                 self.model.status = startup::current();
+                self.model.data.policy = crate::policy::current();
                 if i == PAGE_SHARING && !self.model.share_cred_loaded {
                     self.model.share_cred_loaded = true;
                     #[cfg(not(test))]
@@ -1499,8 +1746,8 @@ impl Window {
                 return sub(c, true, false, None);
             }
             Folder | Color(_) | Check | Install | OpenFolder | Logs | OpenLicense | SourceCode
-            | Licenses | CopyCliPath | CopyMcpCommand | ShowWelcome | Record(_) | ShareTest
-            | ShareSaveKeys | ShareCaptureAuto | ShareRecordKey => {
+            | OpenHelpPage | ReportBug | Licenses | CopyCliPath | CopyMcpCommand | ShowWelcome
+            | Record(_) | ShareTest | ShareSaveKeys | ShareCaptureAuto | ShareRecordKey => {
                 return Ok(None);
             }
         }
@@ -1603,13 +1850,36 @@ impl Window {
                 c.limits = history::current(&c, self.model.data.shared.limit_review());
             }
             let n = text.parse::<u64>().map_err(|_| "Enter a number.")?;
+            let policy = crate::policy::current();
             match a {
                 Volume(_) if n <= 100 => {
                     c.sound_volume = n as u8;
                     preview = true
                 }
-                Limit(true) if n > 0 => c.limits.items = n,
-                Limit(false) if n > 0 => c.limits.bytes = n.saturating_mul(1 << 20),
+                Limit(true) if n > 0 => {
+                    if let Some(max_items) = policy.history_max_items
+                        && n > max_items
+                    {
+                        return Err(format!(
+                            "Maximum allowed by your organization is {max_items} captures."
+                        )
+                        .into());
+                    }
+                    c.limits.items = n
+                }
+                Limit(false) if n > 0 => {
+                    let bytes = n.saturating_mul(1 << 20);
+                    if let Some(max_bytes) = policy.history_max_bytes
+                        && bytes > max_bytes
+                    {
+                        let max_mb = max_bytes / (1 << 20);
+                        return Err(format!(
+                            "Maximum allowed by your organization is {max_mb} MB."
+                        )
+                        .into());
+                    }
+                    c.limits.bytes = bytes
+                }
                 _ => return Err("Value outside the allowed range.".into()),
             }
         } else {
@@ -2354,6 +2624,20 @@ fn about_licenses_control_and_file_check() -> Result<()> {
         .expect("About page must show Source code button");
     assert!(src.name.contains("Source code"));
 
+    let help = super::samples::model(PAGE_HELP).page();
+    let help_btn = help
+        .items
+        .iter()
+        .find(|i| i.action == OpenHelpPage)
+        .expect("Help page must show Open help page button");
+    assert!(help_btn.name.contains("Open help page"));
+    let bug_btn = help
+        .items
+        .iter()
+        .find(|i| i.action == ReportBug)
+        .expect("Help page must show Report a bug button");
+    assert!(bug_btn.name.contains("Report a bug"));
+
     let capture = super::samples::model(1).page();
     assert!(capture.items.iter().any(|i| i.action == CopyPath));
     assert!(capture.items.iter().any(|i| i.action == CopyCliPath));
@@ -2612,6 +2896,8 @@ fn settings_500_random_nested_messages_and_fake_dialog_stress() -> Result<()> {
                         | Licenses
                         | OpenLicense
                         | SourceCode
+                        | OpenHelpPage
+                        | ReportBug
                         | CopyCliPath
                         | CopyMcpCommand
                         | Desktop(_)
@@ -2961,6 +3247,103 @@ fn settings_many_display_changes_while_minimized_restores_once_fast() -> Result<
     assert!(
         elapsed < std::time::Duration::from_millis(500),
         "restore after 500 minimized display changes took {elapsed:?} (expected < 500 ms)"
+    );
+    Ok(())
+}
+
+#[test]
+fn help_and_bug_report_click_handlers_build_exact_urls_without_opening_browser() -> Result<()> {
+    use screenz_core::report_url::{
+        BUG_REPORT_BASE_URL, DisplaySpec, HELP_PAGE_URL, format_os_summary,
+    };
+
+    reset_system_info_read_count_for_test();
+    clear_last_opened_url_for_test();
+
+    // 1. OpenHelpPage click handler records exact SUPPORT.md URL and reads no system info.
+    open_help_page(HWND::default())?;
+    assert_eq!(
+        last_opened_url_for_test().as_deref(),
+        Some("https://github.com/ScottN-PV/screenz/blob/main/SUPPORT.md")
+    );
+    assert_eq!(help_page_url(), HELP_PAGE_URL);
+    assert_eq!(
+        system_info_read_count_for_test(),
+        0,
+        "help page click handler must not read system info"
+    );
+
+    // 2. Pure bug report URL construction with injected values (independent of host hardware).
+    let injected_os = format_os_summary(
+        None,
+        Some("24H2"),
+        Some("26100"),
+        Some(2605),
+        &[
+            DisplaySpec {
+                width: 2560,
+                height: 1440,
+                scale_percent: 125,
+            },
+            DisplaySpec {
+                width: 1920,
+                height: 1080,
+                scale_percent: 100,
+            },
+        ],
+    );
+    let injected_url = bug_report_url_from_os(injected_os.as_deref());
+    assert_eq!(
+        injected_url,
+        format!(
+            "{BUG_REPORT_BASE_URL}&version={}&os=Windows%2011%2024H2%20%28build%2026100.2605%29%2C%202%20displays%3A%202560x1440%20at%20125%25%2C%201920x1080%20at%20100%25",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    let version_only = bug_report_url_from_os(None);
+    assert_eq!(
+        version_only,
+        format!(
+            "{BUG_REPORT_BASE_URL}&version={}",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+
+    // 3. ReportBug click handler records a valid bug-report URL starting with the fixed prefix
+    //    and performs exactly one on-demand system info read without opening a browser.
+    clear_last_opened_url_for_test();
+    open_bug_report(HWND::default())?;
+    assert_eq!(system_info_read_count_for_test(), 1);
+    let opened_bug_url =
+        last_opened_url_for_test().expect("ReportBug handler must pass URL to open_https_url");
+    let expected_prefix = format!(
+        "{BUG_REPORT_BASE_URL}&version={}",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(
+        opened_bug_url.starts_with(&expected_prefix),
+        "unexpected bug report URL: {opened_bug_url}"
+    );
+    assert!(opened_bug_url.is_ascii());
+    assert_eq!(opened_bug_url.matches('?').count(), 1);
+    for forbidden in [' ', '"', '\'', '<', '>', '#', '\r', '\n', '\t', '\0'] {
+        assert!(
+            !opened_bug_url.contains(forbidden),
+            "forbidden char in URL: {opened_bug_url}"
+        );
+    }
+
+    // 4. SourceCode handler records exact repo URL, and non-https URLs are rejected without recording.
+    open_source_code(HWND::default())?;
+    assert_eq!(last_opened_url_for_test().as_deref(), Some(SOURCE_REPO_URL));
+    assert!(
+        open_https_url(HWND::default(), "http://example.com", "rejected").is_err(),
+        "non-https URLs must be rejected"
+    );
+    assert_eq!(
+        last_opened_url_for_test().as_deref(),
+        Some(SOURCE_REPO_URL),
+        "rejected URL must not be recorded"
     );
     Ok(())
 }

@@ -1,7 +1,9 @@
 pub mod codec;
 pub mod files;
+pub mod flat;
 pub mod ocr;
 mod outputs;
+pub mod permanent;
 mod publication;
 mod shutdown;
 pub use shutdown::DRAINED;
@@ -51,6 +53,8 @@ pub enum LimitReview {
 pub struct Shared {
     pub session: files::SessionImages,
     pub ocr: ocr::OcrState,
+    pub flat: flat::FlatState,
+    pub permanent: permanent::PermanentState,
     pub show: Mutex<Option<Key>>,
     pub deferred: Mutex<Option<Key>>,
     edit_ready: AtomicBool,
@@ -59,6 +63,8 @@ pub struct Shared {
     review_limits: Mutex<LimitReview>,
     review_notified: std::sync::Once,
     pub limits_notice: AtomicBool,
+    pub policy_eviction_logged: AtomicBool,
+    pub config_damaged: AtomicBool,
     pub pinned: Mutex<Option<Key>>,
     pub window: AtomicIsize,
     pub changed: AtomicBool,
@@ -194,6 +200,7 @@ struct Job {
 enum Work {
     Capture(Job),
     Configure(outputs::Options, Option<Vec<Key>>),
+    PolicyMaintenance,
 }
 struct Writer {
     path: PathBuf,
@@ -247,16 +254,21 @@ impl History {
         dir_override: Option<PathBuf>,
     ) -> Self {
         let enabled = !smoke && (config.history || config.after.file || config.after.editor);
-        let limits = (config.history && config.retention).then_some(config.limits);
+        let config_damaged = config.history_error || !config.retention;
+        let limits = (config.history && !config_damaged).then_some(config.limits);
         if !enabled {
             let h = Self {
                 history_error: !smoke && config.history_error,
                 ..Default::default()
             };
             h.shared.failed.store(h.history_error, Ordering::Release);
+            h.shared
+                .config_damaged
+                .store(config_damaged, Ordering::Release);
             if !smoke {
                 if maintenance {
-                    h.apply_ocr_startup(config, dir_override);
+                    h.apply_ocr_startup(config, dir_override.clone());
+                    h.run_policy_maintenance(dir_override);
                 } else {
                     h.deferred_ocr.set(true);
                 }
@@ -274,13 +286,24 @@ impl History {
             .shared
             .failed
             .store(config.history_error, Ordering::Release);
+        history
+            .shared
+            .config_damaged
+            .store(config_damaged, Ordering::Release);
         let dir_res = match dir_override.clone() {
             Some(p) => Ok(p),
             None => directory(),
         };
-        match dir_res
-            .and_then(|path| Writer::spawn(path, limits, history.shared.clone(), maintenance))
-        {
+        match dir_res.and_then(|path| {
+            Writer::spawn(
+                path,
+                config.history,
+                config_damaged,
+                limits,
+                history.shared.clone(),
+                maintenance,
+            )
+        }) {
             Ok(writer) => {
                 let _ = writer.tx.send(Work::Configure(config.into(), None));
                 *history.writer.borrow_mut() = Some(writer);
@@ -293,6 +316,38 @@ impl History {
             Err(e) => history.shared.fail(e),
         }
         history
+    }
+
+    pub(crate) fn run_policy_maintenance(&self, dir_override: Option<PathBuf>) {
+        let Some(path) = ocr_directory(dir_override) else {
+            return;
+        };
+        let policy = crate::policy::current();
+        let has_policy = policy.has_history_limits();
+        let has_pending = path.is_dir()
+            && Folder::open(&path)
+                .and_then(|d| d.list_permanent_pending_ticks())
+                .is_ok_and(|v| !v.is_empty());
+        if !has_policy && !has_pending {
+            return;
+        }
+        let shared = self.shared.clone();
+        let policy_inherit = crate::policy::capture_for_worker();
+        let _ = self.shared.spawn("Screenz policy retention", move || {
+            let _policy_guard = crate::policy::install_for_worker(policy_inherit);
+            if path.is_dir()
+                && let Ok(dir) = Folder::open(&path)
+            {
+                if let Err(e) = permanent::recover_permanent_pending(&shared, &dir) {
+                    log::recovered(format!("history permanent recovery: {e}"));
+                }
+                if has_policy
+                    && let Err(e) = dir.enforce_policy_limits(None, None, &shared, &policy)
+                {
+                    log::recovered(format!("history policy retention: {e}"));
+                }
+            }
+        });
     }
 
     /// Starts OCR indexing or OFF cleanup that was deferred during an `--after-setup` run
@@ -313,7 +368,12 @@ impl History {
         dir_override: Option<PathBuf>,
     ) {
         if self.deferred_ocr.replace(false) {
-            self.apply_ocr_startup(config, dir_override);
+            self.apply_ocr_startup(config, dir_override.clone());
+            if let Some(writer) = self.writer.borrow().as_ref() {
+                let _ = writer.tx.send(Work::PolicyMaintenance);
+            } else {
+                self.run_policy_maintenance(dir_override);
+            }
         }
     }
 
@@ -327,6 +387,13 @@ impl History {
         let Some(path) = ocr_directory(dir_override) else {
             return;
         };
+        if config.history && !config.history_error {
+            self.shared.flat.request_backfill(
+                &self.shared,
+                path.clone(),
+                flat::BACKFILL_STARTUP_IDLE_DELAY,
+            );
+        }
         if ocr_on {
             if self.ocr_worker.borrow().is_none()
                 && !self.shared.ocr.availability().is_unavailable()
@@ -355,9 +422,13 @@ impl History {
     #[cfg(test)]
     pub fn in_temp_folder(dir: &std::path::Path, c: &crate::config::Config) -> Result<Self> {
         let mut h = Self::default();
+        let damaged = c.history_error || !c.retention;
+        h.shared.config_damaged.store(damaged, Ordering::Release);
         let writer = Writer::start(
             dir.to_owned(),
-            (c.history && c.retention).then_some(c.limits),
+            c.history,
+            damaged,
+            (c.history && !damaged).then_some(c.limits),
             h.shared.clone(),
         )?;
         h.writer.replace(Some(writer));
@@ -524,27 +595,47 @@ impl History {
 impl Writer {
     fn start(
         path: PathBuf,
+        keep: bool,
+        config_damaged: bool,
         limits: impl Into<Option<Limits>>,
         shared: Arc<Shared>,
     ) -> Result<Self> {
-        Self::spawn(path, limits.into(), shared, true)
+        Self::spawn(path, keep, config_damaged, limits.into(), shared, true)
     }
     fn spawn(
         path: PathBuf,
+        keep: bool,
+        config_damaged: bool,
         limits: Option<Limits>,
         shared: Arc<Shared>,
         maintenance: bool,
     ) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<Work>();
         let worker_path = path.clone();
+        let policy_inherit = crate::policy::capture_for_worker();
         let thread = thread::Builder::new()
             .name("Screenz history".into())
-            .spawn(move || Self::run(worker_path, limits, shared, rx, None, maintenance))?;
+            .spawn(move || {
+                let _policy_guard = crate::policy::install_for_worker(policy_inherit);
+                Self::run(
+                    worker_path,
+                    keep,
+                    config_damaged,
+                    limits,
+                    shared,
+                    rx,
+                    None,
+                    maintenance,
+                )
+            })?;
         Ok(Self { path, tx, thread })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run(
         path: PathBuf,
+        keep: bool,
+        config_damaged: bool,
         limits: Option<Limits>,
         shared: Arc<Shared>,
         rx: mpsc::Receiver<Work>,
@@ -565,6 +656,12 @@ impl Writer {
             };
         }
         let mut codec = None;
+        if maintenance
+            && let Err(e) = Folder::open(&path)
+                .and_then(|dir| permanent::recover_permanent_pending(&shared, &dir).map(|_| ()))
+        {
+            log::recovered(format!("history permanent recovery: {e}"));
+        }
         if maintenance && let Err(e) = Folder::open(&path).and_then(|dir| dir.clean_parts()) {
             log::recovered(format!("history temporary files: {e}"));
         }
@@ -577,14 +674,54 @@ impl Writer {
                     None
                 })
         });
+        if maintenance {
+            let policy = crate::policy::current();
+            if policy.has_history_limits() {
+                let user_caps = if keep && !config_damaged {
+                    limits
+                } else {
+                    None
+                };
+                if let Err(e) = Folder::open(&path)
+                    .and_then(|dir| dir.enforce_policy_limits(user_caps, None, &shared, &policy))
+                {
+                    log::recovered(format!("history policy retention: {e}"));
+                }
+            }
+        }
         let mut options = outputs::Options {
-            keep: true,
+            keep,
+            damaged: config_damaged,
             limits,
             after: Default::default(),
         };
+        let mut configured_once = false;
         for work in rx {
             let job = match work {
                 Work::Capture(j) => j,
+                Work::PolicyMaintenance => {
+                    if path.is_dir()
+                        && let Err(e) = Folder::open(&path).and_then(|dir| {
+                            permanent::recover_permanent_pending(&shared, &dir).map(|_| ())
+                        })
+                    {
+                        log::recovered(format!("history permanent recovery: {e}"));
+                    }
+                    let policy = crate::policy::current();
+                    if policy.has_history_limits() && path.is_dir() {
+                        let user_caps = if options.keep && !options.damaged {
+                            options.limits
+                        } else {
+                            None
+                        };
+                        if let Err(e) = Folder::open(&path).and_then(|dir| {
+                            dir.enforce_policy_limits(user_caps, None, &shared, &policy)
+                        }) {
+                            log::recovered(format!("history policy retention: {e}"));
+                        }
+                    }
+                    continue;
+                }
                 Work::Configure(mut next, approved) => {
                     if let Some(cap) = next.limits {
                         if let Some(keys) = approved {
@@ -595,7 +732,13 @@ impl Writer {
                                 }
                                 dir.confirm(cap)?;
                                 if !keys.is_empty() {
-                                    dir.retain_approved(cap, &shared.pinned, None, Some(&keys))?;
+                                    dir.retain_with_permanent(
+                                        cap,
+                                        &shared.pinned,
+                                        None,
+                                        Some(&keys),
+                                        &shared.permanent,
+                                    )?;
                                     shared.changed.store(true, Ordering::Release);
                                     let _ = shared.post(&shared.window, crate::library::CHANGED);
                                 }
@@ -611,6 +754,18 @@ impl Writer {
                         }
                     }
                     options = next;
+                    if (maintenance || configured_once) && (options.damaged || !options.keep) {
+                        let policy = crate::policy::current();
+                        if policy.has_history_limits()
+                            && path.is_dir()
+                            && let Err(e) = Folder::open(&path).and_then(|dir| {
+                                dir.enforce_policy_limits(None, None, &shared, &policy)
+                            })
+                        {
+                            log::recovered(format!("history policy retention: {e}"));
+                        }
+                    }
+                    configured_once = true;
                     continue;
                 }
             };
@@ -650,7 +805,14 @@ impl Writer {
                 }
                 let folder = Folder::open(&path)?;
                 let key = folder.next_key(key)?;
-                let limit = limits.map_or(u64::MAX, |l| l.bytes);
+                let policy = crate::policy::current();
+                let limit = policy
+                    .effective_history_limits(
+                        limits.is_some(),
+                        limits.map_or(0, |l| l.items),
+                        limits.map_or(0, |l| l.bytes),
+                    )
+                    .bytes;
                 let key = match image {
                     Image::Scroll(rows, _) if options.after.file => {
                         folder.save_scroll(key, rows.as_ref(), codec, limit)?
@@ -670,8 +832,20 @@ impl Writer {
                 };
                 saved_path = Some(folder.path(key, false));
                 shared.ocr.enqueue(key);
-                if let Some(limits) = limits
-                    && let Err(e) = folder.retain_except(limits, &shared.pinned, Some(key))
+                if policy.has_history_limits() {
+                    if let Err(e) =
+                        folder.enforce_policy_limits(limits, Some(key), &shared, &policy)
+                    {
+                        log::recovered(format!("history policy retention: {e}"))
+                    }
+                } else if let Some(limits) = limits
+                    && let Err(e) = folder.retain_with_permanent(
+                        limits,
+                        &shared.pinned,
+                        Some(key),
+                        None,
+                        &shared.permanent,
+                    )
                 {
                     log::recovered(format!("history retention: {e}"))
                 }
@@ -750,7 +924,7 @@ mod tests {
         let cap = Limits { items: 1, bytes: 1 };
         folder.confirm(cap)?;
         let shared = Arc::new(Shared::default());
-        let writer = Writer::spawn(dir.0.clone(), Some(cap), shared.clone(), false)?;
+        let writer = Writer::spawn(dir.0.clone(), true, false, Some(cap), shared.clone(), false)?;
         drop(writer.tx);
         writer.thread.join().unwrap();
         assert_eq!(folder.scan()?.len(), 3);
@@ -781,6 +955,8 @@ mod tests {
             writer: Rc::new(RefCell::new(Some(
                 Writer::start(
                     temp.0.clone(),
+                    true,
+                    cfg.history_error || !cfg.retention,
                     cfg.retention.then_some(cfg.limits),
                     shared.clone(),
                 )
@@ -835,8 +1011,16 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        *h.writer.borrow_mut() =
-            Some(Writer::start(dir.0.clone(), Limits::default(), h.shared.clone()).unwrap());
+        *h.writer.borrow_mut() = Some(
+            Writer::start(
+                dir.0.clone(),
+                true,
+                false,
+                Limits::default(),
+                h.shared.clone(),
+            )
+            .unwrap(),
+        );
         let mut receipts = Vec::new();
         for why in [
             "lost desktop",
@@ -875,8 +1059,16 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        *h.writer.borrow_mut() =
-            Some(Writer::start(dir.0.clone(), Limits::default(), h.shared.clone()).unwrap());
+        *h.writer.borrow_mut() = Some(
+            Writer::start(
+                dir.0.clone(),
+                true,
+                false,
+                Limits::default(),
+                h.shared.clone(),
+            )
+            .unwrap(),
+        );
         let rows = screenz_stitch::Stitcher::new(&Bgra8Image::new_zeroed(42, 80).unwrap())
             .unwrap()
             .into_rows();
@@ -905,7 +1097,14 @@ mod tests {
                 ..Default::default()
             };
             *h.writer.borrow_mut() = Some(
-                Writer::start(dir.0.clone(), Limits { items: 3, bytes }, h.shared.clone()).unwrap(),
+                Writer::start(
+                    dir.0.clone(),
+                    true,
+                    false,
+                    Limits { items: 3, bytes },
+                    h.shared.clone(),
+                )
+                .unwrap(),
             );
             let mut receipt = h.enqueue_scroll(rows());
             h.shutdown();
@@ -991,6 +1190,8 @@ mod tests {
             writer: Rc::new(RefCell::new(Some(
                 Writer::start(
                     dir.0.clone(),
+                    true,
+                    false,
                     Limits {
                         items: 3,
                         bytes: 1024,
@@ -1042,8 +1243,16 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        *h.writer.borrow_mut() =
-            Some(Writer::start(dir.0.clone(), Limits::default(), h.shared.clone()).unwrap());
+        *h.writer.borrow_mut() = Some(
+            Writer::start(
+                dir.0.clone(),
+                true,
+                false,
+                Limits::default(),
+                h.shared.clone(),
+            )
+            .unwrap(),
+        );
         tab.attach_history(h.clone());
         let send = |msg, wp| unsafe { SendMessageW(tab.hwnd, msg, Some(WPARAM(wp)), None) };
         h.enqueue(Arc::new(Bgra8Image::new_zeroed(30, 30).unwrap()));
@@ -1065,7 +1274,14 @@ mod tests {
         let shared = Arc::new(Shared::default());
         let mut h = History {
             writer: Rc::new(RefCell::new(Some(
-                Writer::start(dir.0.clone(), Limits::default(), shared.clone()).unwrap(),
+                Writer::start(
+                    dir.0.clone(),
+                    true,
+                    false,
+                    Limits::default(),
+                    shared.clone(),
+                )
+                .unwrap(),
             ))),
             shared,
             enabled: true,
@@ -1309,5 +1525,453 @@ mod tests {
             .unwrap();
         assert!(!folder.ocr_path(k).exists());
         h.shutdown();
+    }
+
+    #[test]
+    fn history_policy_enforces_limit_ignores_invalid_and_forces_retention_on() -> Result<()> {
+        use crate::policy::{PolicyHive, test_support::TestPolicyGuard};
+        use windows::Win32::System::Registry::REG_SZ;
+
+        let guard = TestPolicyGuard::new();
+
+        let seed_15 = |dir: &std::path::Path| -> Result<Vec<Key>> {
+            let folder = Folder::open(dir)?;
+            let mut keys = Vec::new();
+            for i in 0..15u64 {
+                let key = Key {
+                    ticks: 133000000000000000 + i,
+                    width: 16,
+                    height: 16,
+                };
+                std::fs::write(folder.path(key, false), b"synthetic")?;
+                keys.push(key);
+            }
+            Ok(keys)
+        };
+
+        // 1. Valid policy HistoryMaxItems=10 on 15 captures evicts the 5 oldest by existing order.
+        guard.set_dword(PolicyHive::Hklm, "HistoryMaxItems", 10);
+        {
+            let dir = files::Temp::new();
+            let seeded = seed_15(&dir.0)?;
+            let shared = Arc::new(Shared::default());
+            let writer = Writer::spawn(
+                dir.0.clone(),
+                true,
+                false,
+                Some(Limits::default()),
+                shared.clone(),
+                true,
+            )?;
+            drop(writer.tx);
+            writer.thread.join().unwrap();
+            let remaining = Folder::open(&dir.0)?.scan()?;
+            assert_eq!(remaining.len(), 10);
+            // Folder::scan returns newest-first; oldest 5 (indices 0..5) must be evicted.
+            for old in &seeded[..5] {
+                assert!(!remaining.contains(old), "oldest capture must be evicted");
+            }
+            for keep in &seeded[5..] {
+                assert!(remaining.contains(keep), "newest 10 captures must remain");
+            }
+            assert!(
+                shared.policy_eviction_logged.load(Ordering::Acquire),
+                "first policy-only eviction pass must record one log line"
+            );
+        }
+
+        // 2. Invalid policy values (below range 9, or wrong type REG_SZ) evict 0 captures.
+        guard.set_dword(PolicyHive::Hklm, "HistoryMaxItems", 9);
+        {
+            let dir = files::Temp::new();
+            seed_15(&dir.0)?;
+            let shared = Arc::new(Shared::default());
+            let writer = Writer::spawn(dir.0.clone(), true, false, None, shared.clone(), true)?;
+            drop(writer.tx);
+            writer.thread.join().unwrap();
+            assert_eq!(Folder::open(&dir.0)?.scan()?.len(), 15);
+            assert!(!shared.policy_eviction_logged.load(Ordering::Acquire));
+        }
+        let sz_10: Vec<u8> = "10\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        guard.set_raw(PolicyHive::Hklm, "HistoryMaxItems", REG_SZ, &sz_10);
+        {
+            let dir = files::Temp::new();
+            seed_15(&dir.0)?;
+            let shared = Arc::new(Shared::default());
+            let writer = Writer::spawn(dir.0.clone(), true, false, None, shared.clone(), true)?;
+            drop(writer.tx);
+            writer.thread.join().unwrap();
+            assert_eq!(Folder::open(&dir.0)?.scan()?.len(), 15);
+        }
+
+        // 3. User retention OFF (limits = None) + valid policy HistoryMaxItems=10 -> forced ON.
+        guard.set_dword(PolicyHive::Hklm, "HistoryMaxItems", 10);
+        {
+            let dir = files::Temp::new();
+            let seeded = seed_15(&dir.0)?;
+            let shared = Arc::new(Shared::default());
+            let writer = Writer::spawn(dir.0.clone(), true, false, None, shared.clone(), true)?;
+            drop(writer.tx);
+            writer.thread.join().unwrap();
+            let remaining = Folder::open(&dir.0)?.scan()?;
+            assert_eq!(remaining.len(), 10);
+            for keep in &seeded[5..] {
+                assert!(remaining.contains(keep));
+            }
+            assert!(shared.policy_eviction_logged.load(Ordering::Acquire));
+        }
+
+        // 4. Lower user limit (5) stays below policy limit (10).
+        {
+            let dir = files::Temp::new();
+            seed_15(&dir.0)?;
+            let folder = Folder::open(&dir.0)?;
+            let user_cap = Limits {
+                items: 5,
+                bytes: 2 << 30,
+            };
+            folder.confirm(user_cap)?;
+            let shared = Arc::new(Shared::default());
+            let writer = Writer::spawn(
+                dir.0.clone(),
+                true,
+                false,
+                Some(user_cap),
+                shared.clone(),
+                true,
+            )?;
+            drop(writer.tx);
+            writer.thread.join().unwrap();
+            assert_eq!(folder.scan()?.len(), 5);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn history_off_with_valid_config_enforces_policy_without_writer_and_ignores_invalid()
+    -> Result<()> {
+        use crate::policy::{PolicyHive, test_support::TestPolicyGuard};
+
+        let guard = TestPolicyGuard::new();
+        let seed_15 = |dir: &std::path::Path| -> Result<Vec<Key>> {
+            let folder = Folder::open(dir)?;
+            let mut keys = Vec::new();
+            for i in 0..15u64 {
+                let key = Key {
+                    ticks: 133000000000000100 + i,
+                    width: 16,
+                    height: 16,
+                };
+                std::fs::write(folder.path(key, false), b"synthetic")?;
+                keys.push(key);
+            }
+            Ok(keys)
+        };
+
+        // Valid config with history=off (no Writer started: after.file=false, after.editor=false).
+        let cfg_off = crate::config::Config {
+            history: false,
+            history_error: false,
+            retention: true,
+            ..Default::default()
+        };
+
+        // 1. Valid policy HistoryMaxItems=10 -> maintenance pass runs without Writer and evicts 5 oldest.
+        guard.set_dword(PolicyHive::Hklm, "HistoryMaxItems", 10);
+        {
+            let dir = files::Temp::new();
+            let seeded = seed_15(&dir.0)?;
+            let h = History::start_in(&cfg_off, false, true, Some(dir.0.clone()));
+            assert!(
+                h.writer.borrow().is_none(),
+                "no Writer started when history=off"
+            );
+            h.shutdown();
+            let remaining = Folder::open(&dir.0)?.scan()?;
+            assert_eq!(remaining.len(), 10);
+            for old in &seeded[..5] {
+                assert!(!remaining.contains(old));
+            }
+            for keep in &seeded[5..] {
+                assert!(remaining.contains(keep));
+            }
+            assert!(h.shared.policy_eviction_logged.load(Ordering::Acquire));
+        }
+
+        // 2. history=off + invalid policy -> 0 evicted.
+        guard.set_dword(PolicyHive::Hklm, "HistoryMaxItems", 5);
+        {
+            let dir = files::Temp::new();
+            seed_15(&dir.0)?;
+            let h = History::start_in(&cfg_off, false, true, Some(dir.0.clone()));
+            h.shutdown();
+            assert_eq!(Folder::open(&dir.0)?.scan()?.len(), 15);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_config_enforces_valid_policy_and_skips_invalid_or_absent_policy() -> Result<()> {
+        use crate::policy::{PolicyHive, test_support::TestPolicyGuard};
+
+        let guard = TestPolicyGuard::new();
+
+        let seed_n = |dir: &std::path::Path, count: u64, bytes: &[u8]| -> Result<Vec<Key>> {
+            let folder = Folder::open(dir)?;
+            let mut keys = Vec::new();
+            for i in 0..count {
+                let key = Key {
+                    ticks: 133000000000000200 + i,
+                    width: 16,
+                    height: 16,
+                };
+                std::fs::write(folder.path(key, false), bytes)?;
+                keys.push(key);
+            }
+            Ok(keys)
+        };
+
+        let cfg_invalid_history = crate::config::Config::parse("history=invalid");
+        assert!(cfg_invalid_history.history_error);
+        let cfg_invalid_items = crate::config::Config::parse("history=on\nhistory_max_items=bad");
+        assert!(!cfg_invalid_items.retention);
+
+        // 1. Valid policy HistoryMaxItems=10 + damaged config (both forms) -> 5 oldest evicted.
+        guard.set_dword(PolicyHive::Hklm, "HistoryMaxItems", 10);
+        for (label, cfg) in [
+            ("history=invalid", &cfg_invalid_history),
+            ("history_max_items=bad", &cfg_invalid_items),
+        ] {
+            let dir = files::Temp::new();
+            let seeded = seed_n(&dir.0, 15, b"synthetic")?;
+            let h = History::start_in(cfg, false, true, Some(dir.0.clone()));
+            h.shutdown();
+            let remaining = Folder::open(&dir.0)?.scan()?;
+            assert_eq!(remaining.len(), 10, "{label}: 5 oldest must be evicted");
+            for old in &seeded[..5] {
+                assert!(!remaining.contains(old), "{label}: oldest key must be gone");
+            }
+            for keep in &seeded[5..] {
+                assert!(remaining.contains(keep), "{label}: newest 10 must remain");
+            }
+            assert!(h.shared.policy_eviction_logged.load(Ordering::Acquire));
+        }
+
+        // 2. Per-save path with damaged retention + valid policy HistoryMaxItems=10 -> caps at 10.
+        {
+            let dir = files::Temp::new();
+            let seeded = seed_n(&dir.0, 10, b"synthetic")?;
+            let mut h = History::start_in(&cfg_invalid_items, false, true, Some(dir.0.clone()));
+            let img = Arc::new(Bgra8Image::new_zeroed(16, 16).unwrap());
+            let rx = h
+                .enqueue_with_path(img)
+                .expect("damaged retention with history=on still saves captures");
+            assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok());
+            h.shutdown();
+            let remaining = Folder::open(&dir.0)?.scan()?;
+            assert_eq!(remaining.len(), 10, "per-save path must enforce policy cap");
+            assert!(
+                !remaining.contains(&seeded[0]),
+                "oldest seeded item must be evicted on save"
+            );
+        }
+
+        // 3. Damaged config + invalid policy (out of range and wrong type) -> 0 evicted.
+        guard.set_dword(PolicyHive::Hklm, "HistoryMaxItems", 5);
+        for cfg in [&cfg_invalid_history, &cfg_invalid_items] {
+            let dir = files::Temp::new();
+            seed_n(&dir.0, 15, b"synthetic")?;
+            let h = History::start_in(cfg, false, true, Some(dir.0.clone()));
+            h.shutdown();
+            assert_eq!(Folder::open(&dir.0)?.scan()?.len(), 15);
+        }
+        let wide_10: Vec<u8> = "10\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        guard.set_raw(
+            PolicyHive::Hklm,
+            "HistoryMaxItems",
+            windows::Win32::System::Registry::REG_SZ,
+            &wide_10,
+        );
+        {
+            let dir = files::Temp::new();
+            seed_n(&dir.0, 15, b"synthetic")?;
+            let h = History::start_in(&cfg_invalid_items, false, true, Some(dir.0.clone()));
+            h.shutdown();
+            assert_eq!(Folder::open(&dir.0)?.scan()?.len(), 15);
+        }
+
+        // 4. Damaged config + no policy -> 0 evicted (same as release-0.18.0).
+        guard.clear_hive(PolicyHive::Hklm);
+        for cfg in [&cfg_invalid_history, &cfg_invalid_items] {
+            let dir = files::Temp::new();
+            seed_n(&dir.0, 15, b"synthetic")?;
+            let h = History::start_in(cfg, false, true, Some(dir.0.clone()));
+            h.shutdown();
+            assert_eq!(Folder::open(&dir.0)?.scan()?.len(), 15);
+        }
+
+        // 5. Damaged config + only HistoryMaxMegabytes=64 -> items dimension has no limit,
+        //    while total bytes > 64 MiB evicts oldest items to stay within 64 MiB.
+        guard.set_dword(PolicyHive::Hklm, "HistoryMaxMegabytes", 64);
+        {
+            let dir = files::Temp::new();
+            seed_n(&dir.0, 15, b"small")?;
+            let h = History::start_in(&cfg_invalid_items, false, true, Some(dir.0.clone()));
+            h.shutdown();
+            assert_eq!(
+                Folder::open(&dir.0)?.scan()?.len(),
+                15,
+                "items dimension must be no limit when only HistoryMaxMegabytes is set"
+            );
+        }
+        {
+            let dir = files::Temp::new();
+            let chunk = vec![0u8; 20 * 1024 * 1024]; // 5 * 20 MiB = 100 MiB > 64 MiB
+            let seeded = seed_n(&dir.0, 5, &chunk)?;
+            let h = History::start_in(&cfg_invalid_history, false, true, Some(dir.0.clone()));
+            h.shutdown();
+            let remaining = Folder::open(&dir.0)?.scan()?;
+            assert_eq!(remaining.len(), 3, "64 MiB cap keeps 3 * 20 MiB = 60 MiB");
+            assert!(!remaining.contains(&seeded[0]));
+            assert!(!remaining.contains(&seeded[1]));
+            for keep in &seeded[2..] {
+                assert!(remaining.contains(keep));
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn history_policy_megabytes_and_edited_capture_unit_eviction() -> Result<()> {
+        use crate::policy::{PolicyHive, test_support::TestPolicyGuard};
+
+        let guard = TestPolicyGuard::new();
+        guard.set_dword(PolicyHive::Hklm, "HistoryMaxMegabytes", 64);
+
+        let dir = files::Temp::new();
+        let folder = Folder::open(&dir.0)?;
+        let chunk = vec![0u8; 20 * 1024 * 1024]; // 20 MiB per capture -> 5 * 20 = 100 MiB > 64 MiB
+
+        let mut keys = Vec::new();
+        for i in 0..5u64 {
+            let key = Key {
+                ticks: 133000000000000300 + i,
+                width: 32,
+                height: 32,
+            };
+            std::fs::write(folder.path(key, false), &chunk)?;
+            std::fs::write(folder.path(key, true), b"thumb")?;
+            if i == 0 {
+                // Oldest capture has edits (.marks + .flat.png); must be evicted as one complete unit.
+                std::fs::write(folder.marks_path(key), b"SZM\x01synthetic-marks")?;
+                std::fs::write(folder.flat_path(key), b"\x89PNGsynthetic-flat")?;
+            }
+            keys.push(key);
+        }
+
+        let cfg_off = crate::config::Config {
+            history: false,
+            history_error: false,
+            retention: true,
+            ..Default::default()
+        };
+        let h = History::start_in(&cfg_off, false, true, Some(dir.0.clone()));
+        h.shutdown();
+
+        let remaining = folder.scan()?;
+        assert_eq!(remaining.len(), 3, "64 MiB cap keeps 3 * 20 MiB = 60 MiB");
+        assert!(!remaining.contains(&keys[0]));
+        assert!(!remaining.contains(&keys[1]));
+        for keep in &keys[2..] {
+            assert!(remaining.contains(keep));
+        }
+        // Verify the edited oldest capture had ALL companion files removed as one unit.
+        assert!(!folder.path(keys[0], false).exists());
+        assert!(!folder.path(keys[0], true).exists());
+        assert!(!folder.marks_path(keys[0]).exists());
+        assert!(!folder.flat_path(keys[0]).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn first_session_policy_maintenance_runs_with_history_off_or_error_and_outputs_enabled()
+    -> Result<()> {
+        use crate::policy::{PolicyHive, test_support::TestPolicyGuard};
+
+        let guard = TestPolicyGuard::new();
+        guard.set_dword(PolicyHive::Hklm, "HistoryMaxItems", 10);
+
+        let mut cfg_off_file = crate::config::Config {
+            history: false,
+            history_error: false,
+            retention: true,
+            ..Default::default()
+        };
+        cfg_off_file.after.file = true;
+
+        let mut cfg_off_editor = crate::config::Config {
+            history: false,
+            history_error: false,
+            retention: true,
+            ..Default::default()
+        };
+        cfg_off_editor.after.editor = true;
+
+        let mut cfg_err_file = crate::config::Config::parse("history=invalid");
+        cfg_err_file.after.file = true;
+
+        let mut cfg_err_editor = crate::config::Config::parse("history=invalid");
+        cfg_err_editor.after.editor = true;
+
+        for (label, cfg) in [
+            ("history=off + after.file", &cfg_off_file),
+            ("history=off + after.editor", &cfg_off_editor),
+            ("history=invalid + after.file", &cfg_err_file),
+            ("history=invalid + after.editor", &cfg_err_editor),
+        ] {
+            for first_session_deferred in [false, true] {
+                let dir = files::Temp::new();
+                let folder = Folder::open(&dir.0)?;
+                let mut seeded = Vec::new();
+                for i in 0..15u64 {
+                    let key = Key {
+                        ticks: 133000000000000400 + i,
+                        width: 16,
+                        height: 16,
+                    };
+                    std::fs::write(folder.path(key, false), b"synthetic")?;
+                    seeded.push(key);
+                }
+
+                let mut h =
+                    History::start_in(cfg, false, !first_session_deferred, Some(dir.0.clone()));
+                assert!(
+                    h.writer.borrow().is_some(),
+                    "{label}: Writer runs when file or editor output is enabled"
+                );
+                if first_session_deferred {
+                    h.start_deferred_ocr_in(cfg, Some(dir.0.clone()));
+                }
+                h.shutdown();
+
+                let remaining = Folder::open(&dir.0)?.scan()?;
+                assert_eq!(
+                    remaining.len(),
+                    10,
+                    "{label} (deferred={first_session_deferred}): 5 oldest must be evicted"
+                );
+                for old in &seeded[..5] {
+                    assert!(!remaining.contains(old));
+                }
+                for keep in &seeded[5..] {
+                    assert!(remaining.contains(keep));
+                }
+                assert!(h.shared.policy_eviction_logged.load(Ordering::Acquire));
+            }
+        }
+        Ok(())
     }
 }

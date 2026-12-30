@@ -1,14 +1,27 @@
 use super::*;
 
-pub fn draw(p: &mut Page, c: &Config, cred_hint: Option<&str>, draft_ak: &str, has_draft_sk: bool) {
+pub fn draw(
+    p: &mut Page,
+    c: &Config,
+    cred_hint: Option<&str>,
+    draft_ak: &str,
+    has_draft_sk: bool,
+    policy: &crate::policy::Policy,
+) {
+    let locked = policy.disable_sharing;
     p.y = 72;
-    p.subtitle = "Optional. Captures stay on your computer unless you share them.";
+    p.subtitle = if locked {
+        crate::policy::SHARING_DISABLED_MESSAGE
+    } else {
+        "Optional. Captures stay on your computer unless you share them."
+    };
+    let controls_start = p.items.len();
 
     p.row(
         "Share to own S3 / R2 bucket",
         "Off by default. First share asks before uploading.",
         46,
-        Some((ShareEnable, c.share.enabled)),
+        Some((ShareEnable, !locked && c.share.enabled)),
     );
     p.button(ShareTest, "Test connection", 122);
 
@@ -100,7 +113,7 @@ pub fn draw(p: &mut Page, c: &Config, cred_hint: Option<&str>, draft_ak: &str, h
         "Capture and share",
         "Share right after capture, or set a hotkey",
         46,
-        Some((ShareCaptureAuto, c.share.capture_and_share)),
+        Some((ShareCaptureAuto, !locked && c.share.capture_and_share)),
     );
     let hk_label = if c.share.capture_share_key.is_empty() {
         "Not set"
@@ -108,4 +121,7 @@ pub fn draw(p: &mut Page, c: &Config, cred_hint: Option<&str>, draft_ak: &str, h
         &c.share.capture_share_key
     };
     p.button(ShareRecordKey, hk_label, 122);
+    if locked {
+        p.lock_from(controls_start);
+    }
 }

@@ -6,7 +6,7 @@ use std::{
 };
 use windows::{
     Win32::Networking::WinHttp::*,
-    core::{HSTRING, w},
+    core::{HSTRING, PCWSTR, w},
 };
 
 struct Handle(*mut c_void);
@@ -45,6 +45,32 @@ pub(super) fn get(name: &str, max: usize) -> Result<Vec<u8>> {
         WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
         format!("/{name}"),
     );
+    get_inner(host, port, flags, policy, &path, max)
+}
+
+#[cfg(test)]
+pub(super) fn get_from_loopback(port: u16, name: &str, max: usize) -> Result<Vec<u8>> {
+    get_inner(
+        w!("127.0.0.1"),
+        port,
+        WINHTTP_OPEN_REQUEST_FLAGS(0),
+        WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+        &format!("/{name}"),
+        max,
+    )
+}
+
+fn get_inner(
+    host: PCWSTR,
+    port: u16,
+    flags: WINHTTP_OPEN_REQUEST_FLAGS,
+    policy: u32,
+    path: &str,
+    max: usize,
+) -> Result<Vec<u8>> {
+    if crate::policy::current().disable_update_check {
+        return Err(crate::policy::UPDATES_MANAGED_MESSAGE.into());
+    }
     let start = Instant::now();
     unsafe {
         let session = Handle::new(WinHttpOpen(

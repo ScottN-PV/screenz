@@ -43,10 +43,16 @@ fn wrap_plain(text: &str, max_cols: usize, max_lines: usize) -> String {
     out.join("\n")
 }
 
-pub fn draw(p: &mut Page, c: &Config) {
+pub fn draw(p: &mut Page, c: &Config, policy: &crate::policy::Policy) {
+    let locked = policy.disable_update_check;
     let s = crate::update::status();
-    p.subtitle = "Screenz checks in the background. You choose when to install.";
+    p.subtitle = if locked {
+        crate::policy::UPDATES_MANAGED_MESSAGE
+    } else {
+        "Screenz checks in the background. You choose when to install."
+    };
     let time = if s.last.is_empty() { "Never" } else { &s.last };
+    let controls_start = p.items.len();
     p.row(
         concat!("Installed version   ", env!("CARGO_PKG_VERSION")),
         &format!("Last check   {time}"),
@@ -58,9 +64,11 @@ pub fn draw(p: &mut Page, c: &Config) {
         "Check for updates automatically",
         "Check after startup and every six hours.",
         76,
-        Some((AutoCheck, c.updates)),
+        Some((AutoCheck, !locked && c.updates)),
     );
-    if !s.notes.is_empty() {
+    if locked {
+        p.lock_from(controls_start);
+    } else if !s.notes.is_empty() {
         let wrapped = wrap_plain(&s.notes, 70, 8);
         let lines = wrapped.lines().count().max(1) as i32;
         p.row("What is new", &wrapped, (48 + lines * 18).min(194), None);

@@ -3,14 +3,17 @@ use crate::config::{After, Config};
 use codec::{Codec, Format};
 pub(super) struct Options {
     pub keep: bool,
+    pub damaged: bool,
     pub limits: Option<Limits>,
     pub after: After,
 }
 impl From<&Config> for Options {
     fn from(c: &Config) -> Self {
+        let damaged = c.history_error || !c.retention;
         Self {
             keep: c.history,
-            limits: (c.history && c.retention).then_some(c.limits),
+            damaged,
+            limits: (c.history && !damaged).then_some(c.limits),
             after: c.after.clone(),
         }
     }
@@ -30,6 +33,9 @@ impl History {
         self.session_only = !c.history;
         self.export_file = c.after.file;
         self.history_error = c.history_error;
+        self.shared
+            .config_damaged
+            .store(c.history_error || !c.retention, Ordering::Release);
         let dir_path = folder_override
             .map(std::path::Path::to_path_buf)
             .or_else(|| self.writer.borrow().as_ref().map(|w| w.path.clone()));
@@ -38,7 +44,13 @@ impl History {
                 Some(p) => p,
                 None => directory()?,
             };
-            let writer = Writer::start(dir, None, self.shared.clone())?;
+            let writer = Writer::start(
+                dir,
+                c.history,
+                c.history_error || !c.retention,
+                None,
+                self.shared.clone(),
+            )?;
             self.writer.replace(Some(writer));
         }
         if let Some(w) = self.writer.borrow().as_ref() {
@@ -47,6 +59,16 @@ impl History {
         }
         if manage_ocr {
             self.deferred_ocr.set(false);
+            if c.history
+                && !c.history_error
+                && let Some(path) = ocr_directory(dir_path.clone())
+            {
+                self.shared.flat.request_backfill(
+                    &self.shared,
+                    path,
+                    flat::BACKFILL_STARTUP_IDLE_DELAY,
+                );
+            }
             let ocr_on = c.history && !c.history_error && c.history_search;
             let was_on = self.shared.ocr.enabled();
             self.shared.ocr.set_enabled(ocr_on);
@@ -268,8 +290,18 @@ fn history_commits_before_blocked_export() -> Result<()> {
     shared.track_export(worker);
     let state = shared.clone();
     let worker_path = path.clone();
-    let thread =
-        thread::spawn(move || Writer::run(worker_path, None, state, rx, Some(exports), true));
+    let thread = thread::spawn(move || {
+        Writer::run(
+            worker_path,
+            true,
+            false,
+            None,
+            state,
+            rx,
+            Some(exports),
+            true,
+        )
+    });
     let mut h = History {
         shared,
         writer: Rc::new(RefCell::new(Some(Writer { path, tx, thread }))),

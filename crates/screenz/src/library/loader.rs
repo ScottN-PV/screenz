@@ -40,40 +40,98 @@ impl Drop for Loader {
 impl Loader {
     #[cfg(test)]
     pub fn new(path: PathBuf, window: HWND) -> Result<Self> {
-        Self::with_session(path, window, Default::default())
+        Self::with_shared(path, window, None)
     }
-    pub fn with_session(
+    pub fn with_shared(
         path: PathBuf,
         window: HWND,
-        session: crate::history::files::SessionImages,
+        shared: Option<Arc<crate::history::Shared>>,
     ) -> Result<Self> {
         let hwnd = window.0 as isize;
+        let session = shared
+            .as_ref()
+            .map(|s| s.session.clone())
+            .unwrap_or_default();
         Self::spawn(hwnd, move || {
             let mut folder = Folder::open(&path)?;
             folder.session = session;
             let codec = Codec::new()?;
-            Ok(move |(key, thumb)| {
-                let data = editor::load(&folder, key);
+            Ok(move |(key, thumb): Request| {
+                let pending_permanent = folder.has_permanent_pending(key.ticks)
+                    || shared
+                        .as_ref()
+                        .is_some_and(|sh| sh.permanent.is_active(key.ticks));
+                // Always load the real edit state from disk; never return an empty document for an
+                // edited capture while a permanent job is active or a pending marker exists.
+                let real = editor::load(&folder, key);
+                let data = if pending_permanent && (real.damaged || !real.doc.0.is_empty()) {
+                    Loaded {
+                        damaged: true,
+                        ..Default::default()
+                    }
+                } else {
+                    real.clone()
+                };
                 if thumb
                     && let Ok(bytes) = folder.read(key, true)
-                    && data.matches_thumbnail(&bytes)
+                    && real.matches_thumbnail(&bytes)
                     && let Ok(image) = codec.decode(&bytes, true)
                 {
                     return Ok((image, data));
                 }
                 let image = editor::original(&codec, &folder, key)?;
                 let image = if thumb {
-                    let small = Render::new(&image, &data.doc)?.thumbnail()?;
-                    if data.thumbnail.is_some() && !data.damaged {
+                    let small = Render::new(&image, &real.doc)?.thumbnail()?;
+                    if !pending_permanent && real.thumbnail.is_some() && !real.damaged {
                         let result = codec
                             .encode(&small, crate::history::codec::Format::Png, false)
-                            .and_then(|bytes| editor::cache_preview(&folder, key, &data, &bytes));
-                        if let Err(e) = result {
-                            crate::log::recovered(format!("preview cache: {e}"));
+                            .and_then(|bytes| editor::cache_preview(&folder, key, &real, &bytes));
+                        match result {
+                            Ok(Some(_new_marks)) => {
+                                if let Some(sh) = &shared
+                                    && !folder.has_session(key)
+                                    && !folder.has_permanent_pending(key.ticks)
+                                {
+                                    sh.flat.enqueue_live(
+                                        sh,
+                                        folder.path_root().to_path_buf(),
+                                        key,
+                                        Some(Arc::new(image)),
+                                    );
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                crate::log::recovered(format!("preview cache: {e}"));
+                            }
                         }
                     }
                     small
                 } else {
+                    // When the user opens an edited capture in the editor whose flat file is
+                    // missing or stale (for example skipped by size-bounded backfill), queue a
+                    // live flat render so agents and Copy file path can serve it.
+                    if let Some(sh) = &shared
+                        && !pending_permanent
+                        && !folder.has_session(key)
+                        && !folder.has_permanent_pending(key.ticks)
+                        && !real.damaged
+                        && !real.doc.0.is_empty()
+                    {
+                        let mut reader = screenz_core::history_edits::FsHistoryReader;
+                        if !matches!(
+                            screenz_core::history_edits::decide_capture(
+                                &mut reader,
+                                folder.path_root(),
+                                key.core_key(),
+                                screenz_core::history_edits::MAX_FLAT_PNG_BYTES,
+                            ),
+                            screenz_core::history_edits::CaptureDecision::Flat { .. }
+                        ) {
+                            sh.flat
+                                .enqueue_live(sh, folder.path_root().to_path_buf(), key, None);
+                        }
+                    }
                     image
                 };
                 Ok((image, data))

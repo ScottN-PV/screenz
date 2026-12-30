@@ -105,6 +105,7 @@ pub enum Action {
     Next,
     Share,
     DeleteShare,
+    MakePermanent,
 }
 impl Action {
     pub fn button_label(self) -> &'static str {
@@ -117,9 +118,13 @@ impl Action {
             Self::Actual => "100%",
             Self::Share => "Share",
             Self::DeleteShare => "Delete link",
-            Self::Install | Self::Settings | Self::Reset | Self::Back | Self::Prev | Self::Next => {
-                ""
-            }
+            Self::Install
+            | Self::Settings
+            | Self::Reset
+            | Self::Back
+            | Self::Prev
+            | Self::Next
+            | Self::MakePermanent => "",
         }
     }
 
@@ -139,6 +144,7 @@ impl Action {
             Self::Reset => "Remove all edits",
             Self::Share => "Share",
             Self::DeleteShare => "Delete shared link",
+            Self::MakePermanent => "Make edits permanent",
         }
     }
 }
