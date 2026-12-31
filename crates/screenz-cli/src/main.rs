@@ -13,7 +13,10 @@ use std::{
     process::ExitCode,
 };
 
-use screenz_core::{Rect, agent_text::CaptureGeometry};
+use screenz_core::{
+    Rect,
+    agent_text::{CaptureGeometry, TextFormat},
+};
 use screenz_win::uia::{CapturedPixels, TextExtractError, TextExtraction, TextExtractor, TextMode};
 
 const VERSION: &str = concat!(
@@ -33,8 +36,8 @@ const HELP: &str = concat!(
     " - Screenz command-line capture tool\n",
     "\n",
     "USAGE:\n",
-    "    screenz-cli capture <SOURCE> [--max-dim <px>] [--text[=auto|uia|ocr]] [--text-only]\n",
-    "                        [--out <file.png>] [--json]\n",
+    "    screenz-cli capture <SOURCE> [--max-dim <px>] [--text[=auto|uia|ocr]]\n",
+    "                        [--text-format=elements|rows] [--text-only] [--out <file.png>] [--json]\n",
     "    screenz-cli crop <id-or-file> --box top=<v>,left=<v>,bottom=<v>,right=<v> [--box ...]\n",
     "                     [--units unit|permille|px] [--pad <n>[%]] [--out <file-or-dir>] [--json]\n",
     "    screenz-cli pages <id-or-file> [--max-height <px>] [--overlap <px>] [--max-dim <px>]\n",
@@ -63,6 +66,9 @@ const HELP: &str = concat!(
     "                            Text that Screenz recognizes as a secret (keys, tokens, passwords)\n",
     "                            is replaced by [secret:<kind>] markers before it is returned; this\n",
     "                            filter cannot find every secret.\n",
+    "    --text-format <fmt>     Window text layout: elements (default) or rows (group consecutive\n",
+    "                            items on the same row; also accepts --text-format=elements|rows).\n",
+    "                            Requires --text or --text-only.\n",
     "    --text-only             Return inline text only without writing any PNG file (implies\n",
     "                            --text=auto if omitted; conflicts with --out and --max-dim).\n",
     "    --out <path>            Write PNG to this file path (replaces an existing .png file).\n",
@@ -131,6 +137,7 @@ enum Command {
         source: SourceArg,
         max_dim: Option<u32>,
         text: Option<TextMode>,
+        text_format: TextFormat,
         text_only: bool,
         out: Option<PathBuf>,
         json: bool,
@@ -347,6 +354,14 @@ fn parse_text_mode(raw: &str) -> Result<TextMode, CliError> {
     }
 }
 
+fn parse_text_format(raw: &str) -> Result<TextFormat, CliError> {
+    TextFormat::parse(raw).ok_or_else(|| {
+        CliError::usage(format!(
+            "Invalid --text-format '{raw}'. Expected elements or rows."
+        ))
+    })
+}
+
 fn parse_capture(args: &[OsString]) -> Result<Command, CliError> {
     if args.len() == 1 && matches!(args[0].to_str(), Some("--help" | "-h")) {
         return Ok(Command::Help);
@@ -354,6 +369,7 @@ fn parse_capture(args: &[OsString]) -> Result<Command, CliError> {
     let mut source: Option<SourceArg> = None;
     let mut max_dim: Option<u32> = None;
     let mut text: Option<TextMode> = None;
+    let mut text_format: Option<TextFormat> = None;
     let mut text_only = false;
     let mut out: Option<PathBuf> = None;
     let mut json = false;
@@ -381,6 +397,16 @@ fn parse_capture(args: &[OsString]) -> Result<Command, CliError> {
             i += 1;
             continue;
         }
+        if let Some(val) = arg.strip_prefix("--text-format=") {
+            if text_format.is_some() {
+                return Err(CliError::usage(
+                    "--text-format cannot be specified more than once.",
+                ));
+            }
+            text_format = Some(parse_text_format(val)?);
+            i += 1;
+            continue;
+        }
         match arg {
             "--help" | "-h" => {
                 return Err(CliError::usage("--help does not accept extra arguments."));
@@ -397,6 +423,19 @@ fn parse_capture(args: &[OsString]) -> Result<Command, CliError> {
                 }
                 text = Some(TextMode::Auto);
                 i += 1;
+            }
+            "--text-format" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--text-format requires elements or rows."))?;
+                let val = require_utf8(raw)?;
+                if text_format.is_some() {
+                    return Err(CliError::usage(
+                        "--text-format cannot be specified more than once.",
+                    ));
+                }
+                text_format = Some(parse_text_format(val)?);
+                i += 2;
             }
             "--text-only" => {
                 text_only = true;
@@ -509,6 +548,11 @@ fn parse_capture(args: &[OsString]) -> Result<Command, CliError> {
             ));
         }
     }
+    if text_format.is_some() && resolved_text.is_none() {
+        return Err(CliError::usage(
+            "--text-format requires --text or --text-only.",
+        ));
+    }
     if let Some(mode) = resolved_text {
         if mode == TextMode::Uia && matches!(source, SourceArg::Region(_) | SourceArg::Monitor(_)) {
             return Err(CliError::usage(
@@ -525,6 +569,7 @@ fn parse_capture(args: &[OsString]) -> Result<Command, CliError> {
         source,
         max_dim,
         text: resolved_text,
+        text_format: text_format.unwrap_or(TextFormat::Elements),
         text_only,
         out,
         json,
@@ -1226,15 +1271,27 @@ pub(crate) fn format_text_only_capture_json(
     s
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_hybrid_text_result(
     res: Result<TextExtraction, TextExtractError>,
     geom: CaptureGeometry,
     elapsed_ms: u64,
 ) -> Result<TextExtraction, TextExtractError> {
+    resolve_hybrid_text_result_with_format(res, geom, elapsed_ms, TextFormat::Elements)
+}
+
+pub(crate) fn resolve_hybrid_text_result_with_format(
+    res: Result<TextExtraction, TextExtractError>,
+    geom: CaptureGeometry,
+    elapsed_ms: u64,
+    format: TextFormat,
+) -> Result<TextExtraction, TextExtractError> {
     match res {
         Ok(ext) => Ok(ext),
         Err(err @ TextExtractError::ProtectedWindow(_)) => Err(err),
-        Err(err) => Ok(TextExtraction::from_error(&err, geom, elapsed_ms)),
+        Err(err) => Ok(TextExtraction::from_error_with_format(
+            &err, geom, elapsed_ms, format,
+        )),
     }
 }
 
@@ -1295,6 +1352,7 @@ fn run_with_policy_and_dirs(
             source,
             max_dim,
             text,
+            text_format,
             text_only,
             out,
             json,
@@ -1335,12 +1393,13 @@ fn run_with_policy_and_dirs(
                             [meta.width, meta.height],
                         );
                         let ext = extractor
-                            .extract_window_text(
+                            .extract_window_text_with_format(
                                 matched.hwnd,
                                 &meta.source,
                                 geom,
                                 None,
                                 mode,
+                                text_format,
                                 || {
                                     capture::capture_window(matched.hwnd).map(|c| CapturedPixels {
                                         image: c.image,
@@ -1367,12 +1426,20 @@ fn run_with_policy_and_dirs(
                             [meta.width, meta.height],
                         );
                         let ext = extractor
-                            .extract_window_text(hwnd, &meta.source, geom, None, mode, || {
-                                capture::capture_window(hwnd).map(|c| CapturedPixels {
-                                    image: c.image,
-                                    origin: c.origin,
-                                })
-                            })
+                            .extract_window_text_with_format(
+                                hwnd,
+                                &meta.source,
+                                geom,
+                                None,
+                                mode,
+                                text_format,
+                                || {
+                                    capture::capture_window(hwnd).map(|c| CapturedPixels {
+                                        image: c.image,
+                                        origin: c.origin,
+                                    })
+                                },
+                            )
                             .map_err(|e| CliError::runtime(e.to_string()))?;
                         (
                             ext.geometry.source_size[0],
@@ -1392,12 +1459,20 @@ fn run_with_policy_and_dirs(
                             [meta.width, meta.height],
                         );
                         let ext = extractor
-                            .extract_window_text(hwnd, &meta.source, geom, None, mode, || {
-                                capture::capture_window(hwnd).map(|c| CapturedPixels {
-                                    image: c.image,
-                                    origin: c.origin,
-                                })
-                            })
+                            .extract_window_text_with_format(
+                                hwnd,
+                                &meta.source,
+                                geom,
+                                None,
+                                mode,
+                                text_format,
+                                || {
+                                    capture::capture_window(hwnd).map(|c| CapturedPixels {
+                                        image: c.image,
+                                        origin: c.origin,
+                                    })
+                                },
+                            )
                             .map_err(|e| CliError::runtime(e.to_string()))?;
                         (
                             ext.geometry.source_size[0],
@@ -1415,7 +1490,7 @@ fn run_with_policy_and_dirs(
                         let geom =
                             CaptureGeometry::new(captured.origin.unwrap_or([0, 0]), [w, h], [w, h]);
                         let ext = extractor
-                            .extract_pixels_ocr(
+                            .extract_pixels_ocr_with_format(
                                 &captured.source,
                                 geom,
                                 &captured.image,
@@ -1423,6 +1498,7 @@ fn run_with_policy_and_dirs(
                                     "extracted via local Windows OCR (control states unavailable)",
                                 ),
                                 None,
+                                text_format,
                             )
                             .map_err(|e| CliError::runtime(e.to_string()))?;
                         (w, h, captured.scale, captured.origin, captured.source, ext)
@@ -1434,7 +1510,7 @@ fn run_with_policy_and_dirs(
                         let geom =
                             CaptureGeometry::new(captured.origin.unwrap_or([0, 0]), [w, h], [w, h]);
                         let ext = extractor
-                            .extract_pixels_ocr(
+                            .extract_pixels_ocr_with_format(
                                 &captured.source,
                                 geom,
                                 &captured.image,
@@ -1442,6 +1518,7 @@ fn run_with_policy_and_dirs(
                                     "extracted via local Windows OCR (control states unavailable)",
                                 ),
                                 None,
+                                text_format,
                             )
                             .map_err(|e| CliError::runtime(e.to_string()))?;
                         (w, h, captured.scale, captured.origin, captured.source, ext)
@@ -1520,12 +1597,13 @@ fn run_with_policy_and_dirs(
                 let t0 = std::time::Instant::now();
                 let mut extractor = TextExtractor::new();
                 let ext_res = match window_hwnd {
-                    Some(hwnd) => extractor.extract_window_text(
+                    Some(hwnd) => extractor.extract_window_text_with_format(
                         hwnd,
                         &captured.source,
                         geom,
                         Some(&captured.image),
                         mode,
+                        text_format,
                         || {
                             Ok(CapturedPixels {
                                 image: captured.image.clone(),
@@ -1533,17 +1611,19 @@ fn run_with_policy_and_dirs(
                             })
                         },
                     ),
-                    None => extractor.extract_pixels_ocr(
+                    None => extractor.extract_pixels_ocr_with_format(
                         &captured.source,
                         geom,
                         &captured.image,
                         Some("extracted via local Windows OCR (control states unavailable)"),
                         None,
+                        text_format,
                     ),
                 };
                 let elapsed_ms = t0.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                let ext = resolve_hybrid_text_result(ext_res, geom, elapsed_ms)
-                    .map_err(|e| CliError::runtime(e.to_string()))?;
+                let ext =
+                    resolve_hybrid_text_result_with_format(ext_res, geom, elapsed_ms, text_format)
+                        .map_err(|e| CliError::runtime(e.to_string()))?;
                 Some(ext)
             } else {
                 None
@@ -1805,6 +1885,7 @@ mod tests {
                 source: SourceArg::Window("Notepad".into()),
                 max_dim: Some(1280),
                 text: None,
+                text_format: TextFormat::Elements,
                 text_only: false,
                 out: Some(PathBuf::from("out.png")),
                 json: true,
@@ -1816,6 +1897,7 @@ mod tests {
                 source: SourceArg::Region(Rect::new(0, 0, 640, 480)),
                 max_dim: None,
                 text: None,
+                text_format: TextFormat::Elements,
                 text_only: false,
                 out: None,
                 json: false,
@@ -1827,6 +1909,7 @@ mod tests {
                 source: SourceArg::Monitor(1),
                 max_dim: None,
                 text: None,
+                text_format: TextFormat::Elements,
                 text_only: false,
                 out: None,
                 json: false,
@@ -1841,6 +1924,7 @@ mod tests {
                 source: SourceArg::Window("Notepad".into()),
                 max_dim: None,
                 text: Some(TextMode::Auto),
+                text_format: TextFormat::Elements,
                 text_only: false,
                 out: None,
                 json: true,
@@ -1859,6 +1943,7 @@ mod tests {
                 source: SourceArg::Hwnd("123".into()),
                 max_dim: None,
                 text: Some(TextMode::Uia),
+                text_format: TextFormat::Elements,
                 text_only: true,
                 out: None,
                 json: false,
@@ -1877,6 +1962,7 @@ mod tests {
                 source: SourceArg::Hwnd("123".into()),
                 max_dim: None,
                 text: Some(TextMode::Auto),
+                text_format: TextFormat::Elements,
                 text_only: true,
                 out: None,
                 json: true,
@@ -1895,11 +1981,95 @@ mod tests {
                 source: SourceArg::Monitor(1),
                 max_dim: None,
                 text: Some(TextMode::Ocr),
+                text_format: TextFormat::Elements,
                 text_only: false,
                 out: None,
                 json: true,
             })
         );
+        assert_eq!(
+            parse_args(&vec_os(&[
+                "capture",
+                "--hwnd",
+                "123",
+                "--text=uia",
+                "--text-format=rows",
+                "--text-only"
+            ]))
+            .ok(),
+            Some(Command::Capture {
+                source: SourceArg::Hwnd("123".into()),
+                max_dim: None,
+                text: Some(TextMode::Uia),
+                text_format: TextFormat::Rows,
+                text_only: true,
+                out: None,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_args(&vec_os(&[
+                "capture",
+                "--hwnd",
+                "123",
+                "--text-only",
+                "--text-format=rows",
+                "--json"
+            ]))
+            .ok(),
+            Some(Command::Capture {
+                source: SourceArg::Hwnd("123".into()),
+                max_dim: None,
+                text: Some(TextMode::Auto),
+                text_format: TextFormat::Rows,
+                text_only: true,
+                out: None,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(&vec_os(&[
+                "capture",
+                "--window",
+                "Notepad",
+                "--text",
+                "--text-format=elements",
+                "--json"
+            ]))
+            .ok(),
+            Some(Command::Capture {
+                source: SourceArg::Window("Notepad".into()),
+                max_dim: None,
+                text: Some(TextMode::Auto),
+                text_format: TextFormat::Elements,
+                text_only: false,
+                out: None,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(&vec_os(&[
+                "capture",
+                "--monitor",
+                "1",
+                "--text=ocr",
+                "--text-format",
+                "rows",
+                "--json"
+            ]))
+            .ok(),
+            Some(Command::Capture {
+                source: SourceArg::Monitor(1),
+                max_dim: None,
+                text: Some(TextMode::Ocr),
+                text_format: TextFormat::Rows,
+                text_only: false,
+                out: None,
+                json: true,
+            })
+        );
+        assert!(HELP.contains("--text-format <fmt>"));
+        assert!(HELP.contains("--text-format=elements|rows"));
         assert_eq!(
             parse_args(&vec_os(&[
                 "crop",
@@ -1981,6 +2151,50 @@ mod tests {
             ],
             &["capture", "--region", "0,0,100,100", "--text=uia", "--json"],
             &["capture", "--monitor", "1", "--text=uia", "--text-only"],
+            &["capture", "--hwnd", "123", "--text-format=rows"],
+            &[
+                "capture",
+                "--hwnd",
+                "123",
+                "--text-format=elements",
+                "--json",
+            ],
+            &[
+                "capture",
+                "--hwnd",
+                "123",
+                "--text=uia",
+                "--text-format=bogus",
+                "--text-only",
+            ],
+            &[
+                "capture",
+                "--hwnd",
+                "123",
+                "--text=uia",
+                "--text-format=",
+                "--text-only",
+            ],
+            &["capture", "--hwnd", "123", "--text=uia", "--text-format"],
+            &[
+                "capture",
+                "--hwnd",
+                "123",
+                "--text=uia",
+                "--text-format=elements",
+                "--text-format=rows",
+                "--text-only",
+            ],
+            &[
+                "capture",
+                "--hwnd",
+                "123",
+                "--text=uia",
+                "--text-format=rows",
+                "--text-format",
+                "rows",
+                "--text-only",
+            ],
             &["crop"],
             &["crop", "agent-1"],
             &[

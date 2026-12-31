@@ -29,13 +29,51 @@ pub const DEFAULT_MAX_NAME_CHARS: usize = 200;
 pub const DEFAULT_MAX_VALUE_CHARS: usize = 256;
 /// Default maximum total sanitized characters kept for document text across a snapshot.
 pub const DEFAULT_MAX_DOCUMENT_TEXT_CHARS: usize = 8_192;
-/// Minimum supported formatted UTF-8 output cap in bytes.
+/// Minimum supported formatted UTF-8 output cap in bytes for [`TextFormat::Elements`].
 ///
 /// Caps smaller than this value are clamped up to `MIN_OUTPUT_BYTES` so the mandatory
 /// untrusted-data envelope and truncation footer always fit intact.
 pub const MIN_OUTPUT_BYTES: usize = 256;
+/// Minimum supported formatted UTF-8 output cap in bytes for [`TextFormat::Rows`].
+///
+/// Caps smaller than this value are clamped up to `MIN_ROWS_OUTPUT_BYTES` so the `format="rows"`
+/// header (even with `u32::MAX` dimensions and `source="none"`), the mandatory second-line row
+/// grammar note, the longest `# truncated: <reason>` footer, and the closing fence always fit
+/// intact (worst-case empty-title envelope is 316 bytes; 352 bytes leaves headroom and ensures
+/// `MIN_ROWS_OUTPUT_BYTES - ROWS_FIXED_OVERHEAD >= MIN_OUTPUT_BYTES`).
+pub const MIN_ROWS_OUTPUT_BYTES: usize = 352;
+/// Second line emitted immediately after the envelope header in `rows` format.
+pub const ROWS_GRAMMAR_NOTE: &str =
+    "# rows: <top>-<bottom> [role]: cell <left>-<right> | cell <left>-<right>";
 /// Default maximum formatted UTF-8 output length in bytes (32 KiB).
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32 * 1024;
+
+/// Output layout for formatted window text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextFormat {
+    /// One line per element with `eN` ids and `@left,top,right,bottom` boxes (default).
+    #[default]
+    Elements,
+    /// Consecutive boxed elements sharing identical top and bottom grouped into row lines.
+    Rows,
+}
+
+impl TextFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Elements => "elements",
+            Self::Rows => "rows",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "elements" => Some(Self::Elements),
+            "rows" => Some(Self::Rows),
+            _ => None,
+        }
+    }
+}
 
 /// Origin of the extracted window text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -757,9 +795,13 @@ impl TextSnapshot {
 
 /// Hard caps enforced during tree traversal, pruning, and text formatting.
 ///
-/// `max_output_bytes` is clamped up to [`MIN_OUTPUT_BYTES`] so the mandatory untrusted-data
-/// envelope and truncation footer always fit intact. For any `max_output_bytes` at or above
-/// [`MIN_OUTPUT_BYTES`], formatted UTF-8 output never exceeds `max_output_bytes`.
+/// For [`TextFormat::Elements`], `max_output_bytes` is clamped up to [`MIN_OUTPUT_BYTES`] (256)
+/// so the mandatory untrusted-data envelope and truncation footer always fit intact; for any
+/// `max_output_bytes >= MIN_OUTPUT_BYTES`, formatted UTF-8 output never exceeds `max_output_bytes`.
+/// For [`TextFormat::Rows`], `max_output_bytes` is clamped up to [`MIN_ROWS_OUTPUT_BYTES`] (352)
+/// so the `format="rows"` header, mandatory second-line row grammar note, truncation footer, and
+/// closing fence always fit intact; for any `max_output_bytes >= MIN_ROWS_OUTPUT_BYTES`, formatted
+/// UTF-8 output never exceeds `max_output_bytes`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FormatCaps {
     pub max_depth: usize,
@@ -1763,14 +1805,25 @@ struct ContentSpan {
     markers: Vec<(usize, usize)>,
 }
 
+#[derive(Clone, Copy)]
+struct ElementRowInfo {
+    role: &'static str,
+    prefix_len: usize,
+    emitted_box: Option<PermilleBox>,
+    box_suffix_len: usize,
+    flag_count: u8,
+}
+
 struct FormattedLine {
     text: String,
     content_spans: Vec<ContentSpan>,
     is_element: bool,
     is_offscreen: bool,
     is_offscreen_sep: bool,
+    is_document_text: bool,
     non_chrome: bool,
     non_chrome_chars: usize,
+    row_info: Option<ElementRowInfo>,
 }
 
 impl FormattedLine {
@@ -1781,8 +1834,10 @@ impl FormattedLine {
             is_element: false,
             is_offscreen: false,
             is_offscreen_sep: false,
+            is_document_text: false,
             non_chrome: false,
             non_chrome_chars: 0,
+            row_info: None,
         }
     }
 
@@ -1793,8 +1848,10 @@ impl FormattedLine {
             is_element: false,
             is_offscreen: false,
             is_offscreen_sep: true,
+            is_document_text: false,
             non_chrome: false,
             non_chrome_chars: 0,
+            row_info: None,
         }
     }
 
@@ -1814,8 +1871,10 @@ impl FormattedLine {
             is_element: false,
             is_offscreen: false,
             is_offscreen_sep: false,
+            is_document_text: false,
             non_chrome: false,
             non_chrome_chars: 0,
+            row_info: None,
         }
     }
 
@@ -1848,8 +1907,10 @@ impl FormattedLine {
             is_element: false,
             is_offscreen: false,
             is_offscreen_sep: false,
+            is_document_text: false,
             non_chrome: false,
             non_chrome_chars: 0,
+            row_info: None,
         }
     }
 
@@ -1867,6 +1928,7 @@ impl PreparedNode {
         let mut line = String::with_capacity(96);
         let mut content_spans = Vec::with_capacity(2);
         let _ = write!(line, "e{id} {}", self.role);
+        let prefix_len = line.len();
 
         if supports_toggle_marker(self.role) {
             match self.toggle {
@@ -1962,9 +2024,11 @@ impl PreparedNode {
             line.push(')');
         }
 
+        let before_box_len = line.len();
         if let Some(b) = self.emitted_box {
             let _ = write!(line, " @{b}");
         }
+        let box_suffix_len = line.len() - before_box_len;
 
         let non_chrome = self.is_non_chrome();
         let non_chrome_chars = if non_chrome {
@@ -1982,8 +2046,16 @@ impl PreparedNode {
             is_element: true,
             is_offscreen: self.is_offscreen,
             is_offscreen_sep: false,
+            is_document_text: self.is_document_text && matches!(self.value, ValueKind::String(_)),
             non_chrome,
             non_chrome_chars,
+            row_info: Some(ElementRowInfo {
+                role: self.role,
+                prefix_len,
+                emitted_box: self.emitted_box,
+                box_suffix_len,
+                flag_count: flag_count as u8,
+            }),
         }
     }
 
@@ -1999,14 +2071,303 @@ impl PreparedNode {
     }
 }
 
-/// Formats a [`TextSnapshot`] using the default [`FormatCaps`].
+/// Formats a [`TextSnapshot`] using the default [`FormatCaps`] and [`TextFormat::Elements`].
 pub fn format_snapshot(snapshot: &TextSnapshot) -> FormattedText {
-    format_snapshot_with_caps(snapshot, FormatCaps::default())
+    format_snapshot_with_caps_and_format(snapshot, FormatCaps::default(), TextFormat::Elements)
+}
+
+/// Formats a [`TextSnapshot`] using the default [`FormatCaps`] and an explicit [`TextFormat`].
+pub fn format_snapshot_with_format(snapshot: &TextSnapshot, format: TextFormat) -> FormattedText {
+    format_snapshot_with_caps_and_format(snapshot, FormatCaps::default(), format)
 }
 
 /// Formats a [`TextSnapshot`] into the fenced compact line grammar, enforcing all safety,
 /// password redaction, pruning, deduplication, and size/depth/node caps.
 pub fn format_snapshot_with_caps(snapshot: &TextSnapshot, caps: FormatCaps) -> FormattedText {
+    format_snapshot_with_caps_and_format(snapshot, caps, TextFormat::Elements)
+}
+
+/// Fixed byte overhead added by `rows` format (` format="rows"` + `\n` + grammar note).
+const ROWS_FIXED_OVERHEAD: usize = " format=\"rows\"".len() + 1 + ROWS_GRAMMAR_NOTE.len();
+
+/// Maximum number of full-pipeline passes for a single `elements` formatting call:
+/// pass 1 runs with zero extra reserve (building the exact baseline candidate and returning in
+/// 1 pass whenever step 8 does not drop a document line), pass 2 reserves the exact post-masking
+/// growth, and pass 3 adds a small fixed spare for rare digit-width or cut-boundary masking
+/// changes before falling back to the line-drop loop. Retries are accepted only when strictly
+/// better than the baseline under Rule N.
+const MAX_DOC_CAP_PASSES: usize = 3;
+
+/// Maximum number of full-pipeline passes for a single `rows` formatting call:
+/// at most `MAX_DOC_CAP_PASSES` (3) at full caps plus at most `MAX_DOC_CAP_PASSES` (3) at
+/// `max_output_bytes - ROWS_FIXED_OVERHEAD` (starting independently at reserve 0), for 6 total.
+#[cfg(test)]
+const MAX_ROWS_TOTAL_PASSES: usize = 2 * MAX_DOC_CAP_PASSES;
+
+/// Fixed spare added only on the final retry pass (pass 3) to absorb a 1-digit growth in
+/// `secrets_masked` (9->10, 99->100, 999->1000) or UTF-8 boundary rounding.
+const DOC_CAP_FINAL_PASS_SPARE: usize = 4;
+
+#[cfg(test)]
+std::thread_local! {
+    static LAST_ELEMENTS_PASS_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct FinalElements {
+    body_lines: Vec<FormattedLine>,
+    final_body_bytes: usize,
+    masked_escaped_title: String,
+    masked_title_markers: Vec<(usize, usize)>,
+    emitted_elements: usize,
+    emitted_offscreen: usize,
+    truncated: bool,
+    truncation_reason: Option<TruncationReason>,
+    secrets_masked: usize,
+    non_chrome_elements: usize,
+    non_chrome_text_chars: usize,
+    max_output_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct OutputQuality {
+    emitted_elements: usize,
+    note_lines: usize,
+    quoted_text_bytes: usize,
+}
+
+fn quoted_text_bytes_in_body_line(line: &str) -> usize {
+    let bytes = line.as_bytes();
+    let mut total = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    total += i - start;
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    total
+}
+
+fn elements_output_quality(el: &FinalElements) -> OutputQuality {
+    let mut note_lines = 0usize;
+    let mut quoted_text_bytes = 0usize;
+    for line in &el.body_lines {
+        if !line.is_element && !line.is_offscreen_sep {
+            note_lines += 1;
+        }
+        quoted_text_bytes += quoted_text_bytes_in_body_line(&line.text);
+    }
+    OutputQuality {
+        emitted_elements: el.emitted_elements,
+        note_lines,
+        quoted_text_bytes,
+    }
+}
+
+struct ElementsPassResult {
+    final_el: FinalElements,
+    retry_reserve: Option<usize>,
+    #[cfg(test)]
+    step8_dropped_any: bool,
+}
+
+/// Formats a [`TextSnapshot`] into the requested [`TextFormat`] with explicit [`FormatCaps`].
+///
+/// For [`TextFormat::Elements`], runs at most `MAX_DOC_CAP_PASSES` (3) complete passes and only
+/// selects a document-cap retry when it is strictly better than pass 1's baseline candidate
+/// (more emitted elements, or equal elements and more note lines, or equal elements and notes
+/// and more quoted text bytes).
+///
+/// For [`TextFormat::Rows`], all masking (`mask_raw_pieces`, `mask_formatted_lines`),
+/// password redaction, sanitization, pruning, and element-level caps run first identically
+/// to [`TextFormat::Elements`]; the finalized lines are then grouped into rows. When the added
+/// `format="rows"` attribute and grammar line exceed the byte cap, a retry runs at
+/// `max_output_bytes - ROWS_FIXED_OVERHEAD` starting independently from zero reserve (at most
+/// 6 complete passes total: up to 3 at full caps + up to 3 at reduced caps) and is selected
+/// only when strictly better than the baseline rows candidate; ties keep the baseline.
+pub fn format_snapshot_with_caps_and_format(
+    snapshot: &TextSnapshot,
+    caps: FormatCaps,
+    format: TextFormat,
+) -> FormattedText {
+    #[cfg(test)]
+    LAST_ELEMENTS_PASS_COUNT.with(|c| c.set(0));
+
+    let (first, old_first) = format_snapshot_final_elements_with_baseline(snapshot, caps);
+    if format == TextFormat::Rows {
+        return render_rows_with_retry(snapshot, caps, first, old_first);
+    }
+
+    let end_len = ENVELOPE_END.len();
+    let header = format_envelope_header_escaped(
+        snapshot.source,
+        &first.masked_escaped_title,
+        snapshot.geometry,
+        first.emitted_elements,
+        first.truncated,
+        first.secrets_masked,
+    );
+
+    let mut text = String::with_capacity(header.len() + first.final_body_bytes + 48 + end_len);
+    text.push_str(&header);
+    for line in first.body_lines {
+        text.push('\n');
+        text.push_str(&line.text);
+    }
+    if first.truncated {
+        let reason_str = first
+            .truncation_reason
+            .map_or("truncated", TruncationReason::as_str);
+        let footer = format!("# truncated: {reason_str}");
+        if text.len() + 1 + footer.len() + 1 + end_len <= first.max_output_bytes {
+            text.push('\n');
+            text.push_str(&footer);
+        }
+    }
+    text.push('\n');
+    text.push_str(ENVELOPE_END);
+
+    FormattedText {
+        text,
+        source: snapshot.source,
+        coords: COORDS_UNIT,
+        elements: first.emitted_elements,
+        offscreen_elements: first.emitted_offscreen,
+        truncated: first.truncated,
+        truncation_reason: first.truncation_reason,
+        untrusted_data: true,
+        secrets_masked: first.secrets_masked,
+        non_chrome_elements: first.non_chrome_elements,
+        non_chrome_text_chars: first.non_chrome_text_chars,
+    }
+}
+
+fn format_snapshot_final_elements_with_baseline(
+    snapshot: &TextSnapshot,
+    caps: FormatCaps,
+) -> (FinalElements, Option<FinalElements>) {
+    #[cfg(test)]
+    LAST_ELEMENTS_PASS_COUNT.with(|c| c.set(c.get() + 1));
+
+    let pass1 = format_snapshot_final_elements_once(snapshot, caps, 0, true, false);
+    let Some(mut extra_reserve) = pass1.retry_reserve else {
+        return (pass1.final_el, None);
+    };
+
+    let old_el = pass1.final_el;
+    let old_quality = elements_output_quality(&old_el);
+    let mut best_retry: Option<(FinalElements, OutputQuality)> = None;
+
+    for pass in 2..=MAX_DOC_CAP_PASSES {
+        #[cfg(test)]
+        LAST_ELEMENTS_PASS_COUNT.with(|c| c.set(c.get() + 1));
+
+        let allow_retry = pass < MAX_DOC_CAP_PASSES;
+        let add_final_spare = pass + 1 == MAX_DOC_CAP_PASSES;
+        let next = format_snapshot_final_elements_once(
+            snapshot,
+            caps,
+            extra_reserve,
+            allow_retry,
+            add_final_spare,
+        );
+        let cand_quality = elements_output_quality(&next.final_el);
+        let beats_best = match &best_retry {
+            Some((_, q)) => cand_quality > *q,
+            None => cand_quality > old_quality,
+        };
+        if beats_best {
+            best_retry = Some((next.final_el, cand_quality));
+        }
+        match next.retry_reserve {
+            Some(r) => extra_reserve = r,
+            None => break,
+        }
+    }
+
+    match best_retry {
+        Some((winner, _)) => (winner, Some(old_el)),
+        None => (old_el, None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step8_would_drop_document_line(
+    source: TextSource,
+    geometry: CaptureGeometry,
+    title_len: usize,
+    body_lines: &[FormattedLine],
+    mut final_body_bytes: usize,
+    mut emitted_elements: usize,
+    mut emitted_offscreen: usize,
+    mut secrets_masked: usize,
+    truncation_reason: Option<TruncationReason>,
+    max_output_bytes: usize,
+) -> bool {
+    let end_len = ENVELOPE_END.len();
+    let footer_len = 1
+        + "# truncated: ".len()
+        + truncation_reason
+            .unwrap_or(TruncationReason::ByteCap)
+            .as_str()
+            .len();
+    let mut idx = body_lines.len();
+    while {
+        let hdr_len = envelope_header_len(
+            source,
+            title_len,
+            geometry,
+            emitted_elements,
+            true,
+            secrets_masked,
+        );
+        hdr_len + final_body_bytes + footer_len + 1 + end_len > max_output_bytes
+    } {
+        if idx == 0 {
+            break;
+        }
+        idx -= 1;
+        let removed = &body_lines[idx];
+        if removed.is_document_text {
+            return true;
+        }
+        final_body_bytes = final_body_bytes.saturating_sub(1 + removed.text.len());
+        secrets_masked = secrets_masked.saturating_sub(removed.written_marker_count());
+        if removed.is_element {
+            emitted_elements = emitted_elements.saturating_sub(1);
+            if removed.is_offscreen {
+                emitted_offscreen = emitted_offscreen.saturating_sub(1);
+            }
+            if emitted_offscreen == 0 && idx > 0 && body_lines[idx - 1].is_offscreen_sep {
+                idx -= 1;
+                final_body_bytes = final_body_bytes.saturating_sub(1 + body_lines[idx].text.len());
+            }
+        }
+    }
+    false
+}
+
+fn format_snapshot_final_elements_once(
+    snapshot: &TextSnapshot,
+    caps: FormatCaps,
+    extra_reserve: usize,
+    allow_retry: bool,
+    add_final_spare: bool,
+) -> ElementsPassResult {
     let mut truncated = snapshot.upstream_truncated;
     let mut truncation_reason = snapshot.upstream_truncation_reason;
 
@@ -2709,8 +3070,8 @@ pub fn format_snapshot_with_caps(snapshot: &TextSnapshot, caps: FormatCaps) -> F
         initial_title_markers.len(),
     )
     .len();
-    let body_avail =
-        max_output_bytes.saturating_sub(header_reserve.saturating_add(1).saturating_add(end_len));
+    let fixed_overhead = header_reserve.saturating_add(1).saturating_add(end_len);
+    let body_avail = max_output_bytes.saturating_sub(fixed_overhead.saturating_add(extra_reserve));
 
     let mut body_lines: Vec<FormattedLine> = Vec::new();
     let mut body_bytes = 0usize;
@@ -2882,6 +3243,8 @@ pub fn format_snapshot_with_caps(snapshot: &TextSnapshot, caps: FormatCaps) -> F
         }
     }
 
+    let pre_mask_body_bytes = body_bytes;
+
     // 7. Second net (D5, D6, D7): scan the formatted header and body lines, clamping strictly
     //    inside content spans and rebuilding lines in linear time without double-counting markers.
     let mut header_line = build_envelope_header_line_escaped(
@@ -2938,15 +3301,65 @@ pub fn format_snapshot_with_caps(snapshot: &TextSnapshot, caps: FormatCaps) -> F
         hdr_len + body_len + footer_len + 1 + end_len
     };
 
-    if calc_total_len(
+    let total_before_drop = calc_total_len(
         masked_escaped_title.len(),
         final_body_bytes,
         emitted_elements,
         truncated,
         truncation_reason,
         secrets_masked,
-    ) > max_output_bytes
-    {
+    );
+    let mut retry_reserve: Option<usize> = None;
+    #[cfg(test)]
+    let mut step8_dropped_any = false;
+    if total_before_drop > max_output_bytes {
+        if allow_retry
+            && step8_would_drop_document_line(
+                snapshot.source,
+                snapshot.geometry,
+                masked_escaped_title.len(),
+                &body_lines,
+                final_body_bytes,
+                emitted_elements,
+                emitted_offscreen,
+                secrets_masked,
+                truncation_reason,
+                max_output_bytes,
+            )
+        {
+            let real_hdr_cur = envelope_header_len(
+                snapshot.source,
+                masked_escaped_title.len(),
+                snapshot.geometry,
+                emitted_elements,
+                truncated,
+                secrets_masked,
+            );
+            let real_hdr_trunc = envelope_header_len(
+                snapshot.source,
+                masked_escaped_title.len(),
+                snapshot.geometry,
+                emitted_elements,
+                true,
+                secrets_masked,
+            );
+            let hdr_growth = real_hdr_cur
+                .max(real_hdr_trunc)
+                .saturating_sub(header_reserve);
+            let body_growth = final_body_bytes.saturating_sub(pre_mask_body_bytes);
+            let over = total_before_drop.saturating_sub(max_output_bytes);
+            let mut next_reserve = hdr_growth
+                .saturating_add(body_growth)
+                .max(extra_reserve.saturating_add(over));
+            if add_final_spare {
+                next_reserve = next_reserve.saturating_add(DOC_CAP_FINAL_PASS_SPARE);
+            }
+            if fixed_overhead.saturating_add(next_reserve) < max_output_bytes
+                && next_reserve > extra_reserve
+            {
+                retry_reserve = Some(next_reserve);
+            }
+        }
         record_truncation(
             &mut truncated,
             &mut truncation_reason,
@@ -2961,6 +3374,10 @@ pub fn format_snapshot_with_caps(snapshot: &TextSnapshot, caps: FormatCaps) -> F
             secrets_masked,
         ) > max_output_bytes
         {
+            #[cfg(test)]
+            {
+                step8_dropped_any = true;
+            }
             if let Some(removed) = body_lines.pop() {
                 final_body_bytes = final_body_bytes.saturating_sub(1 + removed.text.len());
                 secrets_masked = secrets_masked.saturating_sub(removed.written_marker_count());
@@ -3006,20 +3423,558 @@ pub fn format_snapshot_with_caps(snapshot: &TextSnapshot, caps: FormatCaps) -> F
         }
     }
 
-    let header = format_envelope_header_escaped(
+    ElementsPassResult {
+        final_el: FinalElements {
+            body_lines,
+            final_body_bytes,
+            masked_escaped_title,
+            masked_title_markers,
+            emitted_elements,
+            emitted_offscreen,
+            truncated,
+            truncation_reason,
+            secrets_masked,
+            non_chrome_elements,
+            non_chrome_text_chars,
+            max_output_bytes,
+        },
+        retry_reserve,
+        #[cfg(test)]
+        step8_dropped_any,
+    }
+}
+
+struct RenderedRowLine {
+    text: String,
+    element_count: usize,
+    offscreen_count: usize,
+    non_chrome_elements: usize,
+    non_chrome_chars: usize,
+    written_markers: usize,
+    is_offscreen_sep: bool,
+}
+
+fn is_implicit_row_role(role: &str) -> bool {
+    matches!(role, "txt" | "ocr")
+}
+
+/// Extracts the finalized `[mark ]["name"][ = value][ (flags)]` slice from an already-masked
+/// element line without unescaping, re-escaping, or re-scanning any quoted text.
+fn extract_element_body_for_rows<'a>(
+    line: &'a FormattedLine,
+    info: ElementRowInfo,
+    in_offscreen_section: bool,
+) -> std::borrow::Cow<'a, str> {
+    let body_end = line.text.len().saturating_sub(info.box_suffix_len);
+    let rest = if info.prefix_len <= body_end {
+        &line.text[info.prefix_len..body_end]
+    } else {
+        ""
+    };
+    let body = rest.strip_prefix(' ').unwrap_or(rest);
+    if in_offscreen_section && line.is_offscreen && info.flag_count > 0 {
+        if info.flag_count == 1 {
+            if let Some(trimmed) = body.strip_suffix(" (offscreen)") {
+                return std::borrow::Cow::Borrowed(trimmed);
+            }
+            if body == "(offscreen)" {
+                return std::borrow::Cow::Borrowed("");
+            }
+        } else if let Some(prefix) = body.strip_suffix(", offscreen)") {
+            let mut stripped = String::with_capacity(prefix.len() + 1);
+            stripped.push_str(prefix);
+            stripped.push(')');
+            return std::borrow::Cow::Owned(stripped);
+        }
+    }
+    std::borrow::Cow::Borrowed(body)
+}
+
+fn build_rows_lines(body_lines: &[FormattedLine]) -> Vec<RenderedRowLine> {
+    let mut rows_lines: Vec<RenderedRowLine> = Vec::with_capacity(body_lines.len());
+    let mut in_offscreen_section = false;
+    let mut idx = 0usize;
+
+    while idx < body_lines.len() {
+        let line = &body_lines[idx];
+        if line.is_offscreen_sep {
+            in_offscreen_section = true;
+            rows_lines.push(RenderedRowLine {
+                text: line.text.clone(),
+                element_count: 0,
+                offscreen_count: 0,
+                non_chrome_elements: 0,
+                non_chrome_chars: 0,
+                written_markers: 0,
+                is_offscreen_sep: true,
+            });
+            idx += 1;
+            continue;
+        }
+        if !line.is_element {
+            rows_lines.push(RenderedRowLine {
+                text: line.text.clone(),
+                element_count: 0,
+                offscreen_count: 0,
+                non_chrome_elements: 0,
+                non_chrome_chars: 0,
+                written_markers: line.written_marker_count(),
+                is_offscreen_sep: false,
+            });
+            idx += 1;
+            continue;
+        }
+
+        let Some(info) = line.row_info else {
+            idx += 1;
+            continue;
+        };
+
+        if let Some(first_box) = info.emitted_box {
+            // Maximal consecutive run of boxed elements sharing identical top and bottom.
+            let run_start = idx;
+            let mut run_end = idx + 1;
+            while run_end < body_lines.len() {
+                let next = &body_lines[run_end];
+                if !next.is_element {
+                    break;
+                }
+                let Some(next_info) = next.row_info else {
+                    break;
+                };
+                let Some(next_box) = next_info.emitted_box else {
+                    break;
+                };
+                if next_box.top != first_box.top || next_box.bottom != first_box.bottom {
+                    break;
+                }
+                run_end += 1;
+            }
+
+            let run = &body_lines[run_start..run_end];
+            let first_role = info.role;
+            let all_same_role = run
+                .iter()
+                .all(|l| l.row_info.is_some_and(|ri| ri.role == first_role));
+            let row_role = if all_same_role && !is_implicit_row_role(first_role) {
+                Some(first_role)
+            } else {
+                None
+            };
+
+            let cap_hint: usize = run.iter().map(|l| l.text.len()).sum::<usize>() + 24;
+            let mut row_text = String::with_capacity(cap_hint);
+            let _ = write!(row_text, "{}-{}", first_box.top, first_box.bottom);
+            if let Some(r) = row_role {
+                row_text.push(' ');
+                row_text.push_str(r);
+            }
+            row_text.push_str(": ");
+
+            let mut elem_count = 0usize;
+            let mut off_count = 0usize;
+            let mut nc_elems = 0usize;
+            let mut nc_chars = 0usize;
+            let mut markers = 0usize;
+
+            for (ci, cell_line) in run.iter().enumerate() {
+                if ci > 0 {
+                    row_text.push_str(" | ");
+                }
+                let ci_info = cell_line.row_info.expect("boxed run element has row_info");
+                let ci_box = ci_info.emitted_box.expect("boxed run element has box");
+                let body = extract_element_body_for_rows(cell_line, ci_info, in_offscreen_section);
+                let write_cell_role = !all_same_role && !is_implicit_row_role(ci_info.role);
+
+                let mut wrote_any = false;
+                if write_cell_role {
+                    row_text.push_str(ci_info.role);
+                    wrote_any = true;
+                }
+                if !body.is_empty() {
+                    if wrote_any {
+                        row_text.push(' ');
+                    }
+                    row_text.push_str(&body);
+                    wrote_any = true;
+                }
+                if wrote_any {
+                    row_text.push(' ');
+                }
+                let _ = write!(row_text, "{}-{}", ci_box.left, ci_box.right);
+
+                elem_count += 1;
+                if cell_line.is_offscreen {
+                    off_count += 1;
+                }
+                if cell_line.non_chrome {
+                    nc_elems += 1;
+                    nc_chars += cell_line.non_chrome_chars;
+                }
+                markers += cell_line.written_marker_count();
+            }
+
+            rows_lines.push(RenderedRowLine {
+                text: row_text,
+                element_count: elem_count,
+                offscreen_count: off_count,
+                non_chrome_elements: nc_elems,
+                non_chrome_chars: nc_chars,
+                written_markers: markers,
+                is_offscreen_sep: false,
+            });
+            idx = run_end;
+        } else {
+            // Unboxed element (popup or offscreen): own line, no position.
+            let body = extract_element_body_for_rows(line, info, in_offscreen_section);
+            let write_role = !is_implicit_row_role(info.role);
+            let mut out_line = String::with_capacity(info.role.len() + 1 + body.len());
+            if write_role {
+                out_line.push_str(info.role);
+                if !body.is_empty() {
+                    out_line.push(' ');
+                }
+            }
+            out_line.push_str(&body);
+            rows_lines.push(RenderedRowLine {
+                text: out_line,
+                element_count: 1,
+                offscreen_count: usize::from(line.is_offscreen),
+                non_chrome_elements: usize::from(line.non_chrome),
+                non_chrome_chars: if line.non_chrome {
+                    line.non_chrome_chars
+                } else {
+                    0
+                },
+                written_markers: line.written_marker_count(),
+                is_offscreen_sep: false,
+            });
+            idx += 1;
+        }
+    }
+
+    rows_lines
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rows_envelope_total_len(
+    source: TextSource,
+    geometry: CaptureGeometry,
+    title_len: usize,
+    body_len: usize,
+    elems: usize,
+    is_trunc: bool,
+    reason: Option<TruncationReason>,
+    masked: usize,
+) -> usize {
+    let hdr_len = envelope_header_len_with_format(
+        source,
+        title_len,
+        geometry,
+        elems,
+        is_trunc,
+        masked,
+        TextFormat::Rows,
+    );
+    let grammar_note_bytes = 1 + ROWS_GRAMMAR_NOTE.len();
+    let footer_len = if is_trunc {
+        let reason_str = reason.map_or("truncated", TruncationReason::as_str);
+        1 + "# truncated: ".len() + reason_str.len()
+    } else {
+        0
+    };
+    hdr_len + grammar_note_bytes + body_len + footer_len + 1 + ENVELOPE_END.len()
+}
+
+fn rows_output_quality(emitted_elements: usize, rows_lines: &[RenderedRowLine]) -> OutputQuality {
+    let mut note_lines = 0usize;
+    let mut quoted_text_bytes = 0usize;
+    for row in rows_lines {
+        if row.element_count == 0 && !row.is_offscreen_sep {
+            note_lines += 1;
+        }
+        quoted_text_bytes += quoted_text_bytes_in_body_line(&row.text);
+    }
+    OutputQuality {
+        emitted_elements,
+        note_lines,
+        quoted_text_bytes,
+    }
+}
+
+fn rows_total_for(
+    source: TextSource,
+    geometry: CaptureGeometry,
+    el: &FinalElements,
+    rows: &[RenderedRowLine],
+) -> usize {
+    let body_bytes: usize = rows.iter().map(|l| 1 + l.text.len()).sum();
+    rows_envelope_total_len(
+        source,
+        geometry,
+        el.masked_escaped_title.len(),
+        body_bytes,
+        el.emitted_elements,
+        el.truncated,
+        el.truncation_reason,
+        el.secrets_masked,
+    )
+}
+
+fn render_rows_with_retry(
+    snapshot: &TextSnapshot,
+    caps: FormatCaps,
+    first: FinalElements,
+    old_first: Option<FinalElements>,
+) -> FormattedText {
+    let max_output_bytes = caps.max_output_bytes.max(MIN_ROWS_OUTPUT_BYTES);
+    let retry_caps = FormatCaps {
+        max_output_bytes: max_output_bytes.saturating_sub(ROWS_FIXED_OVERHEAD),
+        ..caps
+    };
+
+    let first_rows = build_rows_lines(&first.body_lines);
+    let first_total = rows_total_for(snapshot.source, snapshot.geometry, &first, &first_rows);
+
+    let Some(old_el) = old_first else {
+        if first_total <= max_output_bytes || max_output_bytes <= ROWS_FIXED_OVERHEAD {
+            return render_rows_from_final_lines(
+                snapshot.source,
+                snapshot.geometry,
+                first,
+                first_rows,
+                max_output_bytes,
+            )
+            .0;
+        }
+        // Compute retry_caps independently from reserve 0 and pick the retry only if strictly better.
+        let (retry_best, retry_old) =
+            format_snapshot_final_elements_with_baseline(snapshot, retry_caps);
+        let retry_best_rows = build_rows_lines(&retry_best.body_lines);
+        let (cand_new, q_new) = render_rows_from_final_lines(
+            snapshot.source,
+            snapshot.geometry,
+            retry_best,
+            retry_best_rows,
+            max_output_bytes,
+        );
+        let Some(retry_old_el) = retry_old else {
+            return cand_new;
+        };
+        let retry_old_rows = build_rows_lines(&retry_old_el.body_lines);
+        let (cand_old, q_old) = render_rows_from_final_lines(
+            snapshot.source,
+            snapshot.geometry,
+            retry_old_el,
+            retry_old_rows,
+            max_output_bytes,
+        );
+        return if q_new > q_old { cand_new } else { cand_old };
+    };
+
+    let old_rows = build_rows_lines(&old_el.body_lines);
+    let old_total = rows_total_for(snapshot.source, snapshot.geometry, &old_el, &old_rows);
+
+    if old_total <= max_output_bytes || max_output_bytes <= ROWS_FIXED_OVERHEAD {
+        // Baseline rows path kept old_el directly without retrying at retry_caps.
+        let (cand_base, q_base) = render_rows_from_final_lines(
+            snapshot.source,
+            snapshot.geometry,
+            old_el,
+            old_rows,
+            max_output_bytes,
+        );
+        let (cand_new, q_new) = if first_total <= max_output_bytes {
+            render_rows_from_final_lines(
+                snapshot.source,
+                snapshot.geometry,
+                first,
+                first_rows,
+                max_output_bytes,
+            )
+        } else {
+            let (retry_best, _) =
+                format_snapshot_final_elements_with_baseline(snapshot, retry_caps);
+            let retry_best_rows = build_rows_lines(&retry_best.body_lines);
+            render_rows_from_final_lines(
+                snapshot.source,
+                snapshot.geometry,
+                retry_best,
+                retry_best_rows,
+                max_output_bytes,
+            )
+        };
+        return if q_new > q_base { cand_new } else { cand_base };
+    }
+
+    // Both baseline and new paths retry at retry_caps starting at reserve 0.
+    let (retry_best, retry_old) =
+        format_snapshot_final_elements_with_baseline(snapshot, retry_caps);
+    let retry_best_rows = build_rows_lines(&retry_best.body_lines);
+    let (mut cand_new, mut q_new) = render_rows_from_final_lines(
         snapshot.source,
-        &masked_escaped_title,
         snapshot.geometry,
+        retry_best,
+        retry_best_rows,
+        max_output_bytes,
+    );
+    let (cand_base, q_base) = match retry_old {
+        Some(retry_old_el) => {
+            let retry_old_rows = build_rows_lines(&retry_old_el.body_lines);
+            render_rows_from_final_lines(
+                snapshot.source,
+                snapshot.geometry,
+                retry_old_el,
+                retry_old_rows,
+                max_output_bytes,
+            )
+        }
+        None => {
+            if first_total <= max_output_bytes {
+                let (cand_first, q_first) = render_rows_from_final_lines(
+                    snapshot.source,
+                    snapshot.geometry,
+                    first,
+                    first_rows,
+                    max_output_bytes,
+                );
+                if q_first > q_new {
+                    return cand_first;
+                }
+            }
+            return cand_new;
+        }
+    };
+    if first_total <= max_output_bytes {
+        let (cand_first, q_first) = render_rows_from_final_lines(
+            snapshot.source,
+            snapshot.geometry,
+            first,
+            first_rows,
+            max_output_bytes,
+        );
+        if q_first > q_new {
+            cand_new = cand_first;
+            q_new = q_first;
+        }
+    }
+    if q_new > q_base { cand_new } else { cand_base }
+}
+
+fn render_rows_from_final_lines(
+    source: TextSource,
+    geometry: CaptureGeometry,
+    final_el: FinalElements,
+    mut rows_lines: Vec<RenderedRowLine>,
+    max_output_bytes: usize,
+) -> (FormattedText, OutputQuality) {
+    let mut masked_escaped_title = final_el.masked_escaped_title;
+    let mut masked_title_markers = final_el.masked_title_markers;
+    let mut emitted_elements = final_el.emitted_elements;
+    let mut emitted_offscreen = final_el.emitted_offscreen;
+    let mut truncated = final_el.truncated;
+    let mut truncation_reason = final_el.truncation_reason;
+    let mut secrets_masked = final_el.secrets_masked;
+    let mut non_chrome_elements = final_el.non_chrome_elements;
+    let mut non_chrome_text_chars = final_el.non_chrome_text_chars;
+
+    // Last-resort byte-cap enforcement if the retry pass still exceeded max_output_bytes.
+    let end_len = ENVELOPE_END.len();
+    let grammar_note_bytes = 1 + ROWS_GRAMMAR_NOTE.len();
+    let mut rows_body_bytes: usize = rows_lines.iter().map(|l| 1 + l.text.len()).sum();
+
+    let calc_rows_total_len = |title_len: usize,
+                               body_len: usize,
+                               elems: usize,
+                               is_trunc: bool,
+                               reason: Option<TruncationReason>,
+                               masked: usize|
+     -> usize {
+        rows_envelope_total_len(
+            source, geometry, title_len, body_len, elems, is_trunc, reason, masked,
+        )
+    };
+
+    if calc_rows_total_len(
+        masked_escaped_title.len(),
+        rows_body_bytes,
+        emitted_elements,
+        truncated,
+        truncation_reason,
+        secrets_masked,
+    ) > max_output_bytes
+    {
+        record_truncation(
+            &mut truncated,
+            &mut truncation_reason,
+            TruncationReason::ByteCap,
+        );
+        while calc_rows_total_len(
+            masked_escaped_title.len(),
+            rows_body_bytes,
+            emitted_elements,
+            truncated,
+            truncation_reason,
+            secrets_masked,
+        ) > max_output_bytes
+        {
+            if let Some(removed) = rows_lines.pop() {
+                rows_body_bytes = rows_body_bytes.saturating_sub(1 + removed.text.len());
+                secrets_masked = secrets_masked.saturating_sub(removed.written_markers);
+                emitted_elements = emitted_elements.saturating_sub(removed.element_count);
+                emitted_offscreen = emitted_offscreen.saturating_sub(removed.offscreen_count);
+                non_chrome_elements =
+                    non_chrome_elements.saturating_sub(removed.non_chrome_elements);
+                non_chrome_text_chars =
+                    non_chrome_text_chars.saturating_sub(removed.non_chrome_chars);
+                if emitted_offscreen == 0
+                    && rows_lines.last().is_some_and(|l| l.is_offscreen_sep)
+                    && let Some(sep) = rows_lines.pop()
+                {
+                    rows_body_bytes = rows_body_bytes.saturating_sub(1 + sep.text.len());
+                }
+            } else {
+                let base_len = calc_rows_total_len(
+                    0,
+                    0,
+                    emitted_elements,
+                    truncated,
+                    truncation_reason,
+                    secrets_masked,
+                );
+                let title_budget = max_output_bytes.saturating_sub(base_len);
+                let (cut_escaped, surviving) = truncate_escaped_span_atomic(
+                    &masked_escaped_title,
+                    &masked_title_markers,
+                    title_budget,
+                );
+                masked_escaped_title = cut_escaped;
+                masked_title_markers = surviving;
+                secrets_masked = masked_title_markers.len();
+                break;
+            }
+        }
+    }
+
+    let quality = rows_output_quality(emitted_elements, &rows_lines);
+    let header = format_envelope_header_escaped_with_format(
+        source,
+        &masked_escaped_title,
+        geometry,
         emitted_elements,
         truncated,
         secrets_masked,
+        TextFormat::Rows,
     );
 
-    let mut text = String::with_capacity(header.len() + final_body_bytes + 48 + end_len);
+    let mut text =
+        String::with_capacity(header.len() + grammar_note_bytes + rows_body_bytes + 48 + end_len);
     text.push_str(&header);
-    for line in body_lines {
+    text.push('\n');
+    text.push_str(ROWS_GRAMMAR_NOTE);
+    for row in rows_lines {
         text.push('\n');
-        text.push_str(&line.text);
+        text.push_str(&row.text);
     }
     if truncated {
         let reason_str = truncation_reason.map_or("truncated", TruncationReason::as_str);
@@ -3032,19 +3987,22 @@ pub fn format_snapshot_with_caps(snapshot: &TextSnapshot, caps: FormatCaps) -> F
     text.push('\n');
     text.push_str(ENVELOPE_END);
 
-    FormattedText {
-        text,
-        source: snapshot.source,
-        coords: COORDS_UNIT,
-        elements: emitted_elements,
-        offscreen_elements: emitted_offscreen,
-        truncated,
-        truncation_reason,
-        untrusted_data: true,
-        secrets_masked,
-        non_chrome_elements,
-        non_chrome_text_chars,
-    }
+    (
+        FormattedText {
+            text,
+            source,
+            coords: COORDS_UNIT,
+            elements: emitted_elements,
+            offscreen_elements: emitted_offscreen,
+            truncated,
+            truncation_reason,
+            untrusted_data: true,
+            secrets_masked,
+            non_chrome_elements,
+            non_chrome_text_chars,
+        },
+        quality,
+    )
 }
 
 fn decimal_digits(mut n: usize) -> usize {
@@ -3067,7 +4025,31 @@ fn envelope_header_len(
     truncated: bool,
     secrets_masked: usize,
 ) -> usize {
+    envelope_header_len_with_format(
+        source,
+        escaped_title_len,
+        geometry,
+        elements,
+        truncated,
+        secrets_masked,
+        TextFormat::Elements,
+    )
+}
+
+fn envelope_header_len_with_format(
+    source: TextSource,
+    escaped_title_len: usize,
+    geometry: CaptureGeometry,
+    elements: usize,
+    truncated: bool,
+    secrets_masked: usize,
+    format: TextFormat,
+) -> usize {
     let trunc_len = if truncated { 4 } else { 5 };
+    let format_attr_len = match format {
+        TextFormat::Elements => 0,
+        TextFormat::Rows => " format=\"rows\"".len(),
+    };
     let masked_attr_len = if secrets_masked > 0 {
         " secrets_masked=\"\"".len() + decimal_digits(secrets_masked)
     } else {
@@ -3078,6 +4060,7 @@ fn envelope_header_len(
             .len()
         + source.as_str().len()
         + escaped_title_len
+        + format_attr_len
         + COORDS_UNIT.len()
         + decimal_digits(geometry.overview_size[0] as usize)
         + decimal_digits(geometry.overview_size[1] as usize)
@@ -3096,11 +4079,35 @@ fn format_envelope_header_escaped(
     truncated: bool,
     secrets_masked: usize,
 ) -> String {
-    let mut out = String::with_capacity(164 + escaped_title.len());
+    format_envelope_header_escaped_with_format(
+        source,
+        escaped_title,
+        geometry,
+        elements,
+        truncated,
+        secrets_masked,
+        TextFormat::Elements,
+    )
+}
+
+fn format_envelope_header_escaped_with_format(
+    source: TextSource,
+    escaped_title: &str,
+    geometry: CaptureGeometry,
+    elements: usize,
+    truncated: bool,
+    secrets_masked: usize,
+    format: TextFormat,
+) -> String {
+    let format_attr = match format {
+        TextFormat::Elements => "",
+        TextFormat::Rows => " format=\"rows\"",
+    };
+    let mut out = String::with_capacity(164 + format_attr.len() + escaped_title.len());
     out.push_str(ENVELOPE_START_PREFIX);
     let _ = write!(
         out,
-        "source=\"{}\" window=\"{escaped_title}\" coords=\"{COORDS_UNIT}\" size=\"{}x{}\" source_size=\"{}x{}\" elements=\"{elements}\" truncated=\"{truncated}\"",
+        "source=\"{}\" window=\"{escaped_title}\"{format_attr} coords=\"{COORDS_UNIT}\" size=\"{}x{}\" source_size=\"{}x{}\" elements=\"{elements}\" truncated=\"{truncated}\"",
         source.as_str(),
         geometry.overview_size[0],
         geometry.overview_size[1],
@@ -3160,8 +4167,10 @@ fn build_envelope_header_line_escaped(
         is_element: false,
         is_offscreen: false,
         is_offscreen_sep: false,
+        is_document_text: false,
         non_chrome: false,
         non_chrome_chars: 0,
+        row_info: None,
     }
 }
 
@@ -4265,7 +5274,32 @@ pub fn format_ocr_document(
     geometry: CaptureGeometry,
     note: Option<&str>,
 ) -> FormattedText {
-    format_ocr_document_with_caps(doc, window_title, geometry, note, FormatCaps::default())
+    format_ocr_document_with_caps_and_format(
+        doc,
+        window_title,
+        geometry,
+        note,
+        FormatCaps::default(),
+        TextFormat::Elements,
+    )
+}
+
+/// Formats an [`OcrDocument`] into the requested [`TextFormat`] using the default [`FormatCaps`].
+pub fn format_ocr_document_with_format(
+    doc: &OcrDocument,
+    window_title: impl Into<String>,
+    geometry: CaptureGeometry,
+    note: Option<&str>,
+    format: TextFormat,
+) -> FormattedText {
+    format_ocr_document_with_caps_and_format(
+        doc,
+        window_title,
+        geometry,
+        note,
+        FormatCaps::default(),
+        format,
+    )
 }
 
 /// Formats an [`OcrDocument`] into the fenced compact line grammar with explicit [`FormatCaps`].
@@ -4276,8 +5310,27 @@ pub fn format_ocr_document_with_caps(
     note: Option<&str>,
     caps: FormatCaps,
 ) -> FormattedText {
+    format_ocr_document_with_caps_and_format(
+        doc,
+        window_title,
+        geometry,
+        note,
+        caps,
+        TextFormat::Elements,
+    )
+}
+
+/// Formats an [`OcrDocument`] into the requested [`TextFormat`] with explicit [`FormatCaps`].
+pub fn format_ocr_document_with_caps_and_format(
+    doc: &OcrDocument,
+    window_title: impl Into<String>,
+    geometry: CaptureGeometry,
+    note: Option<&str>,
+    caps: FormatCaps,
+    format: TextFormat,
+) -> FormattedText {
     let snapshot = ocr_document_to_snapshot(doc, window_title, geometry, note);
-    format_snapshot_with_caps(&snapshot, caps)
+    format_snapshot_with_caps_and_format(&snapshot, caps, format)
 }
 
 const MAX_FIXTURE_DEPTH: usize = 256;
@@ -6931,5 +7984,607 @@ node Window "GDI Canvas Window" loc="window" rect=100,100,620,400
             out.text
         );
         assert!(!out.text.contains("# note: ... (+"));
+    }
+
+    fn render_elements_from_final(
+        snapshot: &TextSnapshot,
+        el: FinalElements,
+    ) -> (FormattedText, OutputQuality) {
+        let quality = elements_output_quality(&el);
+        let end_len = ENVELOPE_END.len();
+        let header = format_envelope_header_escaped(
+            snapshot.source,
+            &el.masked_escaped_title,
+            snapshot.geometry,
+            el.emitted_elements,
+            el.truncated,
+            el.secrets_masked,
+        );
+        let mut text = String::with_capacity(header.len() + el.final_body_bytes + 48 + end_len);
+        text.push_str(&header);
+        for line in el.body_lines {
+            text.push('\n');
+            text.push_str(&line.text);
+        }
+        if el.truncated {
+            let reason_str = el
+                .truncation_reason
+                .map_or("truncated", TruncationReason::as_str);
+            let footer = format!("# truncated: {reason_str}");
+            if text.len() + 1 + footer.len() + 1 + end_len <= el.max_output_bytes {
+                text.push('\n');
+                text.push_str(&footer);
+            }
+        }
+        text.push('\n');
+        text.push_str(ENVELOPE_END);
+        let ft = FormattedText {
+            text,
+            source: snapshot.source,
+            coords: COORDS_UNIT,
+            elements: el.emitted_elements,
+            offscreen_elements: el.emitted_offscreen,
+            truncated: el.truncated,
+            truncation_reason: el.truncation_reason,
+            untrusted_data: true,
+            secrets_masked: el.secrets_masked,
+            non_chrome_elements: el.non_chrome_elements,
+            non_chrome_text_chars: el.non_chrome_text_chars,
+        };
+        (ft, quality)
+    }
+
+    /// Baseline 2c2ff35 elements pipeline: single pass with reserve 0 and allow_retry = false.
+    fn format_elements_legacy_baseline(
+        snapshot: &TextSnapshot,
+        caps: FormatCaps,
+    ) -> (FormattedText, OutputQuality, bool) {
+        let res = format_snapshot_final_elements_once(snapshot, caps, 0, false, false);
+        let (ft, q) = render_elements_from_final(snapshot, res.final_el);
+        (ft, q, res.step8_dropped_any)
+    }
+
+    /// Baseline 6c9ee2c rows pipeline: single-pass baseline at full caps, and if rows exceeds
+    /// max_output_bytes, single-pass baseline at max_output_bytes - ROWS_FIXED_OVERHEAD.
+    fn format_rows_legacy_baseline(
+        snapshot: &TextSnapshot,
+        caps: FormatCaps,
+    ) -> (FormattedText, OutputQuality, bool) {
+        let max_output_bytes = caps.max_output_bytes.max(MIN_ROWS_OUTPUT_BYTES);
+        let first_res = format_snapshot_final_elements_once(snapshot, caps, 0, false, false);
+        let first_rows = build_rows_lines(&first_res.final_el.body_lines);
+        let first_total = rows_total_for(
+            snapshot.source,
+            snapshot.geometry,
+            &first_res.final_el,
+            &first_rows,
+        );
+        if first_total > max_output_bytes && max_output_bytes > ROWS_FIXED_OVERHEAD {
+            let retry_caps = FormatCaps {
+                max_output_bytes: max_output_bytes.saturating_sub(ROWS_FIXED_OVERHEAD),
+                ..caps
+            };
+            let retry_res =
+                format_snapshot_final_elements_once(snapshot, retry_caps, 0, false, false);
+            let retry_rows = build_rows_lines(&retry_res.final_el.body_lines);
+            let retry_total = rows_total_for(
+                snapshot.source,
+                snapshot.geometry,
+                &retry_res.final_el,
+                &retry_rows,
+            );
+            let dropped_any = first_res.step8_dropped_any
+                || retry_res.step8_dropped_any
+                || retry_total > max_output_bytes;
+            let (ft, q) = render_rows_from_final_lines(
+                snapshot.source,
+                snapshot.geometry,
+                retry_res.final_el,
+                retry_rows,
+                max_output_bytes,
+            );
+            (ft, q, dropped_any)
+        } else {
+            let dropped_any = first_res.step8_dropped_any || first_total > max_output_bytes;
+            let (ft, q) = render_rows_from_final_lines(
+                snapshot.source,
+                snapshot.geometry,
+                first_res.final_el,
+                first_rows,
+                max_output_bytes,
+            );
+            (ft, q, dropped_any)
+        }
+    }
+
+    fn formatted_text_quality(text: &str, elements: usize) -> OutputQuality {
+        let mut note_lines = 0usize;
+        let mut quoted_text_bytes = 0usize;
+        for line in text.lines() {
+            if line.starts_with(ENVELOPE_START_PREFIX)
+                || line == ROWS_GRAMMAR_NOTE
+                || line == ENVELOPE_END
+                || line == "--- Offscreen ---"
+                || line.starts_with("# truncated: ")
+            {
+                continue;
+            }
+            if line.starts_with("# ") {
+                note_lines += 1;
+            }
+            quoted_text_bytes += quoted_text_bytes_in_body_line(line);
+        }
+        OutputQuality {
+            emitted_elements: elements,
+            note_lines,
+            quoted_text_bytes,
+        }
+    }
+
+    fn count_valid_secret_markers_in_text(text: &str) -> usize {
+        let bytes = text.as_bytes();
+        let needle = b"[secret:";
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while i + needle.len() <= bytes.len() {
+            if &bytes[i..i + needle.len()] == needle {
+                let mut j = i + needle.len();
+                while j < bytes.len() && (bytes[j].is_ascii_lowercase() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                assert!(
+                    j > i + needle.len() && j < bytes.len() && bytes[j] == b']',
+                    "cut or malformed secret marker at byte {i}: {:?}",
+                    &text[i..text.len().min(i + 32)]
+                );
+                count += 1;
+                i = j + 1;
+            } else {
+                i += 1;
+            }
+        }
+        let mut k = 0usize;
+        while let Some(pos) = text[k..].find("[secret") {
+            let abs = k + pos;
+            assert!(
+                text[abs..].starts_with("[secret:"),
+                "cut marker prefix at byte {abs}: {:?}",
+                &text[abs..text.len().min(abs + 24)]
+            );
+            k = abs + 7;
+        }
+        count
+    }
+
+    fn assert_valid_quoted_escapes_in_text(text: &str, label: &str) {
+        for line in text.lines() {
+            if line.starts_with(ENVELOPE_START_PREFIX)
+                || line == ROWS_GRAMMAR_NOTE
+                || line == ENVELOPE_END
+                || line == "--- Offscreen ---"
+                || line.starts_with("# truncated: ")
+            {
+                continue;
+            }
+            let bytes = line.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    let mut closed = false;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            assert!(
+                                i + 1 < bytes.len() && matches!(bytes[i + 1], b'\\' | b'"'),
+                                "[{label}] dangling escape at {i} in line: {line}"
+                            );
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    assert!(closed, "[{label}] unbalanced quote in line: {line}");
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    fn assert_no_8char_secret_window_in_text(text: &str, secrets: &[String], label: &str) {
+        for sec in secrets {
+            let chars: Vec<char> = sec.chars().collect();
+            if chars.len() < 8 {
+                continue;
+            }
+            for w in chars.windows(8) {
+                let sub: String = w.iter().collect();
+                assert!(
+                    !text.contains(&sub),
+                    "[{label}] leaked 8-char secret window {sub:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn d3_unchanged_cases_run_single_pass_across_2000_seeded_random_snapshots() {
+        let geom = CaptureGeometry::new([0, 0], [1000, 1000], [1000, 1000]);
+        let pw_label = format!("{}{}", "Pass", "word");
+        let make_secret = |mut s: u64| -> String {
+            const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+            let mut out = String::from("gh");
+            out.push_str("p_");
+            for _ in 0..36 {
+                s = s
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                out.push(ALPHA[((s >> 33) as usize) % ALPHA.len()] as char);
+            }
+            out
+        };
+
+        let mut rng = 0xD3D3_2026_1230u64;
+        let mut next = || -> usize {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (rng >> 33) as usize
+        };
+
+        let mut unchanged_checked = 0usize;
+        let mut dropped_checked = 0usize;
+        let mut seed_id = 0u64;
+
+        while unchanged_checked < 2_500 {
+            seed_id += 1;
+            let mut root = UiNode::new(ControlType::Window, format!("RandWin{seed_id}"))
+                .with_rect(0, 0, 1000, 1000);
+            let n_items = 1 + (next() % 12);
+            for i in 0..n_items {
+                let y = 10 + (i as i32) * 28;
+                let kind = next() % 6;
+                let mut node = match kind {
+                    0 => UiNode::new(ControlType::Button, format!("Btn{i}")),
+                    1 => UiNode::new(ControlType::Text, format!("Label {i} text")),
+                    2 => {
+                        let tok = make_secret(seed_id * 100 + i as u64);
+                        UiNode::new(ControlType::Text, format!("Tok {tok}"))
+                    }
+                    3 => {
+                        let tok = make_secret(seed_id * 100 + i as u64);
+                        UiNode::new(ControlType::Edit, pw_label.clone()).with_value(tok)
+                    }
+                    4 => {
+                        let doc_len = 20 + (next() % 240);
+                        let ch = match next() % 3 {
+                            0 => "a",
+                            1 => "漢",
+                            _ => "😀",
+                        };
+                        UiNode::new(ControlType::Document, format!("Doc{i}"))
+                            .with_value(ch.repeat(doc_len))
+                    }
+                    _ => UiNode::new(ControlType::CheckBox, format!("Opt{i}")),
+                };
+                if next() % 5 == 0 {
+                    node = node.offscreen();
+                } else {
+                    node = node.with_rect(10, y, 600, y + 22);
+                }
+                root.children.push(node);
+            }
+
+            let mut snap =
+                TextSnapshot::new(TextSource::Uia, format!("RandWin{seed_id}"), geom, root);
+            if next() % 3 == 0 {
+                snap.notes.push(format!("snapshot note {seed_id}"));
+            }
+
+            let cap = match next() % 5 {
+                0 => 32_768,
+                1 => 256 + (next() % 400),
+                2 => 600 + (next() % 1_200),
+                3 => 1_800 + (next() % 3_000),
+                _ => 32_768,
+            };
+            let caps = FormatCaps {
+                max_output_bytes: cap,
+                ..FormatCaps::default()
+            };
+
+            // Select unchanged cases strictly by "the old drop loop removed nothing".
+            let (legacy_el, _, old_dropped_any) = format_elements_legacy_baseline(&snap, caps);
+            let actual = format_snapshot_with_caps(&snap, caps);
+            let passes = LAST_ELEMENTS_PASS_COUNT.with(std::cell::Cell::get);
+
+            if !old_dropped_any {
+                assert_eq!(
+                    passes, 1,
+                    "unchanged snapshot #{seed_id} (cap={cap}) must run exactly 1 pass, ran {passes}"
+                );
+                assert_eq!(
+                    actual.text, legacy_el.text,
+                    "unchanged snapshot #{seed_id} differed from 1-pass baseline"
+                );
+                unchanged_checked += 1;
+            } else {
+                assert!(
+                    (1..=MAX_DOC_CAP_PASSES).contains(&passes),
+                    "snapshot #{seed_id} ran unexpected elements pass count {passes}"
+                );
+                dropped_checked += 1;
+            }
+
+            let _rows_out = format_snapshot_with_caps_and_format(&snap, caps, TextFormat::Rows);
+            let rows_passes = LAST_ELEMENTS_PASS_COUNT.with(std::cell::Cell::get);
+            assert!(
+                (1..=MAX_ROWS_TOTAL_PASSES).contains(&rows_passes),
+                "snapshot #{seed_id} ran unexpected rows pass count {rows_passes}"
+            );
+        }
+
+        // Confirm pass counts on the canonical D1 fault case (2 for elements, 4 for rows).
+        let mut d1_root = UiNode::new(ControlType::Window, "DocWin").with_rect(0, 0, 1000, 1000);
+        d1_root.children.push(
+            UiNode::new(ControlType::Edit, pw_label)
+                .with_value(make_secret(99_999))
+                .with_rect(10, 20, 400, 50),
+        );
+        d1_root.children.push(
+            UiNode::new(ControlType::Document, "MainDoc")
+                .with_value("😀".repeat(9_000))
+                .with_rect(10, 120, 990, 990),
+        );
+        let d1_snap = TextSnapshot::new(TextSource::Uia, "DocWin", geom, d1_root);
+        let d1_el = format_snapshot(&d1_snap);
+        let d1_el_passes = LAST_ELEMENTS_PASS_COUNT.with(std::cell::Cell::get);
+        assert_eq!(
+            d1_el_passes, 2,
+            "canonical D1 elements should take 2 passes"
+        );
+        assert!(d1_el.text.contains("doc \"MainDoc\" = \""));
+
+        let d1_rows = format_snapshot_with_format(&d1_snap, TextFormat::Rows);
+        let d1_rows_passes = LAST_ELEMENTS_PASS_COUNT.with(std::cell::Cell::get);
+        assert_eq!(
+            d1_rows_passes, 4,
+            "canonical D1 rows (9,000 four-byte chars + 1 masked secret) should take 4 passes"
+        );
+        assert!(d1_rows.text.contains("doc: \"MainDoc\" = \""));
+        assert!(unchanged_checked >= 2_500);
+        let _ = dropped_checked;
+    }
+
+    #[test]
+    fn f3b_never_worse_than_legacy_across_20000_random_windows() {
+        let geom = CaptureGeometry::new([0, 0], [1000, 1000], [1000, 1000]);
+        let pw_label = format!("{}{}", "Pass", "word");
+        let make_ghp = |mut s: u64| -> String {
+            const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+            let mut out = String::from("gh");
+            out.push_str("p_");
+            for _ in 0..36 {
+                s = s
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                out.push(ALPHA[((s >> 33) as usize) % ALPHA.len()] as char);
+            }
+            out
+        };
+
+        let mut rng = 0xF3B0_2026_1230u64;
+        let mut next = || -> usize {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (rng >> 33) as usize
+        };
+
+        const NUM_WINDOWS: usize = 20_000;
+        let mut total_cases = 0usize;
+        let mut elem_retried = 0usize;
+        let mut elem_retry_chose_old = 0usize;
+        let mut elem_retry_improved = 0usize;
+        let mut rows_retried = 0usize;
+        let mut rows_retry_chose_old = 0usize;
+        let mut rows_retry_improved = 0usize;
+
+        for w in 0..NUM_WINDOWS {
+            let mut secrets: Vec<String> = Vec::new();
+            let title = if next() % 4 == 0 {
+                let tok = make_ghp((w as u64) * 97 + 1);
+                secrets.push(tok.clone());
+                format!("W{w} {tok}")
+            } else {
+                format!("W{w}")
+            };
+
+            let mut root = UiNode::new(ControlType::Window, &title).with_rect(0, 0, 1000, 1000);
+            let n_items = 2 + (next() % 8);
+            let doc_placement = next() % 4; // 0=first, 1=middle, 2=last, 3=multiple+short-last
+            for i in 0..n_items {
+                let y = 10 + ((i % 20) as i32) * 24;
+                let force_doc = (doc_placement == 0 && i == 0)
+                    || (doc_placement == 1 && i == n_items / 2)
+                    || (doc_placement == 2 && i + 1 == n_items)
+                    || (doc_placement == 3 && (i == 0 || i + 1 == n_items));
+
+                let mut node = if force_doc {
+                    let is_short_last = doc_placement == 3 && i + 1 == n_items;
+                    let len = if is_short_last {
+                        1 + (next() % 8)
+                    } else {
+                        20 + (next() % 220)
+                    };
+                    let unit = match next() % 4 {
+                        0 => "a",
+                        1 => "漢",
+                        2 => "😀",
+                        _ => "a\"b\\",
+                    };
+                    let mut val = unit.repeat(len);
+                    if !is_short_last && next() % 3 == 0 {
+                        let tok = make_ghp((w as u64) * 97 + (i as u64) + 11);
+                        val.push(' ');
+                        val.push_str(&tok);
+                        val.push_str(" tail");
+                        secrets.push(tok);
+                    }
+                    UiNode::new(ControlType::Document, format!("D{i}")).with_value(val)
+                } else {
+                    match next() % 5 {
+                        0 => UiNode::new(ControlType::Button, format!("B{i}")),
+                        1 => {
+                            let tok = make_ghp((w as u64) * 97 + (i as u64) + 31);
+                            secrets.push(tok.clone());
+                            UiNode::new(ControlType::Text, tok)
+                        }
+                        2 => {
+                            let tok = make_ghp((w as u64) * 97 + (i as u64) + 51);
+                            secrets.push(tok.clone());
+                            UiNode::new(ControlType::Edit, pw_label.clone()).with_value(tok)
+                        }
+                        3 => {
+                            let len = 8 + (next() % 120);
+                            UiNode::new(ControlType::Document, format!("MidD{i}"))
+                                .with_value("x".repeat(len))
+                        }
+                        _ => UiNode::new(ControlType::Text, format!("Plain {i}")),
+                    }
+                };
+                if next() % 4 == 0 {
+                    node = node.offscreen();
+                } else {
+                    node = node.with_rect(10, y, 600, y + 20);
+                }
+                root.children.push(node);
+            }
+
+            let mut snap = TextSnapshot::new(TextSource::Uia, &title, geom, root);
+            if next() % 3 == 0 {
+                snap.notes.push(format!("note {w}"));
+            }
+
+            let full_len = format_snapshot(&snap).text.len();
+            let cap_small = 256 + (next() % 1_245); // 256..=1,500
+            let near_offset = next() % 120; // [full_len - 30 .. full_len + 89]
+            let cap_near = full_len.saturating_sub(30).saturating_add(near_offset);
+
+            for cap in [cap_small, cap_near] {
+                total_cases += 1;
+                let caps = FormatCaps {
+                    max_output_bytes: cap,
+                    ..FormatCaps::default()
+                };
+
+                // 1. Elements: compare against exact 2c2ff35 legacy path.
+                let (old_el, old_el_q, old_el_dropped) =
+                    format_elements_legacy_baseline(&snap, caps);
+                let new_el = format_snapshot_with_caps(&snap, caps);
+                let el_passes = LAST_ELEMENTS_PASS_COUNT.with(std::cell::Cell::get);
+                let new_el_q = formatted_text_quality(&new_el.text, new_el.elements);
+                let eff_el_cap = cap.max(MIN_OUTPUT_BYTES);
+
+                assert!(
+                    el_passes <= MAX_DOC_CAP_PASSES,
+                    "[w={w},cap={cap},el] passes {el_passes} > {MAX_DOC_CAP_PASSES}"
+                );
+                assert!(
+                    new_el.text.len() <= eff_el_cap,
+                    "[w={w},cap={cap},el] len {} > {eff_el_cap}",
+                    new_el.text.len()
+                );
+                assert!(
+                    new_el_q >= old_el_q,
+                    "[w={w},cap={cap},el] worse than 2c2ff35: new={new_el_q:?} < old={old_el_q:?}"
+                );
+                if !old_el_dropped {
+                    assert_eq!(
+                        new_el.text, old_el.text,
+                        "[w={w},cap={cap},el] R3 violated when old dropped nothing"
+                    );
+                    assert_eq!(el_passes, 1);
+                }
+                if el_passes > 1 {
+                    elem_retried += 1;
+                    if new_el.text == old_el.text {
+                        elem_retry_chose_old += 1;
+                    } else {
+                        assert!(new_el_q > old_el_q);
+                        elem_retry_improved += 1;
+                    }
+                }
+                assert_no_8char_secret_window_in_text(
+                    &new_el.text,
+                    &secrets,
+                    &format!("w={w},cap={cap},el"),
+                );
+                assert_eq!(
+                    count_valid_secret_markers_in_text(&new_el.text),
+                    new_el.secrets_masked,
+                    "[w={w},cap={cap},el] marker count mismatch"
+                );
+                assert_valid_quoted_escapes_in_text(&new_el.text, "f3b-el");
+
+                // 2. Rows: compare against exact 6c9ee2c legacy path.
+                let (old_rows, old_rows_q, old_rows_dropped) =
+                    format_rows_legacy_baseline(&snap, caps);
+                let new_rows = format_snapshot_with_caps_and_format(&snap, caps, TextFormat::Rows);
+                let rows_passes = LAST_ELEMENTS_PASS_COUNT.with(std::cell::Cell::get);
+                let new_rows_q = formatted_text_quality(&new_rows.text, new_rows.elements);
+                let eff_rows_cap = cap.max(MIN_ROWS_OUTPUT_BYTES);
+
+                assert!(
+                    rows_passes <= MAX_ROWS_TOTAL_PASSES,
+                    "[w={w},cap={cap},rows] passes {rows_passes} > {MAX_ROWS_TOTAL_PASSES}"
+                );
+                assert!(
+                    new_rows.text.len() <= eff_rows_cap,
+                    "[w={w},cap={cap},rows] len {} > {eff_rows_cap}",
+                    new_rows.text.len()
+                );
+                assert!(
+                    new_rows_q >= old_rows_q,
+                    "[w={w},cap={cap},rows] worse than 6c9ee2c: new={new_rows_q:?} < old={old_rows_q:?}"
+                );
+                if !old_rows_dropped {
+                    assert_eq!(
+                        new_rows.text, old_rows.text,
+                        "[w={w},cap={cap},rows] R3 violated when old dropped nothing"
+                    );
+                }
+                if rows_passes > 1 {
+                    rows_retried += 1;
+                    if new_rows.text == old_rows.text {
+                        rows_retry_chose_old += 1;
+                    } else if new_rows_q > old_rows_q {
+                        rows_retry_improved += 1;
+                    }
+                }
+                assert_no_8char_secret_window_in_text(
+                    &new_rows.text,
+                    &secrets,
+                    &format!("w={w},cap={cap},rows"),
+                );
+                assert_eq!(
+                    count_valid_secret_markers_in_text(&new_rows.text),
+                    new_rows.secrets_masked,
+                    "[w={w},cap={cap},rows] marker count mismatch"
+                );
+                assert_valid_quoted_escapes_in_text(&new_rows.text, "f3b-rows");
+            }
+        }
+
+        assert_eq!(total_cases, NUM_WINDOWS * 2);
+        println!(
+            "F3b[never-worse]: windows={NUM_WINDOWS}, cases_per_form={total_cases} (total_evals={}) | elements: retried={elem_retried}, chose_old={elem_retry_chose_old}, improved={elem_retry_improved} | rows: multi_pass={rows_retried}, chose_old={rows_retry_chose_old}, improved={rows_retry_improved}",
+            total_cases * 2
+        );
     }
 }

@@ -1804,7 +1804,7 @@ fn own_crate_sources_have_zero_secret_findings_dynamic() {
     );
 
     // Explicit allowlist for the 3 known password-scrub fixture lines in `src/agent_text.rs` tests.
-    let allowed_agent_text_lines: &[usize] = &[5138, 5139, 5140];
+    let allowed_agent_text_lines: &[usize] = &[6191, 6192, 6193];
 
     for p in &paths {
         let rel = p.strip_prefix(manifest_dir).unwrap_or(p);

@@ -21,9 +21,9 @@ use screenz_core::{
         DEFAULT_MAX_DOCUMENT_TEXT_CHARS, DEFAULT_MAX_NAME_CHARS, DEFAULT_MAX_VALUE_CHARS,
         DEFAULT_MAX_VISITED_NODES, ExpandCollapseState, FormatCaps, FormattedText, NodeState,
         RAW_DOC_SCAN_MARGIN_CHARS, RAW_FIELD_SCAN_MARGIN_CHARS, RangeValue, ScreenRect, ScrollInfo,
-        TextSnapshot, TextSource, ToggleState, TruncationReason, UiNode, format_ocr_document,
-        format_snapshot, is_unicode_format_char, ocr_document_to_snapshot,
-        raw_container_more_items_note,
+        TextFormat, TextSnapshot, TextSource, ToggleState, TruncationReason, UiNode,
+        format_ocr_document_with_format, format_snapshot, format_snapshot_with_format,
+        is_unicode_format_char, ocr_document_to_snapshot, raw_container_more_items_note,
     },
 };
 use windows::{
@@ -268,10 +268,20 @@ impl TextExtraction {
     /// Builds an error-note extraction holding only a fixed error code and message (zero
     /// window text) for callers returning a screenshot alongside a failed text extraction.
     pub fn from_error(err: &TextExtractError, geometry: CaptureGeometry, elapsed_ms: u64) -> Self {
+        Self::from_error_with_format(err, geometry, elapsed_ms, TextFormat::Elements)
+    }
+
+    /// Builds an error-note extraction in the requested [`TextFormat`].
+    pub fn from_error_with_format(
+        err: &TextExtractError,
+        geometry: CaptureGeometry,
+        elapsed_ms: u64,
+        format: TextFormat,
+    ) -> Self {
         let note = format!("error [{}]: {}", err.code(), err.fixed_message());
         let snap = TextSnapshot::empty(TextSource::None, "", geometry).with_note(note);
         Self {
-            formatted: format_snapshot(&snap),
+            formatted: format_snapshot_with_format(&snap, format),
             geometry,
             fallback_reason: Some(err.code().into()),
             elapsed_ms,
@@ -3110,9 +3120,12 @@ impl TextExtractor {
         geometry: CaptureGeometry,
         image: &Bgra8Image,
         note: Option<&str>,
+        format: TextFormat,
     ) -> Result<FormattedText, TextExtractError> {
         match self.ocr.run(image.clone(), self.ocr_budget)? {
-            OcrWorkerResult::Ok(doc) => Ok(format_ocr_document(&doc, label, geometry, note)),
+            OcrWorkerResult::Ok(doc) => Ok(format_ocr_document_with_format(
+                &doc, label, geometry, note, format,
+            )),
             OcrWorkerResult::Unavailable(avail) => {
                 let diag = match avail {
                     OcrAvailability::NoLanguage => {
@@ -3126,7 +3139,7 @@ impl TextExtractor {
                 };
                 let snap =
                     TextSnapshot::empty(TextSource::None, label, geometry).with_note(full_note);
-                Ok(format_snapshot(&snap))
+                Ok(format_snapshot_with_format(&snap, format))
             }
             OcrWorkerResult::Failed(msg) => Err(TextExtractError::OcrFailed(msg)),
         }
@@ -3142,9 +3155,29 @@ impl TextExtractor {
         note: Option<&str>,
         fallback_reason: Option<String>,
     ) -> Result<TextExtraction, TextExtractError> {
+        self.extract_pixels_ocr_with_format(
+            label,
+            geometry,
+            image,
+            note,
+            fallback_reason,
+            TextFormat::Elements,
+        )
+    }
+
+    /// Runs local Windows OCR directly on already-captured pixels using the requested [`TextFormat`].
+    pub fn extract_pixels_ocr_with_format(
+        &mut self,
+        label: &str,
+        geometry: CaptureGeometry,
+        image: &Bgra8Image,
+        note: Option<&str>,
+        fallback_reason: Option<String>,
+        format: TextFormat,
+    ) -> Result<TextExtraction, TextExtractError> {
         let t0 = Instant::now();
         let ocr_geom = ocr_geometry_for_image(geometry, image, None);
-        let formatted = self.run_ocr_formatted(label, ocr_geom, image, note)?;
+        let formatted = self.run_ocr_formatted(label, ocr_geom, image, note, format)?;
         Ok(TextExtraction {
             formatted,
             geometry: ocr_geom,
@@ -3170,14 +3203,41 @@ impl TextExtractor {
     where
         F: FnOnce() -> Result<CapturedPixels, String>,
     {
+        self.extract_window_text_with_format(
+            hwnd,
+            window_title,
+            geometry,
+            image,
+            mode,
+            TextFormat::Elements,
+            capture_pixels,
+        )
+    }
+
+    /// Extracts text and control states for `hwnd` using `mode` and the requested [`TextFormat`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_window_text_with_format<F>(
+        &mut self,
+        hwnd: HWND,
+        window_title: &str,
+        geometry: CaptureGeometry,
+        image: Option<&Bgra8Image>,
+        mode: TextMode,
+        format: TextFormat,
+        capture_pixels: F,
+    ) -> Result<TextExtraction, TextExtractError>
+    where
+        F: FnOnce() -> Result<CapturedPixels, String>,
+    {
         let pre = check_window_preconditions(hwnd)?;
-        self.extract_window_text_with_precheck_and_guard(
+        self.extract_window_text_with_precheck_and_guard_format(
             hwnd.0 as usize,
             pre,
             window_title,
             geometry,
             image,
             mode,
+            format,
             capture_pixels,
             || is_window_protected(hwnd),
         )
@@ -3198,18 +3258,49 @@ impl TextExtractor {
     where
         F: FnOnce() -> Result<CapturedPixels, String>,
     {
-        self.extract_window_text_with_precheck_and_guard(
+        self.extract_window_text_with_precheck_and_guard_format(
             hwnd_raw,
             pre,
             window_title,
             geometry,
             image,
             mode,
+            TextFormat::Elements,
             capture_pixels,
             || false,
         )
     }
 
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn extract_window_text_with_precheck_and_format<F>(
+        &mut self,
+        hwnd_raw: usize,
+        pre: WindowPrecheck,
+        window_title: &str,
+        geometry: CaptureGeometry,
+        image: Option<&Bgra8Image>,
+        mode: TextMode,
+        format: TextFormat,
+        capture_pixels: F,
+    ) -> Result<TextExtraction, TextExtractError>
+    where
+        F: FnOnce() -> Result<CapturedPixels, String>,
+    {
+        self.extract_window_text_with_precheck_and_guard_format(
+            hwnd_raw,
+            pre,
+            window_title,
+            geometry,
+            image,
+            mode,
+            format,
+            capture_pixels,
+            || false,
+        )
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn extract_window_text_with_precheck_and_guard<F, P>(
         &mut self,
@@ -3219,6 +3310,36 @@ impl TextExtractor {
         geometry: CaptureGeometry,
         image: Option<&Bgra8Image>,
         mode: TextMode,
+        capture_pixels: F,
+        recheck_protected: P,
+    ) -> Result<TextExtraction, TextExtractError>
+    where
+        F: FnOnce() -> Result<CapturedPixels, String>,
+        P: Fn() -> bool,
+    {
+        self.extract_window_text_with_precheck_and_guard_format(
+            hwnd_raw,
+            pre,
+            window_title,
+            geometry,
+            image,
+            mode,
+            TextFormat::Elements,
+            capture_pixels,
+            recheck_protected,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn extract_window_text_with_precheck_and_guard_format<F, P>(
+        &mut self,
+        hwnd_raw: usize,
+        pre: WindowPrecheck,
+        window_title: &str,
+        geometry: CaptureGeometry,
+        image: Option<&Bgra8Image>,
+        mode: TextMode,
+        format: TextFormat,
         capture_pixels: F,
         recheck_protected: P,
     ) -> Result<TextExtraction, TextExtractError>
@@ -3244,6 +3365,7 @@ impl TextExtractor {
                     ocr_geom,
                     pixels,
                     Some("extracted via local Windows OCR (control states unavailable)"),
+                    format,
                 )?;
                 Ok(TextExtraction {
                     formatted,
@@ -3271,7 +3393,7 @@ impl TextExtractor {
                         .notes
                         .push(BROWSER_CONTENT_NOT_READY_NOTE.into());
                 }
-                let formatted = format_snapshot(&outcome.snapshot);
+                let formatted = format_snapshot_with_format(&outcome.snapshot, format);
                 if recheck_protected() {
                     return Err(TextExtractError::ProtectedWindow(
                         "Target window is protected against screen capture (display affinity is set)."
@@ -3301,6 +3423,7 @@ impl TextExtractor {
                         ocr_geom,
                         pixels,
                         Some("target window is elevated; fell back to local Windows OCR (control states unavailable)"),
+                        format,
                     )?;
                     return Ok(TextExtraction {
                         formatted,
@@ -3319,11 +3442,11 @@ impl TextExtractor {
                 ) {
                     Ok(outcome) => {
                         let mut snap = outcome.snapshot;
-                        let formatted = format_snapshot(&snap);
-                        if outcome.browser_content_missing
-                            && !outcome.top_is_chromium
-                            && !formatted.is_stub_tree(geometry.source_size)
-                        {
+                        // Decide stub-tree / OCR fallback from the elements-form result before
+                        // any rows step so TextFormat never changes source selection in auto mode.
+                        let elements_formatted = format_snapshot(&snap);
+                        let is_stub = elements_formatted.is_stub_tree(geometry.source_size);
+                        if outcome.browser_content_missing && !outcome.top_is_chromium && !is_stub {
                             snap.notes.push(BROWSER_CONTENT_NOT_READY_NOTE.into());
                             if recheck_protected() {
                                 return Err(TextExtractError::ProtectedWindow(
@@ -3332,7 +3455,7 @@ impl TextExtractor {
                                 ));
                             }
                             return Ok(TextExtraction {
-                                formatted: format_snapshot(&snap),
+                                formatted: format_snapshot_with_format(&snap, format),
                                 geometry,
                                 fallback_reason: None,
                                 elapsed_ms: t0.elapsed().as_millis().min(u64::MAX as u128) as u64,
@@ -3348,14 +3471,18 @@ impl TextExtractor {
                                 ),
                                 BROWSER_CONTENT_NOT_READY_NOTE.to_string(),
                             ))
-                        } else if formatted.is_stub_tree(geometry.source_size) {
+                        } else if is_stub {
                             is_stub_fallback = true;
                             Some((
                                 "uia_stub_tree",
                                 format!(
                                     "UIA returned {} element{} (stub tree); fell back to local Windows OCR (control states unavailable)",
-                                    formatted.elements,
-                                    if formatted.elements == 1 { "" } else { "s" }
+                                    elements_formatted.elements,
+                                    if elements_formatted.elements == 1 {
+                                        ""
+                                    } else {
+                                        "s"
+                                    }
                                 ),
                                 "UIA returned sparse tree".to_string(),
                             ))
@@ -3370,6 +3497,11 @@ impl TextExtractor {
                                         .into(),
                                 ));
                             }
+                            let formatted = if format == TextFormat::Elements {
+                                elements_formatted
+                            } else {
+                                format_snapshot_with_format(&snap, format)
+                            };
                             return Ok(TextExtraction {
                                 formatted,
                                 geometry,
@@ -3395,7 +3527,7 @@ impl TextExtractor {
                                 ));
                             }
                             Ok(TextExtraction {
-                                formatted: format_snapshot(&snap),
+                                formatted: format_snapshot_with_format(&snap, format),
                                 geometry,
                                 fallback_reason: None,
                                 elapsed_ms: t0.elapsed().as_millis().min(u64::MAX as u128) as u64,
@@ -3445,7 +3577,7 @@ impl TextExtractor {
                                     ));
                                 }
                                 Ok(TextExtraction {
-                                    formatted: format_snapshot(&ocr_snap),
+                                    formatted: format_snapshot_with_format(&ocr_snap, format),
                                     geometry: ocr_geom,
                                     fallback_reason: Some(fallback_reason.into()),
                                     elapsed_ms: t0.elapsed().as_millis().min(u64::MAX as u128)
@@ -3521,8 +3653,13 @@ impl TextExtractor {
                             }
                         };
                         let ocr_geom = ocr_geometry_for_image(geometry, pixels, cap_origin);
-                        let ocr_formatted =
-                            self.run_ocr_formatted(window_title, ocr_geom, pixels, Some(note))?;
+                        let ocr_formatted = self.run_ocr_formatted(
+                            window_title,
+                            ocr_geom,
+                            pixels,
+                            Some(note),
+                            format,
+                        )?;
                         if recheck_protected() {
                             return Err(TextExtractError::ProtectedWindow(
                                 "Target window is protected against screen capture (display affinity is set)."

@@ -123,6 +123,32 @@ screenz-cli crop agent-...-1920x1280 --units permille `
   --box top=128,left=188,bottom=160,right=465 --pad 5% --json
 ```
 
+#### Shorter window text (rows form)
+
+Pass `--text-format=rows` on `screenz-cli capture` (requires `--text` or `--text-only`; default `elements`) or `"text_format": "rows"` on MCP `screenz_capture` (requires `"text"` other than `"none"`; default `"elements"`) to group consecutive elements that share the same `top` and `bottom` coordinates onto one row line. Works with `uia`, `ocr`, and `auto` (including OCR fallback).
+
+In `rows` form, the header adds `format="rows"` directly before `coords=`, and the second line states the grammar:
+
+```text
+# rows: <top>-<bottom> [role]: cell <left>-<right> | cell <left>-<right>
+```
+
+Example:
+
+```text
+<<<UNTRUSTED_WINDOW_TEXT source="uia" window="Workspace Preferences" format="rows" coords="permille" size="1280x853" source_size="1920x1280" elements="8" truncated="false">>>
+# rows: <top>-<bottom> [role]: cell <left>-<right> | cell <left>-<right>
+0-35 btn: "Minimize" 887-926 | "Maximize" 925-963
+125-154 item: 1-999 | "1" 1-29 | "M-203" 28-111
+135-155: "Delta frame compression" 198-340
+132-159 tgl: [ ] "Delta frame compression" 537-578
+--- Offscreen ---
+edt "Address and search bar" = "C:/x.html" (collapsed, readonly)
+<<<END_UNTRUSTED_WINDOW_TEXT>>>
+```
+
+Element ids (`e1`, `e2`, ...) are not present in `rows` form; `top`, `bottom`, `left`, and `right` are the same `permille` (`0..1000`) values as in the default `elements` form (usable directly with `crop --units permille` / `screenz_crop`). Roles `txt` and `ocr` are omitted, unboxed elements stay on their own line without coordinates, and the redundant `offscreen` flag is omitted after `--- Offscreen ---`. All privacy rules (password redaction, secret masking, protected and elevated window handling, delimiter safety, and never writing window text to disk) are identical to the default `elements` form. The same element and byte limits apply to both forms, though near the 32 KiB limit the two forms can cut at different places.
+
 **Privacy rules for window text:**
 - **Password fields:** Never expose values. Controls flagged by UI Automation `IsPassword`, Win32 `ES_PASSWORD` on edit controls, or MSAA `STATE_SYSTEM_PROTECTED` always emit `= <redacted> (password)`, and Screenz never descends into their child elements. Document text for `Document` and multiline `Edit` controls is omitted (with a note) whenever a password control is inside the document subtree, the subtree was not completely walked, or the descendant password check fails.
 - **Secrets in text:** Text that Screenz recognizes as a secret (keys, tokens, passwords) is replaced by `[secret:<kind>]` markers before window text is returned. Window titles in `"source"` fields and in warnings are masked in the same way. When at least one part was replaced, the envelope header includes `secrets_masked="N"` after `truncated="..."` (omitted when `N` is `0`), and `text_meta.secrets_masked` is always present as a JSON number (`0` when nothing was masked). This filter cannot find every secret, can mask normal text, does not change the picture, and has no switch to turn it off.

@@ -386,12 +386,16 @@ fn t1_single_large_span_many_findings_stays_linear() {
         std::hint::black_box(out.secrets_masked);
         t0.elapsed().as_secs_f64() * 1000.0
     };
-    let t32 = measure(32 * 1024);
-    let t128 = measure(128 * 1024);
+    let mut t32 = f64::INFINITY;
+    let mut t128 = f64::INFINITY;
+    for _ in 0..7 {
+        t32 = t32.min(measure(32 * 1024));
+        t128 = t128.min(measure(128 * 1024));
+    }
     let ratio = t128 / t32.max(0.1);
     assert!(
         ratio < 6.0,
-        "single-span masking was super-linear: t32={t32:.2} ms, t128={t128:.2} ms (ratio={ratio:.2}x)"
+        "single-span masking was super-linear: min t32={t32:.2} ms, min t128={t128:.2} ms (ratio={ratio:.2}x)"
     );
 }
 
@@ -543,12 +547,16 @@ fn t1_cap_drop_loop_scales_linearly_to_16000_lines() {
         std::hint::black_box(out.elements);
         t0.elapsed().as_secs_f64() * 1000.0
     };
-    let t4k = measure(4_000);
-    let t16k = measure(16_000);
+    let mut t4k = f64::INFINITY;
+    let mut t16k = f64::INFINITY;
+    for _ in 0..7 {
+        t4k = t4k.min(measure(4_000));
+        t16k = t16k.min(measure(16_000));
+    }
     let ratio = t16k / t4k.max(0.1);
     assert!(
         ratio < 6.0,
-        "cap drop loop was super-linear: t4k={t4k:.2} ms, t16k={t16k:.2} ms (ratio={ratio:.2}x)"
+        "cap drop loop was super-linear: min t4k={t4k:.2} ms, min t16k={t16k:.2} ms (ratio={ratio:.2}x)"
     );
 }
 

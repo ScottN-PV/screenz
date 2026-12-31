@@ -15,8 +15,9 @@ use std::{
 use screenz_core::{
     Bgra8Image,
     agent_text::{
-        CaptureGeometry, ControlType, ExpandCollapseState, FormatCaps, RangeValue, ScreenRect,
-        TextSnapshot, TextSource, ToggleState, TruncationReason, UiNode, format_snapshot,
+        CaptureGeometry, ControlType, ExpandCollapseState, FormatCaps, ROWS_GRAMMAR_NOTE,
+        RangeValue, ScreenRect, TextFormat, TextSnapshot, TextSource, ToggleState,
+        TruncationReason, UiNode, format_snapshot,
     },
     ocr::{OcrDocument, OcrWord},
     secrets::{Options as SecretOptions, find_secrets},
@@ -5809,4 +5810,213 @@ fn walk_deadline_stops_large_container_traversal() {
         reads < 450,
         "deadline must stop traversal before reading all 450 children, got {reads} base reads"
     );
+}
+
+#[test]
+fn extractor_honors_rows_format_across_uia_ocr_and_auto_fallback() {
+    let geom = CaptureGeometry::new([0, 0], [1000, 1000], [1000, 1000]);
+    let pre = WindowPrecheck { elevated: false };
+    let img = Bgra8Image::new_zeroed(1000, 1000).unwrap();
+
+    // 1. UIA + Auto (non-stub tree): two buttons on same row band group into one rows line.
+    let mut root = FakeNode::new(ControlType::Window, "ToolbarWin").with_rect(0, 0, 1000, 1000);
+    root.children = vec![1, 2, 3];
+    let nodes = vec![
+        root,
+        FakeNode::new(ControlType::Button, "Minimize").with_rect(887, 0, 926, 35),
+        FakeNode::new(ControlType::Button, "Maximize").with_rect(925, 0, 963, 35),
+        FakeNode::new(
+            ControlType::Text,
+            "Plenty of visible non-chrome body content so auto stays on UIA",
+        )
+        .with_rect(20, 100, 800, 130),
+    ];
+
+    for mode in [TextMode::Uia, TextMode::Auto] {
+        let (mut ext, _) = make_sequence_extractor(vec![nodes.clone()], Some("OCR Unused"));
+        let res = ext
+            .extract_window_text_with_precheck_and_format(
+                1,
+                pre,
+                "ToolbarWin",
+                geom,
+                Some(&img),
+                mode,
+                TextFormat::Rows,
+                || unreachable!(),
+            )
+            .expect("UIA/Auto extraction in rows format must succeed");
+        assert_eq!(res.formatted.source, TextSource::Uia);
+        let lines: Vec<&str> = res.formatted.text.lines().collect();
+        assert!(lines[0].contains("format=\"rows\" coords=\"permille\""));
+        assert_eq!(lines[1], ROWS_GRAMMAR_NOTE);
+        assert!(lines.contains(&r#"0-35 btn: "Minimize" 887-926 | "Maximize" 925-963"#));
+        assert!(lines.contains(
+            &r#"100-130: "Plenty of visible non-chrome body content so auto stays on UIA" 20-800"#
+        ));
+    }
+
+    // 2. Explicit OCR mode in rows format: source="ocr", format="rows", no "ocr" role token.
+    {
+        let (mut ext, _) = make_sequence_extractor(vec![], Some("VisibleOCRLine"));
+        let res = ext
+            .extract_window_text_with_precheck_and_format(
+                1,
+                pre,
+                "CanvasWin",
+                geom,
+                Some(&img),
+                TextMode::Ocr,
+                TextFormat::Rows,
+                || unreachable!(),
+            )
+            .expect("OCR mode in rows format must succeed");
+        assert_eq!(res.formatted.source, TextSource::Ocr);
+        let lines: Vec<&str> = res.formatted.text.lines().collect();
+        assert!(
+            lines[0].contains(
+                "source=\"ocr\" window=\"CanvasWin\" format=\"rows\" coords=\"permille\""
+            )
+        );
+        assert_eq!(lines[1], ROWS_GRAMMAR_NOTE);
+        assert!(res.formatted.text.contains("VisibleOCRLine"));
+        assert!(!res.formatted.text.contains(" ocr:"));
+        assert!(!res.formatted.text.contains(" ocr "));
+    }
+
+    // 3. Auto fallback on stub tree in rows format: OCR fallback output uses rows format too.
+    {
+        let stub_nodes =
+            vec![FakeNode::new(ControlType::Window, "CanvasWin").with_rect(0, 0, 1000, 1000)];
+        let (mut ext, _) = make_sequence_extractor(vec![stub_nodes], Some("FallbackOCRText"));
+        let res = ext
+            .extract_window_text_with_precheck_and_format(
+                1,
+                pre,
+                "CanvasWin",
+                geom,
+                Some(&img),
+                TextMode::Auto,
+                TextFormat::Rows,
+                || unreachable!(),
+            )
+            .expect("Auto OCR fallback in rows format must succeed");
+        assert_eq!(res.formatted.source, TextSource::Ocr);
+        assert_eq!(res.fallback_reason.as_deref(), Some("uia_stub_tree"));
+        let lines: Vec<&str> = res.formatted.text.lines().collect();
+        assert!(
+            lines[0].contains(
+                "source=\"ocr\" window=\"CanvasWin\" format=\"rows\" coords=\"permille\""
+            )
+        );
+        assert_eq!(lines[1], ROWS_GRAMMAR_NOTE);
+        assert!(res.formatted.text.contains("FallbackOCRText"));
+    }
+}
+
+#[test]
+fn c1_auto_mode_source_decision_is_identical_for_elements_and_rows_on_near_cap_document() {
+    let geom = CaptureGeometry::new([0, 0], [1000, 1000], [1000, 1000]);
+    let pre = WindowPrecheck { elevated: false };
+    let img = Bgra8Image::new_zeroed(1000, 1000).unwrap();
+
+    // Window + 3 buttons + 9,000-char 4-byte UTF-8 document (fills the 32 KiB cap).
+    let mut root = FakeNode::new(ControlType::Window, "EmojiDocWin").with_rect(0, 0, 1000, 1000);
+    root.children = vec![1, 2, 3, 4];
+    let nodes = vec![
+        root,
+        FakeNode::new(ControlType::Button, "B1").with_rect(10, 10, 60, 30),
+        FakeNode::new(ControlType::Button, "B2").with_rect(70, 10, 120, 30),
+        FakeNode::new(ControlType::Button, "B3").with_rect(130, 10, 180, 30),
+        FakeNode::new(ControlType::Document, "MainDoc")
+            .with_rect(10, 50, 990, 990)
+            .with_doc(&"😀".repeat(9_000)),
+    ];
+
+    let (mut ext_el, _) = make_sequence_extractor(vec![nodes.clone()], Some("UnusedFallbackOCR"));
+    let res_el = ext_el
+        .extract_window_text_with_precheck_and_format(
+            1,
+            pre,
+            "EmojiDocWin",
+            geom,
+            Some(&img),
+            TextMode::Auto,
+            TextFormat::Elements,
+            || unreachable!(),
+        )
+        .expect("elements auto extraction must succeed");
+
+    let (mut ext_rows, _) = make_sequence_extractor(vec![nodes], Some("UnusedFallbackOCR"));
+    let res_rows = ext_rows
+        .extract_window_text_with_precheck_and_format(
+            1,
+            pre,
+            "EmojiDocWin",
+            geom,
+            Some(&img),
+            TextMode::Auto,
+            TextFormat::Rows,
+            || unreachable!(),
+        )
+        .expect("rows auto extraction must succeed");
+
+    assert_eq!(res_el.formatted.source, TextSource::Uia);
+    assert_eq!(res_rows.formatted.source, TextSource::Uia);
+    assert_eq!(res_el.fallback_reason, None);
+    assert_eq!(res_rows.fallback_reason, None);
+    assert_eq!(res_rows.formatted.elements, res_el.formatted.elements);
+    assert!(res_rows.formatted.text.contains("doc: \"MainDoc\" = \""));
+    assert!(res_rows.formatted.text.len() > 30_000);
+    assert!(res_rows.formatted.text.len() <= 32 * 1024);
+}
+
+#[test]
+fn d4_auto_mode_keeps_uia_without_stub_fallback_on_long_doc_with_masked_password() {
+    let geom = CaptureGeometry::new([0, 0], [1000, 1000], [1000, 1000]);
+    let pre = WindowPrecheck { elevated: false };
+    let img = Bgra8Image::new_zeroed(1000, 1000).unwrap();
+
+    let pw_label = format!("{}{}", "Pass", "word");
+    let pw_val = format!("A{}9!{}", &synth_alnum_40(707)[..8], "kQ7m");
+    let mut root =
+        FakeNode::new(ControlType::Window, "DocWithSecretWin").with_rect(0, 0, 1000, 1000);
+    root.children = vec![1, 2];
+    let nodes = vec![
+        root,
+        FakeNode::new(ControlType::Edit, &pw_label)
+            .with_rect(10, 20, 400, 50)
+            .with_value(&pw_val),
+        FakeNode::new(ControlType::Document, "MainDoc")
+            .with_rect(10, 120, 990, 990)
+            .with_doc(&"😀".repeat(9_000)),
+    ];
+
+    for (fmt, doc_needle) in [
+        (TextFormat::Elements, "doc \"MainDoc\" = \""),
+        (TextFormat::Rows, "doc: \"MainDoc\" = \""),
+    ] {
+        let (mut ext, _) = make_sequence_extractor(vec![nodes.clone()], Some("UnusedFallbackOCR"));
+        let res = ext
+            .extract_window_text_with_precheck_and_format(
+                1,
+                pre,
+                "DocWithSecretWin",
+                geom,
+                Some(&img),
+                TextMode::Auto,
+                fmt,
+                || unreachable!(),
+            )
+            .expect("auto extraction must succeed");
+
+        assert_eq!(res.formatted.source, TextSource::Uia);
+        assert_eq!(res.fallback_reason, None);
+        assert_eq!(res.formatted.secrets_masked, 1);
+        assert!(!res.formatted.is_stub_tree(geom.source_size));
+        assert!(res.formatted.text.len() > 30_000);
+        assert!(res.formatted.text.len() <= 32 * 1024);
+        assert!(res.formatted.text.contains(doc_needle));
+        assert!(!res.formatted.text.contains(&pw_val[..8]));
+    }
 }

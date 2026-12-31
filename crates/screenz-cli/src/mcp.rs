@@ -7,7 +7,10 @@ use std::{
 };
 
 pub use screenz_core::agent_text::{is_unicode_format_char, sanitize_mcp_text};
-use screenz_core::{Rect, agent_text::CaptureGeometry};
+use screenz_core::{
+    Rect,
+    agent_text::{CaptureGeometry, TextFormat},
+};
 use screenz_mcp::{
     CallOutcome, ContentBlock, Server, ServerInfo, ToolAnnotations, ToolBackend, ToolDef,
     ToolResult, Value, base64, serve_stdio,
@@ -17,7 +20,8 @@ use screenz_win::uia::{CapturedPixels, TextExtractError, TextExtraction, TextExt
 use crate::{
     DEFAULT_PAGE_HEIGHT, DEFAULT_PAGE_OVERLAP, agent, capture,
     format_history_record_json_with_edited, format_text_meta_json, format_text_only_capture_json,
-    format_unready_history_item_json, history, json, ops, png, resolve_hybrid_text_result,
+    format_unready_history_item_json, history, json, ops, png,
+    resolve_hybrid_text_result_with_format,
 };
 
 pub const MAX_MCP_IMAGES: usize = 4;
@@ -748,6 +752,26 @@ pub fn screenz_tool_defs() -> Vec<ToolDef> {
                             ]),
                         ),
                         (
+                            "text_format",
+                            Value::object([
+                                ("type", Value::Str("string".into())),
+                                (
+                                    "enum",
+                                    Value::array([
+                                        Value::Str("elements".into()),
+                                        Value::Str("rows".into()),
+                                    ]),
+                                ),
+                                ("default", Value::Str("elements".into())),
+                                (
+                                    "description",
+                                    Value::Str(
+                                        "Layout for returned window text ('elements' default, or 'rows' to group consecutive items on the same row); valid only when 'text' is not 'none'.".into(),
+                                    ),
+                                ),
+                            ]),
+                        ),
+                        (
                             "include_image",
                             Value::object([
                                 ("type", Value::Str("boolean".into())),
@@ -1095,6 +1119,7 @@ struct ParsedCaptureArgs {
     source: CaptureSource,
     max_dim: u32,
     text: Option<TextMode>,
+    text_format: TextFormat,
     include_image: bool,
 }
 
@@ -1109,6 +1134,7 @@ fn parse_capture_args(args: &BTreeMap<String, Value>) -> Result<ParsedCaptureArg
             "monitor",
             "max_dim",
             "text",
+            "text_format",
             "include_image",
         ],
         "screenz_capture",
@@ -1224,6 +1250,14 @@ fn parse_capture_args(args: &BTreeMap<String, Value>) -> Result<ParsedCaptureArg
         },
     };
 
+    let explicit_text_format = match args.get("text_format") {
+        None => None,
+        Some(v) => match v.as_str().and_then(TextFormat::parse) {
+            Some(fmt) => Some(fmt),
+            None => return Err("'text_format' must be 'elements' or 'rows'.".into()),
+        },
+    };
+
     let include_image = match args.get("include_image") {
         None => true,
         Some(v) => match v.as_bool() {
@@ -1232,6 +1266,9 @@ fn parse_capture_args(args: &BTreeMap<String, Value>) -> Result<ParsedCaptureArg
         },
     };
 
+    if explicit_text_format.is_some() && text.is_none() {
+        return Err("'text_format' is valid only when 'text' is not 'none'.".into());
+    }
     if !include_image && text.is_none() {
         return Err("'include_image' may be false only when 'text' is not 'none'.".into());
     }
@@ -1247,6 +1284,7 @@ fn parse_capture_args(args: &BTreeMap<String, Value>) -> Result<ParsedCaptureArg
         source,
         max_dim,
         text,
+        text_format: explicit_text_format.unwrap_or(TextFormat::Elements),
         include_image,
     })
 }
@@ -1456,12 +1494,13 @@ impl ScreenzBackend {
                             [meta.width, meta.height],
                         );
                         self.text_extractor
-                            .extract_window_text(
+                            .extract_window_text_with_format(
                                 matched.hwnd,
                                 &meta.source,
                                 geom,
                                 None,
                                 mode,
+                                parsed.text_format,
                                 || {
                                     capture::capture_window(matched.hwnd).map(|c| CapturedPixels {
                                         image: c.image,
@@ -1491,12 +1530,20 @@ impl ScreenzBackend {
                         [meta.width, meta.height],
                     );
                     self.text_extractor
-                        .extract_window_text(hwnd, &meta.source, geom, None, mode, || {
-                            capture::capture_window(hwnd).map(|c| CapturedPixels {
-                                image: c.image,
-                                origin: c.origin,
-                            })
-                        })
+                        .extract_window_text_with_format(
+                            hwnd,
+                            &meta.source,
+                            geom,
+                            None,
+                            mode,
+                            parsed.text_format,
+                            || {
+                                capture::capture_window(hwnd).map(|c| CapturedPixels {
+                                    image: c.image,
+                                    origin: c.origin,
+                                })
+                            },
+                        )
                         .map(|ext| {
                             (
                                 ext.geometry.source_size[0],
@@ -1518,12 +1565,20 @@ impl ScreenzBackend {
                         [meta.width, meta.height],
                     );
                     self.text_extractor
-                        .extract_window_text(hwnd, &meta.source, geom, None, mode, || {
-                            capture::capture_window(hwnd).map(|c| CapturedPixels {
-                                image: c.image,
-                                origin: c.origin,
-                            })
-                        })
+                        .extract_window_text_with_format(
+                            hwnd,
+                            &meta.source,
+                            geom,
+                            None,
+                            mode,
+                            parsed.text_format,
+                            || {
+                                capture::capture_window(hwnd).map(|c| CapturedPixels {
+                                    image: c.image,
+                                    origin: c.origin,
+                                })
+                            },
+                        )
                         .map(|ext| {
                             (
                                 ext.geometry.source_size[0],
@@ -1542,12 +1597,13 @@ impl ScreenzBackend {
                     let h = c.image.height();
                     let geom = CaptureGeometry::new(c.origin.unwrap_or([0, 0]), [w, h], [w, h]);
                     self.text_extractor
-                        .extract_pixels_ocr(
+                        .extract_pixels_ocr_with_format(
                             &c.source,
                             geom,
                             &c.image,
                             Some("extracted via local Windows OCR (control states unavailable)"),
                             None,
+                            parsed.text_format,
                         )
                         .map(|ext| (w, h, c.scale, c.origin, safe_source, ext))
                         .map_err(|e| e.to_string())
@@ -1558,12 +1614,13 @@ impl ScreenzBackend {
                     let h = c.image.height();
                     let geom = CaptureGeometry::new(c.origin.unwrap_or([0, 0]), [w, h], [w, h]);
                     self.text_extractor
-                        .extract_pixels_ocr(
+                        .extract_pixels_ocr_with_format(
                             &c.source,
                             geom,
                             &c.image,
                             Some("extracted via local Windows OCR (control states unavailable)"),
                             None,
+                            parsed.text_format,
                         )
                         .map(|ext| (w, h, c.scale, c.origin, safe_source, ext))
                         .map_err(|e| e.to_string())
@@ -1643,12 +1700,13 @@ impl ScreenzBackend {
                 );
                 let t0 = Instant::now();
                 let ext_res = match window_hwnd {
-                    Some(hwnd) => self.text_extractor.extract_window_text(
+                    Some(hwnd) => self.text_extractor.extract_window_text_with_format(
                         hwnd,
                         &captured.source,
                         geom,
                         Some(&captured.image),
                         mode,
+                        parsed.text_format,
                         || {
                             Ok(CapturedPixels {
                                 image: captured.image.clone(),
@@ -1656,16 +1714,22 @@ impl ScreenzBackend {
                             })
                         },
                     ),
-                    None => self.text_extractor.extract_pixels_ocr(
+                    None => self.text_extractor.extract_pixels_ocr_with_format(
                         &captured.source,
                         geom,
                         &captured.image,
                         Some("extracted via local Windows OCR (control states unavailable)"),
                         None,
+                        parsed.text_format,
                     ),
                 };
                 let elapsed_ms = t0.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                Some(resolve_hybrid_text_result(ext_res, geom, elapsed_ms))
+                Some(resolve_hybrid_text_result_with_format(
+                    ext_res,
+                    geom,
+                    elapsed_ms,
+                    parsed.text_format,
+                ))
             } else {
                 None
             };
@@ -2104,6 +2168,7 @@ impl ToolBackend for ScreenzBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resolve_hybrid_text_result;
     use screenz_core::Bgra8Image;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2771,6 +2836,7 @@ mod tests {
                 source: CaptureSource::Monitor(1),
                 max_dim: DEFAULT_CAPTURE_MAX_DIM,
                 text: None,
+                text_format: TextFormat::Elements,
                 include_image: true,
             }
         );
@@ -2786,9 +2852,66 @@ mod tests {
                 source: CaptureSource::Hwnd("123".into()),
                 max_dim: DEFAULT_CAPTURE_MAX_DIM,
                 text: Some(TextMode::Auto),
+                text_format: TextFormat::Elements,
                 include_image: false,
             }
         );
+
+        // text_format: explicit "rows" and "elements" with text requested.
+        let mut text_rows = BTreeMap::new();
+        text_rows.insert("hwnd".into(), Value::Int(123));
+        text_rows.insert("text".into(), Value::Str("uia".into()));
+        text_rows.insert("text_format".into(), Value::Str("rows".into()));
+        assert_eq!(
+            parse_capture_args(&text_rows).unwrap(),
+            ParsedCaptureArgs {
+                source: CaptureSource::Hwnd("123".into()),
+                max_dim: DEFAULT_CAPTURE_MAX_DIM,
+                text: Some(TextMode::Uia),
+                text_format: TextFormat::Rows,
+                include_image: true,
+            }
+        );
+
+        let mut text_elems = BTreeMap::new();
+        text_elems.insert("monitor".into(), Value::Int(1));
+        text_elems.insert("text".into(), Value::Str("ocr".into()));
+        text_elems.insert("text_format".into(), Value::Str("elements".into()));
+        assert_eq!(
+            parse_capture_args(&text_elems).unwrap(),
+            ParsedCaptureArgs {
+                source: CaptureSource::Monitor(1),
+                max_dim: DEFAULT_CAPTURE_MAX_DIM,
+                text: Some(TextMode::Ocr),
+                text_format: TextFormat::Elements,
+                include_image: true,
+            }
+        );
+
+        // text_format without text or with text="none" -> error.
+        let mut fmt_no_text = BTreeMap::new();
+        fmt_no_text.insert("hwnd".into(), Value::Int(123));
+        fmt_no_text.insert("text_format".into(), Value::Str("rows".into()));
+        assert!(parse_capture_args(&fmt_no_text).is_err());
+
+        let mut fmt_text_none = BTreeMap::new();
+        fmt_text_none.insert("hwnd".into(), Value::Int(123));
+        fmt_text_none.insert("text".into(), Value::Str("none".into()));
+        fmt_text_none.insert("text_format".into(), Value::Str("elements".into()));
+        assert!(parse_capture_args(&fmt_text_none).is_err());
+
+        // Invalid text_format value or wrong type -> error.
+        let mut fmt_bad_val = BTreeMap::new();
+        fmt_bad_val.insert("hwnd".into(), Value::Int(123));
+        fmt_bad_val.insert("text".into(), Value::Str("auto".into()));
+        fmt_bad_val.insert("text_format".into(), Value::Str("compact".into()));
+        assert!(parse_capture_args(&fmt_bad_val).is_err());
+
+        let mut fmt_bad_type = BTreeMap::new();
+        fmt_bad_type.insert("hwnd".into(), Value::Int(123));
+        fmt_bad_type.insert("text".into(), Value::Str("auto".into()));
+        fmt_bad_type.insert("text_format".into(), Value::Int(1));
+        assert!(parse_capture_args(&fmt_bad_type).is_err());
 
         // include_image: false with text omitted or "none" -> error.
         let mut no_img_default = BTreeMap::new();
@@ -2838,6 +2961,21 @@ mod tests {
             .unwrap();
         assert!(capture_def.description.to_lowercase().contains("untrusted"));
         assert!(capture_def.description.to_lowercase().contains("offscreen"));
+        let schema_props = capture_def.input_schema.as_object().unwrap()["properties"]
+            .as_object()
+            .unwrap();
+        let tf_schema = schema_props["text_format"].as_object().unwrap();
+        assert_eq!(tf_schema["type"].as_str(), Some("string"));
+        assert_eq!(tf_schema["default"].as_str(), Some("elements"));
+        assert_eq!(
+            tf_schema["enum"],
+            Value::array([Value::Str("elements".into()), Value::Str("rows".into())])
+        );
+        assert!(
+            tf_schema["description"]
+                .as_str()
+                .is_some_and(|d| !d.is_empty())
+        );
 
         // active: false alone has no source -> error.
         let mut only_false = BTreeMap::new();
